@@ -105,6 +105,7 @@ namespace core::b_plus_tree {
             size_t item_count(const index_t& index);
             item_data get_item(const index_t& index, size_t position);
             void get_items(std::vector<item_data>& result, const index_t& index);
+            [[nodiscard]] bool resident(const index_t& index) const { return segment_tree_->resident(index); }
 
             index_t min_index() const override;
             index_t max_index() const override;
@@ -262,6 +263,11 @@ namespace core::b_plus_tree {
 
     private:
         leaf_node_t* find_leaf_node_(const index_t& index);
+        // Inner nodes shared, the leaf exclusive.
+        leaf_node_t* find_leaf_node_exclusive_(const index_t& index);
+        // The leaf shared while the read touches only resident blocks; exclusive when it has to load (*exclusive).
+        leaf_node_t* find_leaf_node_for_read_(const index_t& index, bool* exclusive);
+        static void unlock_leaf_(leaf_node_t* leaf, bool exclusive);
         void release_locks_(std::deque<base_node_t*>& modified_nodes) const;
 
         // Upper estimates of what an operation allocates

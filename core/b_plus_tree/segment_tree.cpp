@@ -859,13 +859,13 @@ namespace core::b_plus_tree {
 
     // Readers answer "nothing" for a block that will not load; out_of_memory on the channel says the answer is void.
     bool segment_tree_t::contains_index(const index_t& index) {
-        begin_operation_();
         metadata_range range = find_range_(index);
         if (range.begin == metadata_end_) {
             return false;
         }
+        const bool loading = begin_read_(range);
         auto node = segments_.begin() + (range.begin - metadata_begin_);
-        if (!try_load_(range.begin)) {
+        if (loading && !try_load_(range.begin)) {
             return false;
         }
         return node->block->contains_index(index);
@@ -877,21 +877,21 @@ namespace core::b_plus_tree {
     }
 
     bool segment_tree_t::contains(const index_t& index, item_data item) {
-        begin_operation_();
         metadata_range range = find_range_(index);
         if (range.begin == metadata_end_) {
             return false;
         }
+        const bool loading = begin_read_(range);
         if (range.begin == range.end) {
             auto node = segments_.begin() + (range.begin - metadata_begin_);
-            if (!try_load_(range.begin)) {
+            if (loading && !try_load_(range.begin)) {
                 return false;
             }
             return node->block->contains(index, item);
         }
         for (auto it = range.begin; it != range.end; it++) {
             auto node = segments_.begin() + (it - metadata_begin_);
-            if (!try_load_(it)) {
+            if (loading && !try_load_(it)) {
                 return false;
             }
             if (node->block->contains(index, item)) {
@@ -902,14 +902,14 @@ namespace core::b_plus_tree {
     }
 
     size_t segment_tree_t::item_count(const index_t& index) {
-        begin_operation_();
         metadata_range range = find_range_(index);
         if (range.begin == metadata_end_) {
             return 0;
         }
+        const bool loading = begin_read_(range);
         if (range.begin == range.end) {
             auto node = segments_.begin() + (range.begin - metadata_begin_);
-            if (!try_load_(range.begin)) {
+            if (loading && !try_load_(range.begin)) {
                 return 0;
             }
             return node->block->item_count(index);
@@ -917,7 +917,7 @@ namespace core::b_plus_tree {
         size_t total = 0;
         for (auto it = range.begin; it != range.end; it++) {
             auto node = segments_.begin() + (it - metadata_begin_);
-            if (!try_load_(it)) {
+            if (loading && !try_load_(it)) {
                 return 0; // a partial count would read as a real one
             }
             total += node->block->item_count(index);
@@ -926,14 +926,14 @@ namespace core::b_plus_tree {
     }
 
     segment_tree_t::item_data segment_tree_t::get_item(const index_t& index, size_t position) {
-        begin_operation_();
         metadata_range range = find_range_(index);
         if (range.begin == metadata_end_) {
             return item_data();
         }
+        const bool loading = begin_read_(range);
         if (range.begin == range.end) {
             auto node = segments_.begin() + (range.begin - metadata_begin_);
-            if (!try_load_(range.begin)) {
+            if (loading && !try_load_(range.begin)) {
                 return item_data();
             }
             return node->block->get_item(index, static_cast<uint32_t>(position));
@@ -942,7 +942,7 @@ namespace core::b_plus_tree {
         size_t current_count = 0;
         for (auto it = range.begin; it != range.end; it++) {
             auto node = segments_.begin() + (it - metadata_begin_);
-            if (!try_load_(it)) {
+            if (loading && !try_load_(it)) {
                 return item_data();
             }
             current_count = node->block->item_count(index);
@@ -956,14 +956,14 @@ namespace core::b_plus_tree {
     }
 
     void segment_tree_t::get_items(std::vector<item_data>& result, const index_t& index) {
-        begin_operation_();
         metadata_range range = find_range_(index);
         if (range.begin == metadata_end_) {
             return;
         }
+        const bool loading = begin_read_(range);
         if (range.begin == range.end) {
             auto node = segments_.begin() + (range.begin - metadata_begin_);
-            if (!try_load_(range.begin)) {
+            if (loading && !try_load_(range.begin)) {
                 return;
             }
             return node->block->get_items(result, index);
@@ -973,7 +973,7 @@ namespace core::b_plus_tree {
         size_t total_size = 0;
         for (auto it = range.begin; it != range.end; it++) {
             auto node = segments_.begin() + (it - metadata_begin_);
-            if (!try_load_(it)) {
+            if (loading && !try_load_(it)) {
                 return;
             }
             total_size += node->block->item_count(index);
@@ -1409,6 +1409,31 @@ namespace core::b_plus_tree {
             load_segment_(metadata);
         }
         return node->block != nullptr;
+    }
+
+    bool segment_tree_t::resident(const index_t& index) const { return range_resident_(find_range_(index)); }
+
+    bool segment_tree_t::range_resident_(metadata_range range) const noexcept {
+        if (range.begin == metadata_end_) {
+            return true;
+        }
+        // an empty range still reads the block at its begin
+        block_metadata* last = range.begin == range.end ? range.begin + 1 : range.end;
+        for (block_metadata* metadata = range.begin; metadata != last; metadata++) {
+            const node_t& node = segments_[static_cast<size_t>(metadata - metadata_begin_)];
+            if (!node.block || node.unreadable) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool segment_tree_t::begin_read_(metadata_range range) noexcept {
+        if (range_resident_(range)) {
+            return false;
+        }
+        begin_operation_();
+        return true;
     }
 
     bool segment_tree_t::reserve_segments_(size_t count) noexcept {

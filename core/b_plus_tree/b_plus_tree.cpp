@@ -1087,11 +1087,12 @@ namespace core::b_plus_tree {
 
     bool btree_t::contains_index(const index_t& index) {
         tree_mutex_.lock_shared();
-        auto node = find_leaf_node_(index);
+        bool exclusive = false;
+        auto node = find_leaf_node_for_read_(index, &exclusive);
         bool result = false;
         if (node) {
             result = node->contains_index(index);
-            node->unlock_shared();
+            unlock_leaf_(node, exclusive);
         }
         tree_mutex_.unlock_shared();
         return result;
@@ -1099,11 +1100,12 @@ namespace core::b_plus_tree {
 
     bool btree_t::contains(const index_t& index, item_data item) {
         tree_mutex_.lock_shared();
-        auto node = find_leaf_node_(index);
+        bool exclusive = false;
+        auto node = find_leaf_node_for_read_(index, &exclusive);
         bool result = false;
         if (node) {
             result = node->contains(index, item);
-            node->unlock_shared();
+            unlock_leaf_(node, exclusive);
         }
         tree_mutex_.unlock_shared();
         return result;
@@ -1111,11 +1113,12 @@ namespace core::b_plus_tree {
 
     size_t btree_t::item_count(const index_t& index) {
         tree_mutex_.lock_shared();
-        auto node = find_leaf_node_(index);
+        bool exclusive = false;
+        auto node = find_leaf_node_for_read_(index, &exclusive);
         size_t result = 0;
         if (node) {
             result = node->item_count(index);
-            node->unlock_shared();
+            unlock_leaf_(node, exclusive);
         }
         tree_mutex_.unlock_shared();
         return result;
@@ -1123,11 +1126,12 @@ namespace core::b_plus_tree {
 
     btree_t::item_data btree_t::get_item(const index_t& index, size_t position) {
         tree_mutex_.lock_shared();
-        auto node = find_leaf_node_(index);
+        bool exclusive = false;
+        auto node = find_leaf_node_for_read_(index, &exclusive);
         item_data result = {nullptr, 0};
         if (node) {
             result = node->get_item(index, position);
-            node->unlock_shared();
+            unlock_leaf_(node, exclusive);
         }
         tree_mutex_.unlock_shared();
         return result;
@@ -1135,10 +1139,11 @@ namespace core::b_plus_tree {
 
     void btree_t::get_items(std::vector<item_data>& result, const index_t& index) {
         tree_mutex_.lock_shared();
-        auto node = find_leaf_node_(index);
+        bool exclusive = false;
+        auto node = find_leaf_node_for_read_(index, &exclusive);
         if (node) {
             node->get_items(result, index);
-            node->unlock_shared();
+            unlock_leaf_(node, exclusive);
         }
         tree_mutex_.unlock_shared();
     }
@@ -1187,6 +1192,51 @@ namespace core::b_plus_tree {
             parent->unlock_shared();
         }
         return static_cast<leaf_node_t*>(current_node);
+    }
+
+    btree_t::leaf_node_t* btree_t::find_leaf_node_exclusive_(const index_t& index) {
+        if (root_ == nullptr) {
+            return nullptr;
+        }
+
+        base_node_t* current_node = root_;
+        base_node_t* parent = nullptr;
+
+        while (current_node->is_inner_node()) {
+            current_node->lock_shared();
+            if (parent) {
+                parent->unlock_shared();
+            }
+            parent = current_node;
+            current_node = static_cast<inner_node_t*>(current_node)->find_node(index);
+        }
+
+        current_node->lock_exclusive();
+        if (parent) {
+            parent->unlock_shared();
+        }
+        return static_cast<leaf_node_t*>(current_node);
+    }
+
+    btree_t::leaf_node_t* btree_t::find_leaf_node_for_read_(const index_t& index, bool* exclusive) {
+        *exclusive = false;
+        leaf_node_t* leaf = find_leaf_node_(index);
+        // the shared lock keeps it so: a load or an eviction needs the leaf exclusively
+        if (leaf == nullptr || leaf->resident(index)) {
+            return leaf;
+        }
+        leaf->unlock_shared();
+        // a writer may split or merge the leaf between the two locks, so it is found again
+        *exclusive = true;
+        return find_leaf_node_exclusive_(index);
+    }
+
+    void btree_t::unlock_leaf_(leaf_node_t* leaf, bool exclusive) {
+        if (exclusive) {
+            leaf->unlock_exclusive();
+        } else {
+            leaf->unlock_shared();
+        }
     }
 
     size_t btree_t::append_estimate_(const leaf_node_t* leaf, const index_t& index, item_data item) const {

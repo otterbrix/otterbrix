@@ -470,7 +470,7 @@ TEST_CASE("core::file::filesystem::lock") {
 
     auto open_descriptors = [] {
         std::size_t count = 0;
-        for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+        for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator("/dev/fd")) {
             ++count;
         }
         return count;
@@ -484,6 +484,7 @@ TEST_CASE("core::file::filesystem::lock") {
         const pid_t child = ::fork();
         REQUIRE(child >= 0);
         if (child == 0) {
+            ::close(release[1]);
             local_file_system_t child_fs;
             auto held = open_file(child_fs, fname, file_flags::READ | file_flags::WRITE, file_lock_type::WRITE_LOCK);
             const char ready = held ? 'y' : 'n';

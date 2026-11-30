@@ -1,6 +1,7 @@
 #include "oid_reservation.hpp"
 
 #include <core/file/local_file_system.hpp>
+#include <core/tracy/tracy.hpp>
 
 #include <absl/crc/crc32c.h>
 
@@ -83,6 +84,7 @@ namespace services::disk {
 
     core::result_wrapper_t<components::catalog::oid_t> read_oid_reservation(std::pmr::memory_resource* resource,
                                                                             const std::filesystem::path& db_path) {
+        OTB_ZONE_N("disk::read_oid_reservation");
         core::filesystem::local_file_system_t fs;
         const auto path = oid_reservation_path(db_path);
         if (!core::filesystem::file_exists(fs, path)) {
@@ -113,6 +115,7 @@ namespace services::disk {
     core::error_t persist_oid_reservation(std::pmr::memory_resource* resource,
                                           const std::filesystem::path& db_path,
                                           components::catalog::oid_t bound) {
+        OTB_ZONE_N("disk::persist_oid_reservation");
         std::uint32_t record[2] = {static_cast<unsigned>(bound), 0};
         record[1] = oid_sidecar_crc(&record[0], sizeof(record[0]));
         return replace_file_durably(resource, oid_reservation_path(db_path), record, sizeof(record), "oid reservation");

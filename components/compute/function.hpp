@@ -404,9 +404,11 @@ namespace components::compute {
     };
 
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
+    // A function appended here resolves from the in-memory registry on every catalog; an older data dir does not
+    // grow the pg_proc row a fresh bootstrap seeds for it (no builtin catch-up yet), so pg_proc is short a row there.
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 30> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 33> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -436,10 +438,20 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"date_trunc", 26},
         std::pair<std::string, function_uid>{"date_part", 27},
         std::pair<std::string, function_uid>{"timezone", 28},
-        std::pair<std::string, function_uid>{"format_type", 29}};
+        std::pair<std::string, function_uid>{"format_type", 29},
+        std::pair<std::string, function_uid>{"concat", 30},
+        std::pair<std::string, function_uid>{"concat_op", 31},
+        std::pair<std::string, function_uid>{"md5", 32}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
+    inline constexpr function_uid concat_uid = 30;
+    inline constexpr std::string_view concat_name = "concat";
+    // `a || b`: PostgreSQL's NULL-propagating concatenation, distinct from concat()'s NULL-skipping one.
+    inline constexpr function_uid concat_op_uid = 31;
+    inline constexpr std::string_view concat_op_name = "concat_op";
+    inline constexpr function_uid md5_uid = 32;
+    inline constexpr std::string_view md5_name = "md5";
     inline constexpr function_uid like_match_uid = 17;
     inline constexpr std::string_view like_match_name = "like_match";
     // boolean_test(value, test): what x IS [NOT] TRUE / FALSE / UNKNOWN lower to (PostgreSQL 18 BooleanTest).
@@ -473,6 +485,8 @@ namespace components::compute {
     void register_boolean_test_function(function_registry_t& registry);
     void register_datetime_functions(function_registry_t& registry);
     void register_catalog_functions(function_registry_t& registry);
+    // Appended after every other stage: concat (NULL-skipping), concat_op (`||`, NULL-propagating) and md5.
+    void register_semantic_string_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

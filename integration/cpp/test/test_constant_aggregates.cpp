@@ -162,3 +162,37 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
         CHECK(c->size() == 2);
     }
 }
+
+// E5: `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
+TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/concat"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+
+    const auto text = [&](const std::string& sql) -> std::string {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        INFO(sql);
+        REQUIRE(c->is_success());
+        REQUIRE(c->size() == 1);
+        auto v = c->get<std::string_view>(0, 0);
+        REQUIRE_FALSE(v.has_error());
+        return std::string{v.value()};
+    };
+    const auto is_null = [&](const std::string& sql) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        REQUIRE(c->size() == 1);
+        auto cell = c->is_null(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        return cell.value();
+    };
+
+    CHECK(text("SELECT 'a' || 'b';") == "ab");
+    CHECK(is_null("SELECT 'a' || NULL::text;"));
+    CHECK(is_null("SELECT NULL::text || 'b';"));
+    CHECK(text("SELECT concat('a', NULL::text, 'b');") == "ab");
+    CHECK(text("SELECT md5('abc');") == "900150983cd24fb0d6963f7d28e17f72");
+    CHECK(text("SELECT md5('');") == "d41d8cd98f00b204e9800998ecf8427e");
+}

@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -851,5 +852,248 @@ namespace components::compute {
 
     // WARNING: the uid must mirror the DEFAULT_FUNCTIONS entry boolean_test (23).
     void register_boolean_test_function(function_registry_t& r) { r.add_builtin(make_boolean_test_func(r.resource())); }
+
+
+    // ── concat / concat_op / md5 (E5) ─────────────────────────────────────────
+
+    // MD5 (RFC 1321), self-contained: the lane packs the engines' libs only, and OpenSSL is not a dependency of them.
+    struct md5_state_t {
+        std::uint32_t a{0x67452301u};
+        std::uint32_t b{0xefcdab89u};
+        std::uint32_t c{0x98badcfeu};
+        std::uint32_t d{0x10325476u};
+        std::uint64_t length{0};
+        unsigned char block[64]{};
+        std::size_t used{0};
+    };
+
+    std::uint32_t md5_rotl(std::uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
+
+    void md5_transform(md5_state_t& state, const unsigned char* block) {
+        static constexpr std::uint32_t k[64] = {
+            0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu, 0x4787c62au, 0xa8304613u,
+            0xfd469501u, 0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u,
+            0xa679438eu, 0x49b40821u, 0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau, 0xd62f105du,
+            0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u, 0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+            0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u,
+            0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u, 0x289b7ec6u, 0xeaa127fau,
+            0xd4ef3085u, 0x04881d05u, 0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u, 0xf4292244u,
+            0x432aff97u, 0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+            0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u, 0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu,
+            0xeb86d391u};
+        static constexpr int r[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+                                      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                                      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+                                      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+        std::uint32_t m[16];
+        for (int i = 0; i < 16; ++i) {
+            m[i] = static_cast<std::uint32_t>(block[i * 4]) | (static_cast<std::uint32_t>(block[i * 4 + 1]) << 8) |
+                   (static_cast<std::uint32_t>(block[i * 4 + 2]) << 16) |
+                   (static_cast<std::uint32_t>(block[i * 4 + 3]) << 24);
+        }
+        std::uint32_t a = state.a, b = state.b, c = state.c, d = state.d;
+        for (int i = 0; i < 64; ++i) {
+            std::uint32_t f;
+            int g;
+            if (i < 16) {
+                f = (b & c) | (~b & d);
+                g = i;
+            } else if (i < 32) {
+                f = (d & b) | (~d & c);
+                g = (5 * i + 1) % 16;
+            } else if (i < 48) {
+                f = b ^ c ^ d;
+                g = (3 * i + 5) % 16;
+            } else {
+                f = c ^ (b | ~d);
+                g = (7 * i) % 16;
+            }
+            const std::uint32_t tmp = d;
+            d = c;
+            c = b;
+            b = b + md5_rotl(a + f + k[i] + m[g], r[i]);
+            a = tmp;
+        }
+        state.a += a;
+        state.b += b;
+        state.c += c;
+        state.d += d;
+    }
+
+    void md5_update(md5_state_t& state, const unsigned char* data, std::size_t size) {
+        state.length += size;
+        while (size > 0) {
+            const std::size_t take = std::min<std::size_t>(size, 64 - state.used);
+            std::memcpy(state.block + state.used, data, take);
+            state.used += take;
+            data += take;
+            size -= take;
+            if (state.used == 64) {
+                md5_transform(state, state.block);
+                state.used = 0;
+            }
+        }
+    }
+
+    std::string md5_hex(std::string_view text) {
+        md5_state_t state;
+        md5_update(state, reinterpret_cast<const unsigned char*>(text.data()), text.size());
+        const std::uint64_t bits = state.length * 8;
+        const unsigned char pad = 0x80;
+        md5_update(state, &pad, 1);
+        const unsigned char zero = 0;
+        while (state.used != 56) {
+            md5_update(state, &zero, 1);
+        }
+        unsigned char length[8];
+        for (int i = 0; i < 8; ++i) {
+            length[i] = static_cast<unsigned char>((bits >> (8 * i)) & 0xFF);
+        }
+        md5_update(state, length, 8);
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string out(32, '0');
+        const std::uint32_t words[4] = {state.a, state.b, state.c, state.d};
+        for (int w = 0; w < 4; ++w) {
+            for (int i = 0; i < 4; ++i) {
+                const auto byte = static_cast<unsigned char>((words[w] >> (8 * i)) & 0xFF);
+                const auto at = static_cast<std::size_t>(w * 4 + i) * 2;
+                out[at] = hex[byte >> 4];
+                out[at + 1] = hex[byte & 0x0F];
+            }
+        }
+        return out;
+    }
+
+    core::error_t vector_md5(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        const auto& strings = inputs.data.front();
+        const auto* source = strings.data<std::string_view>();
+        auto* heap = static_cast<string_vector_buffer_t*>(output.auxiliary().get());
+        auto* rows = output.data<std::string_view>();
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            if (strings.is_null(row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            const std::string digest = md5_hex(source[row]);
+            auto* copy = reinterpret_cast<char*>(heap->empty_string(digest.size()));
+            std::copy(digest.begin(), digest.end(), copy);
+            rows[row] = std::string_view{copy, digest.size()};
+            output.set_null(row, false);
+        }
+        return core::error_t::no_error();
+    }
+
+    // concat_op (`||`): NULL when either operand is NULL.
+    core::error_t vector_concat_op(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        const auto& left = inputs.data[0];
+        const auto& right = inputs.data[1];
+        const auto* lhs = left.data<std::string_view>();
+        const auto* rhs = right.data<std::string_view>();
+        auto* heap = static_cast<string_vector_buffer_t*>(output.auxiliary().get());
+        auto* rows = output.data<std::string_view>();
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            if (left.is_null(row) || right.is_null(row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            const std::size_t size = lhs[row].size() + rhs[row].size();
+            auto* copy = reinterpret_cast<char*>(heap->empty_string(size));
+            std::copy(lhs[row].begin(), lhs[row].end(), copy);
+            std::copy(rhs[row].begin(), rhs[row].end(), copy + lhs[row].size());
+            rows[row] = std::string_view{copy, size};
+            output.set_null(row, false);
+        }
+        return core::error_t::no_error();
+    }
+
+    // concat(...): NULL arguments skipped (PostgreSQL's concat); all-NULL answers the empty string.
+    core::error_t vector_concat(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        auto* heap = static_cast<string_vector_buffer_t*>(output.auxiliary().get());
+        auto* rows = output.data<std::string_view>();
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            std::size_t size = 0;
+            for (const auto& column : inputs.data) {
+                if (!column.is_null(row)) {
+                    size += column.data<std::string_view>()[row].size();
+                }
+            }
+            auto* copy = reinterpret_cast<char*>(heap->empty_string(size));
+            std::size_t at = 0;
+            for (const auto& column : inputs.data) {
+                if (column.is_null(row)) {
+                    continue;
+                }
+                const auto text = column.data<std::string_view>()[row];
+                std::copy(text.begin(), text.end(), copy + at);
+                at += text.size();
+            }
+            rows[row] = std::string_view{copy, size};
+            output.set_null(row, false);
+        }
+        return core::error_t::no_error();
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_concat_func(std::pmr::memory_resource* resource,
+                                                                       bool null_propagating) {
+        function_doc doc{resource,
+                         null_propagating ? "String concatenation (`||`)" : "String concatenation",
+                         null_propagating ? "a || b -> text; NULL when either operand is NULL"
+                                          : "concat(a, b[, ...]) -> text; NULL arguments are skipped",
+                         {"value"},
+                         false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      std::string{null_propagating ? "concat_op"
+                                                                                                   : "concat"},
+                                                                      null_propagating ? arity::binary()
+                                                                                       : arity::var_args(2),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{6},
+                                                                      volatility_t::immutable);
+        const auto text = parameter_type::exact(logical_type::TEXT);
+        auto add = [&](std::size_t arity_count) {
+            std::pmr::vector<parameter_type> inputs(resource);
+            inputs.reserve(arity_count);
+            for (std::size_t i = 0; i < arity_count; ++i) {
+                inputs.push_back(text);
+            }
+            kernel_signature_t sig(function_type_t::vector,
+                                   std::move(inputs),
+                                   std::pmr::vector<output_type>({output_type::fixed(logical_type::TEXT)}, resource));
+            vector_kernel k(std::move(sig), null_propagating ? vector_concat_op : vector_concat);
+            [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+            assert(!added.contains_error() && "concat kernel must fit the declared slots and arity");
+        };
+        if (null_propagating) {
+            add(2);
+        } else {
+            for (std::size_t n = 2; n <= 6; ++n) {
+                add(n);
+            }
+        }
+        return fn;
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_md5_func(std::pmr::memory_resource* resource) {
+        function_doc doc{resource, "MD5 hash", "md5(text) -> text; 32 lower-case hex characters", {"text"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      "md5",
+                                                                      arity::unary(),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::immutable);
+        kernel_signature_t sig(function_type_t::vector,
+                               {parameter_type::exact(logical_type::TEXT)},
+                               {output_type::fixed(logical_type::TEXT)});
+        vector_kernel k(std::move(sig), vector_md5);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "md5 kernel must fit the declared slots and arity");
+        return fn;
+    }
+
+    void register_semantic_string_functions(function_registry_t& r) {
+        r.add_builtin(make_concat_func(r.resource(), false));
+        r.add_builtin(make_concat_func(r.resource(), true));
+        r.add_builtin(make_md5_func(r.resource()));
+    }
 
 } // namespace components::compute

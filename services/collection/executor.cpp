@@ -454,7 +454,7 @@ namespace services::collection::executor {
                         break;
                     case static_cast<unsigned>(wk::pg_class_table): {
                         const auto* table = resolves.table_md(drop->target());
-                        reaches = table != nullptr && table->address.is_remote();
+                        reaches = table != nullptr && !table->connection.t.empty();
                         break;
                     }
                     default:

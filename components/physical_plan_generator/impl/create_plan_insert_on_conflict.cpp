@@ -19,9 +19,10 @@ namespace services::planner::impl {
         }
         const auto* insert = static_cast<const components::logical_plan::node_insert_t*>(insert_node);
         VALUE_OR_RETURN(auto address, storage_address_of(context, insert->table_oid()));
+        const auto* table = context.table_metadata_for(insert->table_oid());
         // A backend that took the statement whole answers ON CONFLICT itself; otterbrix cannot find a backend's
         // conflicting row.
-        if (address.is_remote()) {
+        if (table != nullptr && !table->connection.t.empty()) {
             std::pmr::string what{"INSERT ... ON CONFLICT into table \"", context.resource};
             what += full_name_of(context, insert->table_oid());
             what += "\" of connection \"";

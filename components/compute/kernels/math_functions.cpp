@@ -264,24 +264,6 @@ namespace {
         return fn;
     }
 
-    // Calls `apply` for every row of no NULL argument; the other rows answer NULL.
-    template<typename Apply>
-    core::error_t for_each_strict(const data_chunk_t& inputs, vector_t& output, Apply&& apply) {
-        const bool all_valid = all_inputs_valid(inputs);
-        for (uint64_t row = 0; row < inputs.size(); row++) {
-            if (!all_valid && row_contains_null(inputs, row)) {
-                output.set_null(row, true);
-                continue;
-            }
-            if constexpr (std::is_same_v<std::invoke_result_t<Apply&, uint64_t>, core::error_t>) {
-                RETURN_IF_ERROR(apply(row));
-            } else {
-                apply(row);
-            }
-        }
-        return core::error_t::no_error();
-    }
-
     template<typename T>
     inline constexpr bool is_unsigned_integer = std::is_same_v<T, uint128_t> || std::is_unsigned_v<T>;
 

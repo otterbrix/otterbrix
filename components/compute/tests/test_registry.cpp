@@ -71,14 +71,52 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->num_kernels() == 1);
             } else if (name == "timezone") {
                 // timezone(zone text | interval, timestamp | timestamptz | timetz): (text, timetz) is volatile, a
-                // builtin of its own
-                REQUIRE(fn->fn_arity().num_args == 2);
+                // builtin of its own, and so is the stable timezone(timestamp | timestamptz | timetz)
                 REQUIRE(fn->fn_arity().varargs == false);
                 if (fn->volatility() == volatility_t::volatile_) {
+                    REQUIRE(fn->fn_arity().num_args == 2);
                     REQUIRE(fn->num_kernels() == 1);
+                } else if (fn->volatility() == volatility_t::stable) {
+                    REQUIRE(fn->fn_arity().num_args == 1);
+                    REQUIRE(fn->num_kernels() == 3);
                 } else {
+                    REQUIRE(fn->fn_arity().num_args == 2);
                     REQUIRE(fn->num_kernels() == 5);
                 }
+            } else if (name == "now" || name == "transaction_timestamp" || name == "statement_timestamp" ||
+                       name == "clock_timestamp" || name == "timeofday" || name == "current_date") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "current_time" || name == "current_timestamp" || name == "localtime" ||
+                       name == "localtimestamp") {
+                // current_time [(precision)]
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "make_interval") {
+                // a kernel per number of fields given, 0 to 7
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 8);
+            } else if (name == "make_date" || name == "make_time" || name == "date_bin") {
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "make_timestamp" || name == "make_timestamptz") {
+                // make_timestamptz(year, month, day, hour, min, sec [, zone])
+                REQUIRE(fn->fn_arity().num_args == 6);
+                REQUIRE(fn->num_kernels() == (name == "make_timestamp" ? 1 : 2));
+            } else if (name == "date_add" || name == "date_subtract") {
+                // date_add(timestamptz, interval [, zone])
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "overlaps") {
+                // an end or a length in either period, and a form of four times
+                REQUIRE(fn->fn_arity().num_args == 4);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 5);
             } else if (name == "format_type") {
                 // format_type(type_oid, typmod) and the three lists of the types the place sees the executor binds
                 REQUIRE(fn->fn_arity().num_args == 5);

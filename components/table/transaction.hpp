@@ -8,6 +8,7 @@
 #include <components/session/session.hpp>
 #include <components/table/row_version_manager.hpp>
 #include <components/table/storage_address.hpp>
+#include <core/date/date_types.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <memory_resource>
@@ -154,6 +155,9 @@ namespace components::table {
         // The next statement of the block, as PostgreSQL 18's CommandCounterIncrement: its writes carry the new number.
         void start_command() noexcept { ++command_id_; }
         uint64_t start_time() const { return start_time_; }
+        // The wall clock as the transaction began, set by the statement that opened it.
+        core::date::timestamptz_t began_at() const noexcept { return began_at_; }
+        void set_began_at(core::date::timestamptz_t instant) noexcept { began_at_ = instant; }
         uint64_t commit_id() const { return commit_id_; }
         session::session_id_t session() const { return session_; }
 
@@ -303,6 +307,7 @@ namespace components::table {
         session::session_id_t session_;
         uint64_t transaction_id_;
         uint64_t start_time_;
+        core::date::timestamptz_t began_at_{};
         uint64_t commit_id_{0};
         transaction_state_t state_{transaction_state_t::active};
         transaction_scope_t scope_;

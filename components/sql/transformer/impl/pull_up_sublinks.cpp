@@ -183,7 +183,17 @@ namespace components::sql::transform {
                                                 "tanh",
                                                 "asinh",
                                                 "acosh",
-                                                "atanh"};
+                                                "atanh",
+                                                "make_date",
+                                                "make_time",
+                                                "make_timestamp",
+                                                "make_interval",
+                                                "to_timestamp",
+                                                "date_bin",
+                                                "isfinite",
+                                                "justify_days",
+                                                "justify_hours",
+                                                "justify_interval"};
             for (const char* known : names) {
                 if (name == known) {
                     return true;

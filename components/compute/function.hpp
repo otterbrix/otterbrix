@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 153> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 179> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -559,7 +559,33 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"regr_sxy", 149},
         std::pair<std::string, function_uid>{"regr_slope", 150},
         std::pair<std::string, function_uid>{"regr_intercept", 151},
-        std::pair<std::string, function_uid>{"regr_r2", 152}};
+        std::pair<std::string, function_uid>{"regr_r2", 152},
+        std::pair<std::string, function_uid>{"now", 153},
+        std::pair<std::string, function_uid>{"transaction_timestamp", 154},
+        std::pair<std::string, function_uid>{"statement_timestamp", 155},
+        std::pair<std::string, function_uid>{"clock_timestamp", 156},
+        std::pair<std::string, function_uid>{"timeofday", 157},
+        std::pair<std::string, function_uid>{"current_date", 158},
+        std::pair<std::string, function_uid>{"current_time", 159},
+        std::pair<std::string, function_uid>{"current_timestamp", 160},
+        std::pair<std::string, function_uid>{"localtime", 161},
+        std::pair<std::string, function_uid>{"localtimestamp", 162},
+        std::pair<std::string, function_uid>{"timezone", 163},
+        std::pair<std::string, function_uid>{"make_date", 164},
+        std::pair<std::string, function_uid>{"make_time", 165},
+        std::pair<std::string, function_uid>{"make_timestamp", 166},
+        std::pair<std::string, function_uid>{"make_timestamptz", 167},
+        std::pair<std::string, function_uid>{"make_interval", 168},
+        std::pair<std::string, function_uid>{"to_timestamp", 169},
+        std::pair<std::string, function_uid>{"age", 170},
+        std::pair<std::string, function_uid>{"date_add", 171},
+        std::pair<std::string, function_uid>{"date_subtract", 172},
+        std::pair<std::string, function_uid>{"date_bin", 173},
+        std::pair<std::string, function_uid>{"isfinite", 174},
+        std::pair<std::string, function_uid>{"justify_days", 175},
+        std::pair<std::string, function_uid>{"justify_hours", 176},
+        std::pair<std::string, function_uid>{"justify_interval", 177},
+        std::pair<std::string, function_uid>{"overlaps", 178}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -599,6 +625,7 @@ namespace components::compute {
     void register_text_functions(function_registry_t& registry);
     void register_numeric_functions(function_registry_t& registry);
     void register_aggregate_functions(function_registry_t& registry);
+    void register_clock_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

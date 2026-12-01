@@ -42,11 +42,11 @@ namespace components::operators {
         , check_predicates_(std::move(check_predicates))
         , check_params_(std::move(check_params)) {}
 
-    actor_zeta::unique_future<void> operator_check_constraint_t::await_async_and_resume(pipeline::context_t* /*ctx*/) {
+    actor_zeta::unique_future<void> operator_check_constraint_t::await_async_and_resume(pipeline::context_t* ctx) {
         // SYNCHRONOUS validation routed through the async-finalize drive so it runs
         // AFTER the DML child's await (which snapshots the written rows into
         // constraint_input()). No cross-actor await — completes immediately.
-        validate_();
+        validate_(ctx->execution_context);
         if (has_error()) {
             co_return;
         }
@@ -139,7 +139,7 @@ namespace components::operators {
         return bound;
     }
 
-    void operator_check_constraint_t::validate_() {
+    void operator_check_constraint_t::validate_(const components::graph_execution_context& graph_context) {
         if (!left_)
             return;
         written_ = left_->written();
@@ -166,7 +166,6 @@ namespace components::operators {
                 break;
             }
         }
-        const components::graph_execution_context graph_context{};
         if (schema_chunk != nullptr && !check_predicates_.empty()) {
             checks.reserve(check_predicates_.size());
             for (const auto& entry : check_predicates_) {

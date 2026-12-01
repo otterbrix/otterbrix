@@ -26,6 +26,9 @@ namespace components {
         core::date::time_zone_t session_tz{};
         catalog::oid_t table_oid{catalog::INVALID_OID};
         catalog::oid_t database_oid{catalog::INVALID_OID};
+        // When the transaction and the statement began, for a block whose conditions the storage evaluates.
+        core::date::timestamptz_t transaction_time{};
+        core::date::timestamptz_t statement_time{};
     };
 
 } // namespace components

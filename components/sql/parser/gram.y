@@ -13722,6 +13722,12 @@ a_expr:		c_expr									{ $$ = $1; }
 											   list_make2(resource, $5, $1),
 											   @2);
 				}
+			| a_expr AT LOCAL						%prec AT
+				{
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "timezone"),
+											   list_make1(resource, $1),
+											   @2);
+				}
 		/*
 		 * These operators must be called out explicitly in order to make use
 		 * of bison's automatic operator-precedence handling.  All other
@@ -14437,52 +14443,16 @@ func_expr_common_subexpr:
 				}
 			| CURRENT_DATE
 				{
-					/*
-					 * Translate as "'now'::text::date".
-					 *
-					 * We cannot use "'now'::date" because coerce_type() will
-					 * immediately reduce that to a constant representing
-					 * today's date.  We need to delay the conversion until
-					 * runtime, else the wrong things will happen when
-					 * CURRENT_DATE is used in a column default value or rule.
-					 *
-					 * This could be simplified if we had a way to generate
-					 * an expression tree representing runtime application
-					 * of type-input conversion functions.  (As of PG 7.3
-					 * that is actually possible, but not clear that we want
-					 * to rely on it.)
-					 *
-					 * The token location is attached to the run-time
-					 * typecast, not to the Const, for the convenience of
-					 * pg_stat_statements (which doesn't want these constructs
-					 * to appear to be replaceable constants).
-					 */
-					Node *n;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					$$ = makeTypeCast(resource, n, SystemTypeName(resource, "date"), @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "current_date"), NIL, @1);
 				}
 			| CURRENT_TIME
 				{
-					/*
-					 * Translate as "'now'::text::timetz".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					$$ = makeTypeCast(resource, n, SystemTypeName(resource, "timetz"), @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "current_time"), NIL, @1);
 				}
 			| CURRENT_TIME '(' Iconst ')'
 				{
-					/*
-					 * Translate as "'now'::text::timetz(n)".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					TypeName *d;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					d = SystemTypeName(resource, "timetz");
-					d->typmods = list_make1(resource, makeIntConst(resource, $3, @3));
-					$$ = makeTypeCast(resource, n, d, @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "current_time"),
+											   list_make1(resource, makeIntConst(resource, $3, @3)), @1);
 				}
 			| CURRENT_TIMESTAMP
 				{
@@ -14494,62 +14464,26 @@ func_expr_common_subexpr:
 				}
 			| CURRENT_TIMESTAMP '(' Iconst ')'
 				{
-					/*
-					 * Translate as "'now'::text::timestamptz(n)".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					TypeName *d;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					d = SystemTypeName(resource, "timestamptz");
-					d->typmods = list_make1(resource, makeIntConst(resource, $3, @3));
-					$$ = makeTypeCast(resource, n, d, @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "current_timestamp"),
+											   list_make1(resource, makeIntConst(resource, $3, @3)), @1);
 				}
 			| LOCALTIME
 				{
-					/*
-					 * Translate as "'now'::text::time".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					$$ = makeTypeCast(resource, (Node *)n, SystemTypeName(resource, "time"), @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "localtime"), NIL, @1);
 				}
 			| LOCALTIME '(' Iconst ')'
 				{
-					/*
-					 * Translate as "'now'::text::time(n)".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					TypeName *d;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					d = SystemTypeName(resource, "time");
-					d->typmods = list_make1(resource, makeIntConst(resource, $3, @3));
-					$$ = makeTypeCast(resource, (Node *)n, d, @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "localtime"),
+											   list_make1(resource, makeIntConst(resource, $3, @3)), @1);
 				}
 			| LOCALTIMESTAMP
 				{
-					/*
-					 * Translate as "'now'::text::timestamp".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					$$ = makeTypeCast(resource, n, SystemTypeName(resource, "timestamp"), @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "localtimestamp"), NIL, @1);
 				}
 			| LOCALTIMESTAMP '(' Iconst ')'
 				{
-					/*
-					 * Translate as "'now'::text::timestamp(n)".
-					 * See comments for CURRENT_DATE.
-					 */
-					Node *n;
-					TypeName *d;
-					n = makeStringConstCast(resource, "now", -1, SystemTypeName(resource, "text"));
-					d = SystemTypeName(resource, "timestamp");
-					d->typmods = list_make1(resource, makeIntConst(resource, $3, @3));
-					$$ = makeTypeCast(resource, n, d, @1);
+					$$ = (Node *) makeFuncCall(resource, SystemFuncName(resource, "localtimestamp"),
+											   list_make1(resource, makeIntConst(resource, $3, @3)), @1);
 				}
 			| CURRENT_ROLE
 				{

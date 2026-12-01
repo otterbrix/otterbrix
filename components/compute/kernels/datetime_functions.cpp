@@ -7,9 +7,15 @@
 
 #include <absl/time/civil_time.h>
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -1261,6 +1267,689 @@ namespace {
         return fn;
     }
 
+    // ── The clock ────────────────────────────────────────────────────────────────────────────────────────────
+
+    core::error_t out_of_range(std::pmr::memory_resource* resource, std::string_view type) {
+        std::pmr::string what{type, resource};
+        what.append(" out of range");
+        return core::error_t{core::error_code_t::numeric_value_out_of_range, std::move(what)};
+    }
+
+    enum class beginning_t : uint8_t
+    {
+        transaction,
+        statement
+    };
+
+    template<beginning_t beginning>
+    core::error_t vector_statement_clock(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        const auto* settings = ctx.exec_context().settings();
+        if (settings == nullptr) {
+            return no_settings(ctx.exec_context().resource());
+        }
+        std::fill_n(output.data<core::date::timestamptz_t>(),
+                    inputs.size(),
+                    beginning == beginning_t::transaction ? settings->transaction_time : settings->statement_time);
+        return core::error_t::no_error();
+    }
+
+    core::error_t vector_clock_timestamp(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        auto* destination = output.data<core::date::timestamptz_t>();
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            destination[row] = core::date::utc_now();
+        }
+        return core::error_t::no_error();
+    }
+
+    // As clock_timestamp(), spelled "Wed Feb 26 14:28:07.269000 2026 +01" in the session's zone.
+    core::error_t vector_timeofday(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        constexpr std::string_view weekdays[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+        constexpr std::string_view months[] =
+            {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        const auto* settings = ctx.exec_context().settings();
+        if (settings == nullptr) {
+            return no_settings(ctx.exec_context().resource());
+        }
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            const auto instant = core::date::utc_now();
+            const auto [civil, fraction] = civil_of(settings->timezone_offset.to_local(instant).value.count());
+            const auto offset = settings->timezone_offset.offset_at(instant).count();
+            const auto magnitude = offset < 0 ? -offset : offset;
+            std::array<char, 64> text;
+            int written = std::snprintf(text.data(),
+                                        text.size(),
+                                        "%s %s %02d %02d:%02d:%02d.%06d %04d %c%02d",
+                                        weekdays[weekday_from_monday(absl::CivilDay{civil})].data(),
+                                        months[civil.month() - 1].data(),
+                                        civil.day(),
+                                        civil.hour(),
+                                        civil.minute(),
+                                        civil.second(),
+                                        static_cast<int>(fraction),
+                                        static_cast<int>(civil.year()),
+                                        offset < 0 ? '-' : '+',
+                                        static_cast<int>(magnitude / 3600));
+            if (magnitude % 3600 != 0) {
+                written += std::snprintf(text.data() + written,
+                                         text.size() - static_cast<size_t>(written),
+                                         ":%02d",
+                                         static_cast<int>(magnitude % 3600 / 60));
+            }
+            output.set_value(row, std::string_view{text.data(), static_cast<size_t>(written)});
+        }
+        return core::error_t::no_error();
+    }
+
+    // `micros` to `digits` digits of a second, halves away from zero.
+    int64_t round_to_precision(int64_t micros, int64_t digits) {
+        if (digits >= 6) {
+            return micros;
+        }
+        int64_t unit = micros_per_second;
+        for (int64_t digit = 0; digit < digits; digit++) {
+            unit /= 10;
+        }
+        const int64_t half = micros < 0 ? -unit / 2 : unit / 2;
+        return (micros + half) / unit * unit;
+    }
+
+    enum class wall_t : uint8_t
+    {
+        date,
+        time,
+        timetz,
+        timestamp,
+        timestamptz
+    };
+
+    // CURRENT_DATE, LOCALTIME [(n)], CURRENT_TIME [(n)], LOCALTIMESTAMP [(n)] and CURRENT_TIMESTAMP (n): when the
+    // transaction began, as the session's zone reads it.
+    template<wall_t wall>
+    core::error_t vector_wall_clock(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* resource = ctx.exec_context().resource();
+        const auto* settings = ctx.exec_context().settings();
+        if (settings == nullptr) {
+            return no_settings(resource);
+        }
+        const auto& zone = settings->timezone_offset;
+        const auto instant = settings->transaction_time;
+        const auto local = zone.to_local(instant).value;
+        const auto [day, time] = core::date::split_timestamp(local);
+        const int64_t* digits = inputs.column_count() > 0 ? inputs.data[0].data<int64_t>() : nullptr;
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            const int64_t precision = digits == nullptr ? 6 : digits[row];
+            if (precision < 0) {
+                return core::error_t{core::error_code_t::invalid_parameter,
+                                     std::pmr::string{"a time precision must not be negative", resource}};
+            }
+            const auto rounded = [precision](core::date::microseconds value) {
+                return core::date::microseconds{round_to_precision(value.count(), precision)};
+            };
+            if constexpr (wall == wall_t::date) {
+                output.data<core::date::date_t>()[row] = core::date::date_t{day};
+            } else if constexpr (wall == wall_t::time) {
+                output.data<core::date::time_t>()[row] = core::date::time_t{rounded(time)};
+            } else if constexpr (wall == wall_t::timetz) {
+                output.set_value(row, core::date::timetz_t{rounded(time), zone.offset_at(instant)});
+            } else if constexpr (wall == wall_t::timestamp) {
+                output.data<core::date::timestamp_t>()[row] = core::date::timestamp_t{rounded(local)};
+            } else {
+                output.data<core::date::timestamptz_t>()[row] = core::date::timestamptz_t{rounded(instant.value)};
+            }
+            return core::error_t::no_error();
+        });
+    }
+
+    // timezone(value), what AT LOCAL lowers to: timezone(zone, value) with the session's zone.
+    template<wall_t from>
+    core::error_t vector_timezone_local(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        const auto* settings = ctx.exec_context().settings();
+        if (settings == nullptr) {
+            return no_settings(ctx.exec_context().resource());
+        }
+        const auto& zone = settings->timezone_offset;
+        const auto& values = inputs.data.front();
+        return for_each_strict(inputs, output, [&](uint64_t row) {
+            if constexpr (from == wall_t::timestamp) {
+                output.data<core::date::timestamptz_t>()[row] =
+                    zone.to_utc(values.data<core::date::timestamp_t>()[row]);
+            } else if constexpr (from == wall_t::timestamptz) {
+                output.data<core::date::timestamp_t>()[row] =
+                    zone.to_local(values.data<core::date::timestamptz_t>()[row]);
+            } else {
+                output.set_value(row,
+                                 shift_timetz(values.get_value<core::date::timetz_t>(row),
+                                              int64_t{zone.offset_at(settings->transaction_time).count()}));
+            }
+        });
+    }
+
+    // ── Construction ─────────────────────────────────────────────────────────────────────────────────────────
+
+    // The years std::chrono, and so the text form of a date, can name.
+    constexpr int64_t first_year = -4712;
+    constexpr int64_t last_year = 32'767;
+
+    // A negative year is BC; there is no year 0.
+    bool day_of_fields(int64_t year, int64_t month, int64_t day, int64_t* days) {
+        if (year == 0 || year < first_year - 1 || year > last_year || month < 1 || month > 12 || day < 1 || day > 31) {
+            return false;
+        }
+        const absl::CivilDay civil{year < 0 ? year + 1 : year, month, day};
+        if (civil.month() != month) {
+            return false;
+        }
+        *days = civil - absl::CivilDay{civil_epoch};
+        return true;
+    }
+
+    // 24:00:00 is the end of a day, and second 60 the start of the next minute.
+    bool micros_of_fields(int64_t hour, int64_t minute, double second, int64_t* micros) {
+        if (hour < 0 || hour > 24 || minute < 0 || minute > 59 || !(second >= 0.0 && second <= 60.0)) {
+            return false;
+        }
+        *micros = hour * micros_per_hour + minute * micros_per_minute +
+                  std::llround(second * static_cast<double>(micros_per_second));
+        return *micros <= micros_per_day;
+    }
+
+    core::error_t vector_make_date(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        const auto* years = inputs.data[0].data<int64_t>();
+        const auto* months = inputs.data[1].data<int64_t>();
+        const auto* days = inputs.data[2].data<int64_t>();
+        auto* destination = output.data<core::date::date_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            int64_t day = 0;
+            if (!day_of_fields(years[row], months[row], days[row], &day)) {
+                return out_of_range(ctx.exec_context().resource(), "date field value");
+            }
+            destination[row] = core::date::date_t{core::date::days{static_cast<int32_t>(day)}};
+            return core::error_t::no_error();
+        });
+    }
+
+    core::error_t vector_make_time(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        const auto* hours = inputs.data[0].data<int64_t>();
+        const auto* minutes = inputs.data[1].data<int64_t>();
+        const auto* seconds = inputs.data[2].data<double>();
+        auto* destination = output.data<core::date::time_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            int64_t micros = 0;
+            if (!micros_of_fields(hours[row], minutes[row], seconds[row], &micros)) {
+                return out_of_range(ctx.exec_context().resource(), "time field value");
+            }
+            destination[row] = core::date::time_t{core::date::microseconds{micros}};
+            return core::error_t::no_error();
+        });
+    }
+
+    // make_timestamp(year, month, day, hour, minute, second); make_timestamptz(... [, zone])
+    template<bool with_zone>
+    core::error_t vector_make_timestamp(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* resource = ctx.exec_context().resource();
+        const auto* settings = ctx.exec_context().settings();
+        const auto* zones = inputs.column_count() > 6 ? inputs.data[6].data<std::string_view>() : nullptr;
+        if (with_zone && zones == nullptr && settings == nullptr) {
+            return no_settings(resource);
+        }
+        const auto field = [&inputs](size_t column, uint64_t row) { return inputs.data[column].data<int64_t>()[row]; };
+        conversion_zone_cache_t zone;
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            int64_t day = 0;
+            int64_t micros = 0;
+            if (!day_of_fields(field(0, row), field(1, row), field(2, row), &day) ||
+                !micros_of_fields(field(3, row), field(4, row), inputs.data[5].data<double>()[row], &micros)) {
+                return out_of_range(resource, "date/time field value");
+            }
+            const core::date::timestamp_t local{core::date::microseconds{day * micros_per_day + micros}};
+            if constexpr (with_zone) {
+                if (zones != nullptr && !zone.load(zones[row])) {
+                    return zone_refusal(resource, zones[row]);
+                }
+                output.data<core::date::timestamptz_t>()[row] =
+                    (zones != nullptr ? zone.zone : settings->timezone_offset).to_utc(local);
+            } else {
+                output.data<core::date::timestamp_t>()[row] = local;
+            }
+            return core::error_t::no_error();
+        });
+    }
+
+    bool narrow(int64_t value, int32_t* narrowed) {
+        if (value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+        *narrowed = static_cast<int32_t>(value);
+        return true;
+    }
+
+    bool add_scaled(int64_t value, int64_t scale, int64_t* total) {
+        int64_t scaled = 0;
+        return !__builtin_mul_overflow(value, scale, &scaled) && !__builtin_add_overflow(*total, scaled, total);
+    }
+
+    core::date::interval_t interval_of(int32_t months, int32_t days, int64_t micros) {
+        return {core::date::microseconds{micros}, core::date::days{days}, core::date::months{months}};
+    }
+
+    // make_interval([years [, months [, weeks [, days [, hours [, mins [, secs]]]]]]])
+    core::error_t vector_make_interval(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* resource = ctx.exec_context().resource();
+        const auto field = [&inputs](size_t column, uint64_t row) -> int64_t {
+            return column < inputs.column_count() ? inputs.data[column].data<int64_t>()[row] : 0;
+        };
+        // The double of the nearest microseconds within int64.
+        constexpr double limit = 9.2e18;
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            int64_t months = 0;
+            int64_t days = 0;
+            int64_t micros = 0;
+            int32_t month_count = 0;
+            int32_t day_count = 0;
+            const double seconds = inputs.column_count() > 6 ? inputs.data[6].data<double>()[row] : 0.0;
+            const double seconds_in_micros = seconds * static_cast<double>(micros_per_second);
+            if (!add_scaled(field(0, row), 12, &months) || !add_scaled(field(1, row), 1, &months) ||
+                !add_scaled(field(2, row), 7, &days) || !add_scaled(field(3, row), 1, &days) ||
+                !add_scaled(field(4, row), micros_per_hour, &micros) ||
+                !add_scaled(field(5, row), micros_per_minute, &micros) || !narrow(months, &month_count) ||
+                !narrow(days, &day_count) || !(std::abs(seconds_in_micros) < limit) ||
+                !add_scaled(std::llround(seconds_in_micros), 1, &micros)) {
+                return out_of_range(resource, interval_name);
+            }
+            output.set_value(row, interval_of(month_count, day_count, micros));
+            return core::error_t::no_error();
+        });
+    }
+
+    // Seconds since 1970-01-01 00:00:00 UTC.
+    core::error_t vector_to_timestamp(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        // 4713 BC and the last year.
+        constexpr double first_second = -210'866'803'200.0;
+        constexpr double last_second = 971'890'963'199.0;
+        const auto* source = inputs.data.front().data<double>();
+        auto* destination = output.data<core::date::timestamptz_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            if (!(source[row] >= first_second && source[row] <= last_second)) {
+                return out_of_range(ctx.exec_context().resource(), "timestamp");
+            }
+            const double seconds = source[row] - static_cast<double>(pg_epoch_unix_seconds);
+            destination[row] = core::date::timestamptz_t{
+                core::date::microseconds{std::llround(seconds * static_cast<double>(micros_per_second))}};
+            return core::error_t::no_error();
+        });
+    }
+
+    // ── Computation ──────────────────────────────────────────────────────────────────────────────────────────
+
+    // The type of the arguments that are no NULL; NA when every one is.
+    logical_type common_type(const data_chunk_t& inputs, std::initializer_list<size_t> columns) {
+        for (const auto column : columns) {
+            if (inputs.data[column].type().type() != logical_type::NA) {
+                return inputs.data[column].type().type();
+            }
+        }
+        return logical_type::NA;
+    }
+
+    // A date, a time, a timestamp or an instant as its microseconds; a date as its midnight.
+    int64_t micros_at(const vector_t& values, logical_type type, uint64_t row) {
+        switch (type) {
+            case logical_type::DATE:
+                return int64_t{values.data<core::date::date_t>()[row].value.count()} * micros_per_day;
+            case logical_type::TIME:
+                return values.data<core::date::time_t>()[row].value.count();
+            case logical_type::TIMESTAMP:
+                return values.data<core::date::timestamp_t>()[row].value.count();
+            default:
+                return values.data<core::date::timestamptz_t>()[row].value.count();
+        }
+    }
+
+    int64_t local_micros(int64_t micros, logical_type type, const core::date::time_zone_t& zone) {
+        return type == logical_type::TIMESTAMP_TZ
+                   ? zone.to_local(core::date::timestamptz_t{core::date::microseconds{micros}}).value.count()
+                   : micros;
+    }
+
+    int days_of_month(int64_t year, int month) {
+        const absl::CivilMonth civil{year, month};
+        return static_cast<int>(absl::CivilDay{civil + 1} - absl::CivilDay{civil});
+    }
+
+    // timestamp_age: the difference in years, months and days, then time.
+    core::date::interval_t age_between(int64_t later, int64_t earlier) {
+        const bool negative = later < earlier;
+        const auto [first, first_fraction] = civil_of(later);
+        const auto [second, second_fraction] = civil_of(earlier);
+        const int64_t sign = negative ? -1 : 1;
+        int64_t micros =
+            sign *
+            (first_fraction - second_fraction + (first.second() - second.second()) * micros_per_second +
+             (first.minute() - second.minute()) * micros_per_minute + (first.hour() - second.hour()) * micros_per_hour);
+        int64_t days = sign * (first.day() - second.day());
+        int64_t months = sign * ((first.year() - second.year()) * 12 + first.month() - second.month());
+        while (micros < 0) {
+            micros += micros_per_day;
+            --days;
+        }
+        while (days < 0) {
+            days +=
+                negative ? days_of_month(first.year(), first.month()) : days_of_month(second.year(), second.month());
+            --months;
+        }
+        return interval_of(static_cast<int32_t>(sign * months), static_cast<int32_t>(sign * days), sign * micros);
+    }
+
+    // age(later, earlier); age(value) counts from midnight of the transaction's day.
+    core::error_t vector_age(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        const bool from_today = inputs.column_count() == 1;
+        const auto type = from_today ? common_type(inputs, {0}) : common_type(inputs, {0, 1});
+        const auto* settings = ctx.exec_context().settings();
+        if (settings == nullptr) {
+            return no_settings(ctx.exec_context().resource());
+        }
+        const auto& zone = settings->timezone_offset;
+        const auto [today, time] = core::date::split_timestamp(zone.to_local(settings->transaction_time).value);
+        const int64_t midnight = int64_t{today.count()} * micros_per_day;
+        return for_each_strict(inputs, output, [&](uint64_t row) {
+            const auto first = local_micros(micros_at(inputs.data[0], type, row), type, zone);
+            output.set_value(row,
+                             from_today
+                                 ? age_between(midnight, first)
+                                 : age_between(first, local_micros(micros_at(inputs.data[1], type, row), type, zone)));
+        });
+    }
+
+    // The interval's months and days are added to the wall time of `zone`, its time to the instant.
+    bool add_interval(int64_t instant,
+                      const core::date::interval_t& interval,
+                      int sign,
+                      const core::date::time_zone_t* zone,
+                      int64_t* sum) {
+        const auto span = interval.time.count();
+        int64_t shifted = instant;
+        if (interval.month.count() != 0 || interval.day.count() != 0) {
+            auto local = core::date::microseconds{instant};
+            if (zone != nullptr) {
+                local = zone->to_local(core::date::timestamptz_t{local}).value;
+            }
+            const auto [civil, fraction] = civil_of(local.count());
+            const int64_t month = civil.year() * 12 + civil.month() - 1 + int64_t{sign} * interval.month.count();
+            const int64_t year = month >= 0 ? month / 12 : -((11 - month) / 12);
+            const int month_of_year = static_cast<int>(month - year * 12) + 1;
+            if (year < first_year || year > last_year) {
+                return false;
+            }
+            const int day = std::min(civil.day(), days_of_month(year, month_of_year));
+            const absl::CivilDay moved =
+                absl::CivilDay{year, month_of_year, day} + int64_t{sign} * interval.day.count();
+            if (moved.year() < first_year || moved.year() > last_year) {
+                return false;
+            }
+            const auto time_of_day = absl::CivilSecond{civil} - absl::CivilSecond{absl::CivilDay{civil}};
+            const core::date::timestamp_t target{core::date::microseconds{
+                micros_of(absl::CivilSecond{moved}, fraction) + time_of_day * micros_per_second}};
+            shifted = zone != nullptr ? zone->to_utc(target).value.count() : target.value.count();
+        }
+        return !(sign > 0 ? __builtin_add_overflow(shifted, span, sum) : __builtin_sub_overflow(shifted, span, sum));
+    }
+
+    // date_add / date_subtract (timestamptz, interval [, zone])
+    template<int sign>
+    core::error_t vector_date_add(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* resource = ctx.exec_context().resource();
+        const auto* settings = ctx.exec_context().settings();
+        const auto* zones = inputs.column_count() > 2 ? inputs.data[2].data<std::string_view>() : nullptr;
+        if (zones == nullptr && settings == nullptr) {
+            return no_settings(resource);
+        }
+        const auto* source = inputs.data[0].data<core::date::timestamptz_t>();
+        auto* destination = output.data<core::date::timestamptz_t>();
+        conversion_zone_cache_t zone;
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            if (zones != nullptr && !zone.load(zones[row])) {
+                return zone_refusal(resource, zones[row]);
+            }
+            int64_t sum = 0;
+            if (!add_interval(source[row].value.count(),
+                              inputs.data[1].get_value<core::date::interval_t>(row),
+                              sign,
+                              zones != nullptr ? &zone.zone : &settings->timezone_offset,
+                              &sum)) {
+                return out_of_range(resource, "timestamp");
+            }
+            destination[row] = core::date::timestamptz_t{core::date::microseconds{sum}};
+            return core::error_t::no_error();
+        });
+    }
+
+    // date_bin(stride, source, origin): the start of the bin of width `stride`, counted from `origin`, source is in.
+    core::error_t vector_date_bin(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* resource = ctx.exec_context().resource();
+        const auto type = common_type(inputs, {1, 2});
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            const auto stride = inputs.data[0].get_value<core::date::interval_t>(row);
+            if (stride.month.count() != 0) {
+                return core::error_t{
+                    core::error_code_t::unimplemented_yet,
+                    std::pmr::string{"timestamps cannot be binned into intervals containing months or years",
+                                     resource}};
+            }
+            int64_t width = stride.time.count();
+            if (!add_scaled(stride.day.count(), micros_per_day, &width)) {
+                return out_of_range(resource, interval_name);
+            }
+            if (width <= 0) {
+                return core::error_t{core::error_code_t::numeric_value_out_of_range,
+                                     std::pmr::string{"stride must be greater than zero", resource}};
+            }
+            const auto origin = micros_at(inputs.data[2], type, row);
+            int64_t distance = 0;
+            int64_t start = 0;
+            if (__builtin_sub_overflow(micros_at(inputs.data[1], type, row), origin, &distance)) {
+                return out_of_range(resource, interval_name);
+            }
+            const int64_t remainder = distance % width;
+            distance -= remainder;
+            if (__builtin_add_overflow(origin, distance, &start) ||
+                (remainder < 0 && __builtin_sub_overflow(start, width, &start))) {
+                return out_of_range(resource, "timestamp");
+            }
+            if (type == logical_type::TIMESTAMP) {
+                output.data<core::date::timestamp_t>()[row] = core::date::timestamp_t{core::date::microseconds{start}};
+            } else {
+                output.data<core::date::timestamptz_t>()[row] =
+                    core::date::timestamptz_t{core::date::microseconds{start}};
+            }
+            return core::error_t::no_error();
+        });
+    }
+
+    // No date, timestamp or interval is infinite.
+    core::error_t vector_isfinite(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        auto* destination = output.data<bool>();
+        return for_each_strict(inputs, output, [&](uint64_t row) { destination[row] = true; });
+    }
+
+    enum class justify_t : uint8_t
+    {
+        hours,
+        days,
+        interval
+    };
+
+    // Moves the whole `unit`s of `small` into `large`.
+    void carry(int64_t unit, int64_t* small, int64_t* large) {
+        *large += *small / unit;
+        *small %= unit;
+    }
+
+    // Gives `small` the sign of `large`.
+    void align(int64_t unit, int64_t* small, int64_t* large) {
+        if (*large > 0 && *small < 0) {
+            *small += unit;
+            --*large;
+        } else if (*large < 0 && *small > 0) {
+            *small -= unit;
+            ++*large;
+        }
+    }
+
+    template<justify_t kind>
+    core::error_t vector_justify(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        constexpr int64_t days_of_a_month = 30;
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            const auto value = inputs.data.front().get_value<core::date::interval_t>(row);
+            int64_t micros = value.time.count();
+            int64_t days = value.day.count();
+            int64_t months = value.month.count();
+            if constexpr (kind == justify_t::hours) {
+                carry(micros_per_day, &micros, &days);
+                align(micros_per_day, &micros, &days);
+            } else if constexpr (kind == justify_t::days) {
+                carry(days_of_a_month, &days, &months);
+                align(days_of_a_month, &days, &months);
+            } else {
+                carry(micros_per_day, &micros, &days);
+                carry(days_of_a_month, &days, &months);
+                if (months > 0 && (days < 0 || (days == 0 && micros < 0))) {
+                    days += days_of_a_month;
+                    --months;
+                } else if (months < 0 && (days > 0 || (days == 0 && micros > 0))) {
+                    days -= days_of_a_month;
+                    ++months;
+                }
+                align(micros_per_day, &micros, &days);
+            }
+            int32_t month_count = 0;
+            int32_t day_count = 0;
+            if (!narrow(months, &month_count) || !narrow(days, &day_count)) {
+                return out_of_range(ctx.exec_context().resource(), interval_name);
+            }
+            output.set_value(row, interval_of(month_count, day_count, micros));
+            return core::error_t::no_error();
+        });
+    }
+
+    // A period of OVERLAPS: its ends in order, and a NULL one last.
+    struct period_t {
+        int64_t start{0};
+        int64_t end{0};
+        bool start_known{false};
+        bool end_known{false};
+
+        // False when both ends are NULL.
+        bool order() {
+            if (!start_known) {
+                if (!end_known) {
+                    return false;
+                }
+                start = end;
+                start_known = true;
+                end_known = false;
+            } else if (end_known && start > end) {
+                std::swap(start, end);
+            }
+            return true;
+        }
+    };
+
+    // overlaps(start, end, start, end), an end its instant or the length from its start; NULL when the ends that are
+    // known decide nothing (PostgreSQL 18 overlaps_timestamp).
+    core::error_t vector_overlaps(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* resource = ctx.exec_context().resource();
+        const auto* settings = ctx.exec_context().settings();
+        if (settings == nullptr) {
+            return no_settings(resource);
+        }
+        const bool lengths[] = {inputs.data[1].type().type() == logical_type::INTERVAL,
+                                inputs.data[3].type().type() == logical_type::INTERVAL};
+        logical_type type = common_type(inputs, {0, 2});
+        for (size_t period = 0; period < 2 && type == logical_type::NA; period++) {
+            if (!lengths[period]) {
+                type = inputs.data[period * 2 + 1].type().type();
+            }
+        }
+        const auto* zone = type == logical_type::TIMESTAMP_TZ ? &settings->timezone_offset : nullptr;
+        auto* destination = output.data<bool>();
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            period_t periods[2];
+            for (size_t index = 0; index < 2; index++) {
+                const auto& starts = inputs.data[index * 2];
+                const auto& ends = inputs.data[index * 2 + 1];
+                auto& period = periods[index];
+                period.start_known = !starts.is_null(row);
+                if (period.start_known) {
+                    period.start = micros_at(starts, type, row);
+                }
+                period.end_known = !ends.is_null(row) && (!lengths[index] || period.start_known);
+                if (!period.end_known) {
+                    continue;
+                }
+                if (!lengths[index]) {
+                    period.end = micros_at(ends, type, row);
+                } else if (!add_interval(period.start,
+                                         ends.get_value<core::date::interval_t>(row),
+                                         1,
+                                         zone,
+                                         &period.end)) {
+                    return out_of_range(resource, "timestamp");
+                }
+            }
+            if (!periods[0].order() || !periods[1].order()) {
+                output.set_null(row, true);
+                continue;
+            }
+            const bool second_first = periods[1].start < periods[0].start;
+            const auto& early = second_first ? periods[1] : periods[0];
+            const auto& late = second_first ? periods[0] : periods[1];
+            if (early.start == late.start) {
+                if (early.end_known && late.end_known) {
+                    destination[row] = true;
+                } else {
+                    output.set_null(row, true);
+                }
+            } else if (!early.end_known) {
+                output.set_null(row, true);
+            } else if (late.start < early.end) {
+                destination[row] = true;
+            } else if (!late.end_known) {
+                output.set_null(row, true);
+            } else {
+                destination[row] = false;
+            }
+        }
+        return core::error_t::no_error();
+    }
+
+    core::result_wrapper_t<complex_logical_type> binned_type(std::pmr::memory_resource*,
+                                                             const std::pmr::vector<complex_logical_type>& inputs) {
+        return inputs[1].type() != logical_type::NA ? inputs[1] : inputs[2];
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_datetime_func(std::pmr::memory_resource* resource,
+                                                                          std::string_view name,
+                                                                          arity arguments,
+                                                                          size_t kernels,
+                                                                          std::string_view short_doc,
+                                                                          std::string_view syntax,
+                                                                          volatility_t volatility) {
+        function_doc doc{resource, short_doc, syntax, {"arg"}, false};
+        return core::pmr::make_polymorphic_unique<vector_function>(resource, name, arguments, doc, kernels, volatility);
+    }
+
+    void add_datetime_kernel(std::pmr::memory_resource* resource,
+                             vector_function& fn,
+                             std::initializer_list<parameter_type> inputs,
+                             output_type result,
+                             vector_exec_fn exec) {
+        kernel_signature_t sig(function_type_t::vector,
+                               std::pmr::vector<parameter_type>(inputs, resource),
+                               std::pmr::vector<output_type>({std::move(result)}, resource));
+        [[maybe_unused]] const auto added = fn.add_kernel(resource, vector_kernel{std::move(sig), exec});
+        assert(!added.contains_error() && "datetime kernel must fit the declared slots and arity");
+    }
+
 } // namespace
 
 namespace components::compute {
@@ -1273,6 +1962,289 @@ namespace components::compute {
         r.add_builtin(make_date_trunc_func(r.resource()));
         r.add_builtin(make_date_part_func(r.resource()));
         r.add_builtin(make_timezone_timetz_func(r.resource()));
+    }
+
+    // WARNING: the uids must mirror the DEFAULT_FUNCTIONS entries now (153) .. overlaps (178) in function.hpp.
+    void register_clock_functions(function_registry_t& r) {
+        auto* resource = r.resource();
+        constexpr auto immutable = volatility_t::immutable;
+        constexpr auto stable = volatility_t::stable;
+        constexpr auto changing = volatility_t::volatile_;
+        const auto bigint = exact(logical_type::BIGINT);
+        const auto number = exact(logical_type::DOUBLE);
+        const auto text = exact(logical_type::TEXT);
+        const auto interval = exact(logical_type::INTERVAL);
+        const auto instant = exact(logical_type::TIMESTAMP_TZ);
+        const auto to = [](logical_type type) { return output_type::fixed(type); };
+        const auto one_of = [resource](std::initializer_list<logical_type> listed) {
+            std::pmr::vector<complex_logical_type> types(resource);
+            types.reserve(listed.size());
+            for (const auto type : listed) {
+                types.emplace_back(type);
+            }
+            return parameter_type::variable(0, std::move(types));
+        };
+
+        const auto clock = [&](std::string_view name,
+                               std::string_view short_doc,
+                               logical_type result,
+                               vector_exec_fn exec,
+                               volatility_t volatility) {
+            auto fn = make_datetime_func(resource, name, arity::fixed_num(0), 1, short_doc, name, volatility);
+            add_datetime_kernel(resource, *fn, {}, to(result), exec);
+            r.add_builtin(std::move(fn));
+        };
+        const auto wall =
+            [&](std::string_view name, std::string_view short_doc, logical_type result, vector_exec_fn exec) {
+                auto fn = make_datetime_func(resource, name, arity::var_args(0), 2, short_doc, name, stable);
+                add_datetime_kernel(resource, *fn, {}, to(result), exec);
+                add_datetime_kernel(resource, *fn, {bigint}, to(result), exec);
+                r.add_builtin(std::move(fn));
+            };
+
+        clock("now",
+              "When the transaction began",
+              logical_type::TIMESTAMP_TZ,
+              vector_statement_clock<beginning_t::transaction>,
+              stable);
+        clock("transaction_timestamp",
+              "When the transaction began",
+              logical_type::TIMESTAMP_TZ,
+              vector_statement_clock<beginning_t::transaction>,
+              stable);
+        clock("statement_timestamp",
+              "When the statement began",
+              logical_type::TIMESTAMP_TZ,
+              vector_statement_clock<beginning_t::statement>,
+              stable);
+        clock("clock_timestamp", "The time", logical_type::TIMESTAMP_TZ, vector_clock_timestamp, changing);
+        clock("timeofday", "The time, as text", logical_type::TEXT, vector_timeofday, changing);
+        clock("current_date", "What CURRENT_DATE is", logical_type::DATE, vector_wall_clock<wall_t::date>, stable);
+        wall("current_time", "What CURRENT_TIME is", logical_type::TIME_TZ, vector_wall_clock<wall_t::timetz>);
+        wall("current_timestamp",
+             "What CURRENT_TIMESTAMP is",
+             logical_type::TIMESTAMP_TZ,
+             vector_wall_clock<wall_t::timestamptz>);
+        wall("localtime", "What LOCALTIME is", logical_type::TIME, vector_wall_clock<wall_t::time>);
+        wall("localtimestamp", "What LOCALTIMESTAMP is", logical_type::TIMESTAMP, vector_wall_clock<wall_t::timestamp>);
+        {
+            auto fn = make_datetime_func(resource,
+                                         "timezone",
+                                         arity::unary(),
+                                         3,
+                                         "Converts between a timestamp and an instant in the session's time zone",
+                                         "timezone(timestamp | timestamptz | timetz); what AT LOCAL lowers to",
+                                         stable);
+            add_datetime_kernel(resource,
+                                *fn,
+                                {exact(logical_type::TIMESTAMP)},
+                                to(logical_type::TIMESTAMP_TZ),
+                                vector_timezone_local<wall_t::timestamp>);
+            add_datetime_kernel(resource,
+                                *fn,
+                                {instant},
+                                to(logical_type::TIMESTAMP),
+                                vector_timezone_local<wall_t::timestamptz>);
+            add_datetime_kernel(resource,
+                                *fn,
+                                {exact(logical_type::TIME_TZ)},
+                                to(logical_type::TIME_TZ),
+                                vector_timezone_local<wall_t::timetz>);
+            r.add_builtin(std::move(fn));
+        }
+
+        {
+            auto fn = make_datetime_func(resource,
+                                         "make_date",
+                                         arity::ternary(),
+                                         1,
+                                         "A date of its fields; a negative year is BC",
+                                         "make_date(year, month, day) -> date",
+                                         immutable);
+            add_datetime_kernel(resource, *fn, {bigint, bigint, bigint}, to(logical_type::DATE), vector_make_date);
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn = make_datetime_func(resource,
+                                         "make_time",
+                                         arity::ternary(),
+                                         1,
+                                         "A time of its fields",
+                                         "make_time(hour, min, sec) -> time",
+                                         immutable);
+            add_datetime_kernel(resource, *fn, {bigint, bigint, number}, to(logical_type::TIME), vector_make_time);
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn = make_datetime_func(resource,
+                                         "make_timestamp",
+                                         arity::fixed_num(6),
+                                         1,
+                                         "A timestamp of its fields",
+                                         "make_timestamp(year, month, day, hour, min, sec) -> timestamp",
+                                         immutable);
+            add_datetime_kernel(resource,
+                                *fn,
+                                {bigint, bigint, bigint, bigint, bigint, number},
+                                to(logical_type::TIMESTAMP),
+                                vector_make_timestamp<false>);
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn = make_datetime_func(resource,
+                                         "make_timestamptz",
+                                         arity::var_args(6),
+                                         2,
+                                         "An instant of its fields in a time zone, the session's unless named",
+                                         "make_timestamptz(year, month, day, hour, min, sec [, zone]) -> timestamptz",
+                                         stable);
+            add_datetime_kernel(resource,
+                                *fn,
+                                {bigint, bigint, bigint, bigint, bigint, number},
+                                to(logical_type::TIMESTAMP_TZ),
+                                vector_make_timestamp<true>);
+            add_datetime_kernel(resource,
+                                *fn,
+                                {bigint, bigint, bigint, bigint, bigint, number, text},
+                                to(logical_type::TIMESTAMP_TZ),
+                                vector_make_timestamp<true>);
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn =
+                make_datetime_func(resource,
+                                   "make_interval",
+                                   arity::var_args(0),
+                                   8,
+                                   "An interval of its fields, those left out 0",
+                                   "make_interval([years [, months [, weeks [, days [, hours [, mins [, secs]]]]]]])",
+                                   immutable);
+            for (size_t count = 0; count <= 7; count++) {
+                std::pmr::vector<parameter_type> fields(resource);
+                fields.reserve(count);
+                for (size_t field = 0; field < count; field++) {
+                    fields.push_back(field < 6 ? bigint : number);
+                }
+                kernel_signature_t sig(
+                    function_type_t::vector,
+                    std::move(fields),
+                    std::pmr::vector<output_type>({output_type::fixed(logical_type::INTERVAL)}, resource));
+                [[maybe_unused]] const auto added =
+                    fn->add_kernel(resource, vector_kernel{std::move(sig), vector_make_interval});
+                assert(!added.contains_error() && "datetime kernel must fit the declared slots and arity");
+            }
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn = make_datetime_func(resource,
+                                         "to_timestamp",
+                                         arity::unary(),
+                                         1,
+                                         "An instant of its seconds since 1970",
+                                         "to_timestamp(double precision) -> timestamptz",
+                                         immutable);
+            add_datetime_kernel(resource, *fn, {number}, to(logical_type::TIMESTAMP_TZ), vector_to_timestamp);
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn = make_datetime_func(resource,
+                                         "age",
+                                         arity::var_args(1),
+                                         2,
+                                         "The difference in years, months and days",
+                                         "age(later, earlier); age(value), from midnight of the current date",
+                                         stable);
+            const auto moment = one_of({logical_type::TIMESTAMP, logical_type::TIMESTAMP_TZ, logical_type::DATE});
+            add_datetime_kernel(resource, *fn, {moment}, to(logical_type::INTERVAL), vector_age);
+            add_datetime_kernel(resource, *fn, {moment, moment}, to(logical_type::INTERVAL), vector_age);
+            r.add_builtin(std::move(fn));
+        }
+        const auto shift =
+            [&](std::string_view name, std::string_view short_doc, std::string_view syntax, vector_exec_fn exec) {
+                auto fn = make_datetime_func(resource, name, arity::var_args(2), 2, short_doc, syntax, stable);
+                add_datetime_kernel(resource, *fn, {instant, interval}, to(logical_type::TIMESTAMP_TZ), exec);
+                add_datetime_kernel(resource, *fn, {instant, interval, text}, to(logical_type::TIMESTAMP_TZ), exec);
+                r.add_builtin(std::move(fn));
+            };
+        shift("date_add",
+              "Adds an interval in a time zone, the session's unless named",
+              "date_add(timestamptz, interval [, zone]) -> timestamptz",
+              vector_date_add<1>);
+        shift("date_subtract",
+              "Subtracts an interval in a time zone, the session's unless named",
+              "date_subtract(timestamptz, interval [, zone]) -> timestamptz",
+              vector_date_add<-1>);
+        {
+            auto fn = make_datetime_func(resource,
+                                         "date_bin",
+                                         arity::ternary(),
+                                         1,
+                                         "The start of the bin a timestamp is in",
+                                         "date_bin(stride, source, origin)",
+                                         immutable);
+            const auto moment = one_of({logical_type::TIMESTAMP, logical_type::TIMESTAMP_TZ});
+            add_datetime_kernel(resource,
+                                *fn,
+                                {interval, moment, moment},
+                                output_type::computed(&binned_type),
+                                vector_date_bin);
+            r.add_builtin(std::move(fn));
+        }
+        {
+            auto fn = make_datetime_func(resource,
+                                         "isfinite",
+                                         arity::unary(),
+                                         1,
+                                         "Whether a value is finite",
+                                         "isfinite(date | timestamp | timestamptz | interval) -> boolean",
+                                         immutable);
+            add_datetime_kernel(
+                resource,
+                *fn,
+                {one_of(
+                    {logical_type::TIMESTAMP, logical_type::TIMESTAMP_TZ, logical_type::DATE, logical_type::INTERVAL})},
+                to(logical_type::BOOLEAN),
+                vector_isfinite);
+            r.add_builtin(std::move(fn));
+        }
+        const auto justify =
+            [&](std::string_view name, std::string_view short_doc, std::string_view syntax, vector_exec_fn exec) {
+                auto fn = make_datetime_func(resource, name, arity::unary(), 1, short_doc, syntax, immutable);
+                add_datetime_kernel(resource, *fn, {interval}, to(logical_type::INTERVAL), exec);
+                r.add_builtin(std::move(fn));
+            };
+        justify("justify_days",
+                "30 days become a month",
+                "justify_days(interval) -> interval",
+                vector_justify<justify_t::days>);
+        justify("justify_hours",
+                "24 hours become a day",
+                "justify_hours(interval) -> interval",
+                vector_justify<justify_t::hours>);
+        justify("justify_interval",
+                "30 days become a month and 24 hours a day, of one sign",
+                "justify_interval(interval) -> interval",
+                vector_justify<justify_t::interval>);
+        {
+            auto fn = make_datetime_func(resource,
+                                         "overlaps",
+                                         arity::fixed_num(4),
+                                         5,
+                                         "Whether two periods overlap",
+                                         "(start, end | length) OVERLAPS (start, end | length)",
+                                         stable);
+            const auto moment = one_of({logical_type::TIMESTAMP, logical_type::TIMESTAMP_TZ, logical_type::DATE});
+            const auto time = exact(logical_type::TIME);
+            const auto add_form = [&](std::initializer_list<parameter_type> form) {
+                add_datetime_kernel(resource, *fn, form, to(logical_type::BOOLEAN), vector_overlaps);
+            };
+            add_form({moment, moment, moment, moment});
+            add_form({moment, interval, moment, moment});
+            add_form({moment, moment, moment, interval});
+            add_form({moment, interval, moment, interval});
+            add_form({time, time, time, time});
+            r.add_builtin(std::move(fn));
+        }
     }
 
 } // namespace components::compute

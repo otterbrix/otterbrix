@@ -4,6 +4,7 @@
 #include <components/catalog/session_catalog.hpp>
 #include <components/compute/function.hpp>
 #include <components/context/pg_catalog_swap.hpp>
+#include <components/execution_context/graph_execution_context.hpp>
 #include <components/logical_plan/prepared_statement.hpp>
 #include <components/table/transaction.hpp>
 #include <core/date/date_types.hpp>
@@ -49,6 +50,15 @@ namespace services::dispatcher {
         uint64_t portal_id{0};
         // A DECLARE's name is already a cursor of the session (PostgreSQL 18 42P03, after the plan).
         bool portal_name_taken{false};
+        // The wall clock as the transaction and the statement began: now() and statement_timestamp().
+        core::date::timestamptz_t transaction_time{};
+        core::date::timestamptz_t statement_time{};
+
+        components::graph_execution_context execution_context() const {
+            return {.timezone_offset = settings.timezone_offset,
+                    .transaction_time = transaction_time,
+                    .statement_time = statement_time};
+        }
     };
 
     // Result of txn_commit_drain_msg: the dispatcher snapshots txn_data, drains

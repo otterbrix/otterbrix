@@ -803,24 +803,6 @@ namespace {
     // PostgreSQL's MaxAllocSize
     constexpr size_t max_text_size = 0x3fffffff;
 
-    // Calls `apply` for every row of no NULL argument; the other rows answer NULL.
-    template<typename Apply>
-    core::error_t for_each_strict(const data_chunk_t& inputs, vector_t& output, Apply&& apply) {
-        const bool all_valid = all_inputs_valid(inputs);
-        for (uint64_t row = 0; row < inputs.size(); row++) {
-            if (!all_valid && row_contains_null(inputs, row)) {
-                output.set_null(row, true);
-                continue;
-            }
-            if constexpr (std::is_same_v<std::invoke_result_t<Apply&, uint64_t>, core::error_t>) {
-                RETURN_IF_ERROR(apply(row));
-            } else {
-                apply(row);
-            }
-        }
-        return core::error_t::no_error();
-    }
-
     int64_t character_count(std::string_view text) noexcept {
         int64_t count = 0;
         for (size_t at = 0; at < text.size(); at += character_length_at(text, at)) {

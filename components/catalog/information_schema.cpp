@@ -233,14 +233,70 @@ namespace components::catalog {
         return demand;
     }
 
+    std::vector<information_schema_view_t> information_schema_views() {
+        std::vector<information_schema_view_t> views;
+        std::size_t offset = 0;
+        for (const auto& view : system_views()) {
+            views.push_back({view.name, offset});
+            offset += oids_per_view + view.columns.size();
+        }
+        return views;
+    }
+
+    std::string information_schema_view_body(const std::string& database,
+                                             oid_t database_oid,
+                                             std::string_view view_name) {
+        const auto shown = shown_by(database, database_oid);
+        for (const auto& view : system_views()) {
+            if (view.name == view_name) {
+                return view.body(shown);
+            }
+        }
+        return {};
+    }
+
     std::vector<catalog_write_t> build_information_schema_writes(std::pmr::memory_resource* resource,
                                                                  const std::string& database,
                                                                  oid_t database_oid,
                                                                  oid_t namespace_oid,
                                                                  oid_batch_t& oid_batch) {
+        auto writes = build_information_schema_writes(resource,
+                                                      database,
+                                                      database_oid,
+                                                      namespace_oid,
+                                                      oid_batch,
+                                                      std::vector<bool>(system_views().size(), true));
+        // The full include always matches system_views(): the check is a guard for the caller that passes one.
+        if (writes.has_error()) {
+            return {};
+        }
+        return std::move(writes.value());
+    }
+
+    core::result_wrapper_t<std::vector<catalog_write_t>>
+    build_information_schema_writes(std::pmr::memory_resource* resource,
+                                    const std::string& database,
+                                    oid_t database_oid,
+                                    oid_t namespace_oid,
+                                    oid_batch_t& oid_batch,
+                                    const std::vector<bool>& include) {
+        if (include.size() != system_views().size()) {
+            return core::error_t{core::error_code_t::invalid_parameter,
+                                 std::pmr::string{"build_information_schema_writes: include has " +
+                                                      std::to_string(include.size()) + " flags for " +
+                                                      std::to_string(system_views().size()) + " views",
+                                                  resource}};
+        }
         const shown_t shown = shown_by(database, database_oid);
         std::vector<catalog_write_t> writes;
-        for (const auto& view : system_views()) {
+        for (std::size_t index = 0; index < system_views().size(); ++index) {
+            const auto& view = system_views()[index];
+            if (!include[index]) {
+                for (std::size_t skipped = 0; skipped < oids_per_view + view.columns.size(); ++skipped) {
+                    static_cast<void>(oid_batch.allocate());
+                }
+                continue;
+            }
             const oid_t view_oid = oid_batch.allocate();
             const oid_t row_type_oid = oid_batch.allocate();
             const oid_t row_array_oid = oid_batch.allocate();

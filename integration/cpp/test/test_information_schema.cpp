@@ -1,6 +1,8 @@
 #include "session_sql_fixture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <components/catalog/information_schema.hpp>
+#include <components/catalog/oid_batch.hpp>
 #include <components/catalog/system_table_schemas.hpp>
 
 #include <string>
@@ -98,6 +100,20 @@ TEST_CASE("integration::cpp::information_schema::go_with_a_rolled_back_database"
     CHECK(db.ints(session,
                   "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = "
                   "c.relnamespace WHERE n.nspname = 'information_schema';") == ints{3});
+}
+
+TEST_CASE("integration::cpp::information_schema::build_information_schema_writes_refuses_a_short_include") {
+    core::pmr::otterbrix_resource resource;
+    components::catalog::oid_batch_t batch;
+    batch.oids.assign(components::catalog::information_schema_oid_demand(), components::catalog::INVALID_OID);
+    auto writes = components::catalog::build_information_schema_writes(&resource,
+                                                                       "main",
+                                                                       components::catalog::well_known_oid::main_database,
+                                                                       components::catalog::well_known_oid::information_schema_namespace,
+                                                                       batch,
+                                                                       std::vector<bool>{});
+    REQUIRE(writes.has_error());
+    CHECK(writes.error().type == core::error_code_t::invalid_parameter);
 }
 
 TEST_CASE("integration::cpp::information_schema::tables_lists_tables_and_views") {

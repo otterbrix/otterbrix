@@ -844,6 +844,16 @@ namespace services::engine {
             RETURN_IF_ERROR(disk.reconcile_storage_with_catalog_sync());
 
             RETURN_IF_ERROR(disk.restore_oid_generator_sync());
+            // After replay and the oid generator (the catch-up allocates catalog oids), and with the highest
+            // replayed id as its checkpoint floor: its rows are in the saved files, so replay must not re-apply
+            // them after a crash before the next full checkpoint.
+            wal::id_t replay_floor{0};
+            for (const auto& record : parts.wal_records) {
+                if (record.id > replay_floor) {
+                    replay_floor = record.id;
+                }
+            }
+            RETURN_IF_ERROR(disk.bootstrap_missing_information_schema_views_sync(replay_floor));
 
             seed.settings = disk.stored_settings_sync();
 

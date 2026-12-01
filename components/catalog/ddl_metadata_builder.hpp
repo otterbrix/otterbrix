@@ -55,6 +55,15 @@ namespace components::catalog {
                                                               std::int64_t max_value,
                                                               bool cycle);
 
+    // The view's pg_rewrite row alone (rule `rule_oid` of `view_oid`): a body refresh rewrites this row, keeping
+    // the view's OID, columns and bindings.
+    [[nodiscard]] catalog_write_t build_view_rewrite_row(std::pmr::memory_resource* resource,
+                                                         oid_t rule_oid,
+                                                         const std::string& name,
+                                                         oid_t view_oid,
+                                                         char relkind,
+                                                         const std::string& body_sql);
+
     // The view's pg_class row. OR REPLACE keeps the old one, so what depends on the view stays. `relkind` is
     // relkind::view or relkind::materialized_view.
     catalog_write_t build_view_class_row(std::pmr::memory_resource* resource,

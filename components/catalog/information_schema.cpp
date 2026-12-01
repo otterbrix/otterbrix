@@ -117,7 +117,24 @@ namespace components::catalog {
                    "= a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t "
                    "ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace JOIN "
                    "pg_catalog.pg_database d ON d.oid = n.nspdatabase WHERE a.attnum > 0 AND a.attisdropped = false "
-                   "AND c.relkind IN ('r', 'v', 'm', 'f', 'p') AND " +
+                   "AND c.relkind IN ('r', 'g', 'v', 'm', 'f', 'p') AND " +
+                   shown.objects;
+        }
+
+        // PostgreSQL 18's tables view over the same rows: a table (relkind r, and otterbrix's computed g) is
+        // BASE TABLE, a view VIEW; a materialized view is not listed, as PostgreSQL lists none (pg_matviews
+        // names them). A table (r) and a computed table (g) take INSERT; a view does not.
+        std::string tables_body(const shown_t& shown) {
+            return "SELECT CAST(" + shown.catalog +
+                   " AS text) AS table_catalog, CAST(n.nspname AS text) AS table_schema, CAST(c.relname AS text) AS "
+                   "table_name, CAST(CASE WHEN c.relkind = 'v' THEN 'VIEW' ELSE 'BASE TABLE' END AS text) AS "
+                   "table_type, CAST(NULL AS text) AS self_referencing_column_name, CAST(NULL AS text) AS "
+                   "reference_generation, CAST(NULL AS text) AS user_defined_type_catalog, CAST(NULL AS text) AS "
+                   "user_defined_type_schema, CAST(NULL AS text) AS user_defined_type_name, CAST(CASE WHEN "
+                   "c.relkind IN ('r', 'g') THEN 'YES' ELSE 'NO' END AS text) AS is_insertable_into, CAST('NO' AS text) AS "
+                   "is_typed, CAST(NULL AS text) AS commit_action FROM pg_catalog.pg_class c JOIN "
+                   "pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_database d ON d.oid = "
+                   "n.nspdatabase WHERE c.relkind IN ('r', 'g', 'v') AND " +
                    shown.objects;
         }
 
@@ -184,6 +201,21 @@ namespace components::catalog {
                   well_known_oid::pg_type_table,
                   well_known_oid::pg_database_table},
                  &columns_body},
+                {"tables",
+                 {{"table_catalog", logical_type::TEXT},
+                  {"table_schema", logical_type::TEXT},
+                  {"table_name", logical_type::TEXT},
+                  {"table_type", logical_type::TEXT},
+                  {"self_referencing_column_name", logical_type::TEXT},
+                  {"reference_generation", logical_type::TEXT},
+                  {"user_defined_type_catalog", logical_type::TEXT},
+                  {"user_defined_type_schema", logical_type::TEXT},
+                  {"user_defined_type_name", logical_type::TEXT},
+                  {"is_insertable_into", logical_type::TEXT},
+                  {"is_typed", logical_type::TEXT},
+                  {"commit_action", logical_type::TEXT}},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table, well_known_oid::pg_database_table},
+                 &tables_body},
             };
             return views;
         }

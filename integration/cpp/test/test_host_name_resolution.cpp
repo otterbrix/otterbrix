@@ -401,7 +401,7 @@ TEST_CASE("integration::cpp::host_names::a_write_target_is_its_registered_table"
     const write_t writes[] = {
         {"INSERT INTO m2.shop.public.orders (id, amount) VALUES (4, 400);",
          "insert",
-         "insert " + orders + " id:bigint,amount:bigint"},
+         "insert " + orders + " id:bigint,amount:bigint unnamed: default:"},
         {"UPDATE m2.shop.public.orders SET amount = 1 WHERE id = 1;", "update", "update " + orders + " rows 1"},
         {"DELETE FROM m2.shop.public.orders WHERE id = 2;", "delete", "delete " + orders + " rows 1"},
     };
@@ -425,7 +425,8 @@ TEST_CASE("integration::cpp::host_names::insert_into_a_storage_table") {
         INFO(error_of(inserted));
         REQUIRE(inserted->is_success());
         CHECK(inserted->affected_rows() == 2);
-        CHECK(host.backend().journal("insert") == strings{"insert " + orders + " id:bigint,amount:bigint"});
+        CHECK(host.backend().journal("insert") ==
+              strings{"insert " + orders + " id:bigint,amount:bigint unnamed: default:"});
         auto read = run(dispatcher, "SELECT id, amount FROM m2.shop.public.orders;");
         REQUIRE(read->is_success());
         CHECK(sorted_int_rows(read) == rows_t{{1, 100}, {2, 200}, {3, 300}, {4, 400}, {5, 500}});
@@ -720,7 +721,8 @@ TEST_CASE("integration::cpp::host_names::an_insert_flushes_on_the_storage_thresh
     CHECK(host.backend().rows(orders) == rows_t{{11, 100}, {12, 200}, {13, 300}});
 }
 
-// A column the INSERT leaves out is not sent: the backend fills it, and this one has no default for it.
+// A column the INSERT leaves out is sent as NULL and named as unwritten: the backend fills it, and this one has no
+// default for it.
 TEST_CASE("integration::cpp::host_names::an_omitted_column_is_null") {
     HOST_TEST_BOILERPLATE("test_host_names/insert_null")
     declare_orders(host);
@@ -737,8 +739,8 @@ TEST_CASE("integration::cpp::host_names::an_omitted_column_is_null") {
     CHECK(sorted(host.backend().rows(orders)) == rows_t{{-1, 800}, {1, 100}, {2, 200}, {3, 300}, {4, -1}, {5, -1}});
 }
 
-// What the INSERT does not write, an omitted column or a DEFAULT cell, takes the backend's own default: a message
-// names the columns its rows write, and rows of other DEFAULT cells go in messages of their own, in order.
+// What the INSERT does not write, an omitted column or a DEFAULT cell, takes the backend's own default: every message
+// carries every column, and names the omitted columns and the DEFAULT cells of the whole statement.
 TEST_CASE("integration::cpp::host_names::backend_defaults") {
     HOST_TEST_BOILERPLATE("test_host_names/backend_defaults")
     declare_orders(host);
@@ -749,7 +751,8 @@ TEST_CASE("integration::cpp::host_names::backend_defaults") {
     SECTION("an omitted column") {
         REQUIRE(run(dispatcher, "INSERT INTO m2.shop.public.orders (amount) VALUES (1);")->is_success());
         CHECK(host.backend().rows(orders) == rows_t{{77, 1}});
-        CHECK(host.backend().journal("insert") == strings{"insert " + orders + " amount:bigint"});
+        CHECK(host.backend().journal("insert") ==
+              strings{"insert " + orders + " id:bigint,amount:bigint unnamed: id default:"});
     }
 
     SECTION("default cells") {
@@ -759,9 +762,20 @@ TEST_CASE("integration::cpp::host_names::backend_defaults") {
         INFO(error_of(inserted));
         REQUIRE(inserted->is_success());
         CHECK(host.backend().rows(orders) == rows_t{{77, 2}, {77, 3}, {5, 4}, {77, 6}});
-        CHECK(host.backend().journal("insert") == strings{"insert " + orders + " amount:bigint",
-                                                          "insert " + orders + " id:bigint,amount:bigint",
-                                                          "insert " + orders + " amount:bigint"});
+        CHECK(host.backend().journal("insert") ==
+              strings{"insert " + orders + " id:bigint,amount:bigint unnamed: default: id@0,1,3"});
+    }
+
+    SECTION("a column of DEFAULT cells only") {
+        auto inserted =
+            run(dispatcher, "INSERT INTO m2.shop.public.orders (amount, id) VALUES (1, DEFAULT), (2, DEFAULT);");
+        INFO(error_of(inserted));
+        REQUIRE(inserted->is_success());
+        CHECK(host.backend().rows(orders) == rows_t{{77, 1}, {77, 2}});
+        REQUIRE(host.backend().appended_types().size() == 2);
+        CHECK(host.backend().appended_types().front().type() == types::logical_type::BIGINT);
+        CHECK(host.backend().journal("insert") ==
+              strings{"insert " + orders + " id:bigint,amount:bigint unnamed: default: id@0,1"});
     }
 
     SECTION("default values") {
@@ -770,8 +784,70 @@ TEST_CASE("integration::cpp::host_names::backend_defaults") {
         REQUIRE(returned->is_success());
         CHECK(sorted_int_rows(returned) == rows_t{{77}});
         CHECK(host.backend().rows(orders) == rows_t{{77, -1}});
-        CHECK(host.backend().journal("insert") == strings{"insert " + orders + " "});
+        CHECK(host.backend().journal("insert") ==
+              strings{"insert " + orders + " id:bigint,amount:bigint unnamed: id,amount default:"});
     }
+}
+
+TEST_CASE("integration::cpp::host_names::every_message_names_the_default_cells_of_the_statement") {
+    HOST_TEST_BOILERPLATE_CAPPED("test_host_names/default_cells_capped", nullptr, 2)
+    declare_orders(host);
+    host.backend().set_default(orders, "id", 77);
+    host.backend().set_rows(orders, {});
+    host.backend().clear_journal();
+    const std::string five = "INSERT INTO m2.shop.public.orders (amount, id) VALUES (1, DEFAULT), (2, 5), "
+                             "(3, DEFAULT), (4, DEFAULT), (5, 6);";
+    const std::string line = "insert " + orders + " id:bigint,amount:bigint unnamed: default: id@0,2,3";
+
+    SECTION("one statement") {
+        auto inserted = run(dispatcher, five);
+        INFO(error_of(inserted));
+        REQUIRE(inserted->is_success());
+        CHECK(host.backend().write_rounds() == std::vector<std::size_t>{2, 2, 1});
+        CHECK(host.backend().journal("insert") == strings{line, line, line});
+        CHECK(host.backend().rows(orders) == rows_t{{77, 1}, {5, 2}, {77, 3}, {77, 4}, {6, 5}});
+    }
+    SECTION("two statements of one transaction block number their rows each from its own start") {
+        auto session = otterbrix::session_id_t();
+        REQUIRE(run(dispatcher, session, "BEGIN;")->is_success());
+        auto first = run(dispatcher, session, five);
+        INFO(error_of(first));
+        REQUIRE(first->is_success());
+        auto second = run(dispatcher, session, five);
+        INFO(error_of(second));
+        REQUIRE(second->is_success());
+        REQUIRE(run(dispatcher, session, "COMMIT;")->is_success());
+        CHECK(host.backend().write_rounds() == std::vector<std::size_t>{2, 2, 1, 2, 2, 1});
+        CHECK(host.backend().journal("insert") == strings(6, line));
+        CHECK(host.backend().rows(orders) ==
+              rows_t{{77, 1}, {5, 2}, {77, 3}, {77, 4}, {6, 5}, {77, 1}, {5, 2}, {77, 3}, {77, 4}, {6, 5}});
+    }
+}
+
+TEST_CASE("integration::cpp::host_names::default_cells_of_more_rows_than_a_chunk") {
+    HOST_TEST_BOILERPLATE_CAPPED("test_host_names/default_cells_wide", nullptr, 400)
+    declare_orders(host);
+    host.backend().set_default(orders, "id", 77);
+    host.backend().set_rows(orders, {});
+    host.backend().clear_journal();
+    constexpr int64_t n = 1100;
+    const std::vector<int64_t> defaulted{0, 500, 1050, 1099};
+    std::string sql = "INSERT INTO m2.shop.public.orders (amount, id) VALUES ";
+    rows_t expected;
+    for (int64_t row = 0; row < n; ++row) {
+        const bool is_default = std::find(defaulted.begin(), defaulted.end(), row) != defaulted.end();
+        sql += (row == 0 ? "(" : ", (") + std::to_string(row) + ", " +
+               (is_default ? std::string{"DEFAULT"} : std::to_string(row + 1000)) + ")";
+        expected.push_back({is_default ? 77 : row + 1000, row});
+    }
+    auto inserted = run(dispatcher, sql + ";");
+    INFO(error_of(inserted));
+    REQUIRE(inserted->is_success());
+    CHECK(inserted->affected_rows() == static_cast<std::size_t>(n));
+    CHECK(host.backend().write_rounds() == std::vector<std::size_t>{400, 400, 224, 76});
+    const std::string line = "insert " + orders + " id:bigint,amount:bigint unnamed: default: id@0,500,1050,1099";
+    CHECK(host.backend().journal("insert") == strings{line, line, line, line});
+    CHECK(host.backend().rows(orders) == expected);
 }
 
 // ORMs quote a federated prefix as one identifier: a name that is nothing as written is the one its dots spell.
@@ -838,7 +914,7 @@ TEST_CASE("integration::cpp::host_names::generated_id") {
         CHECK(host.backend().rows(orders) == rows_t{{10, 1}, {11, 2}, {12, 3}, {13, 4}});
     }
 
-    SECTION("by a later message") {
+    SECTION("by a later row") {
         CHECK(generated_by(
                   "INSERT INTO m2.shop.public.orders (amount, id) VALUES (1, 5), (2, DEFAULT), (3, DEFAULT);") == 10);
         CHECK(host.backend().rows(orders) == rows_t{{5, 1}, {10, 2}, {11, 3}});
@@ -1070,7 +1146,8 @@ TEST_CASE("integration::cpp::host_names::a_storage_learns_of_an_explicit_transac
 
     host.backend().clear_journal();
     REQUIRE(run(dispatcher, session, "INSERT INTO m2.shop.public.orders (id, amount) VALUES (6, 600);")->is_success());
-    CHECK(host.backend().journal() == strings{"insert " + orders + " id:bigint,amount:bigint", "prepare 1", "release"});
+    CHECK(host.backend().journal() ==
+          strings{"insert " + orders + " id:bigint,amount:bigint unnamed: default:", "prepare 1", "release"});
     REQUIRE(host.backend().calls().size() == 1);
     CHECK(host.backend().calls().front().transaction_id != inside[0].transaction_id);
     CHECK(host.backend().rows(orders).size() == 6);
@@ -1310,7 +1387,8 @@ TEST_CASE("integration::cpp::host_names::a_storage_write_after_releasing_the_sav
         INFO(error_of(inserted));
         REQUIRE(inserted->is_success());
         REQUIRE(run(dispatcher, session, "COMMIT;")->is_success());
-        CHECK(host.backend().journal("insert") == strings{"insert " + orders + " id:bigint,amount:bigint"});
+        CHECK(host.backend().journal("insert") ==
+              strings{"insert " + orders + " id:bigint,amount:bigint unnamed: default:"});
         CHECK(host.backend().rows(orders).size() == 4);
     }
     SECTION("an inner savepoint released, the outer one rolled back to") {

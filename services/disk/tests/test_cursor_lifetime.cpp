@@ -130,6 +130,7 @@ namespace {
                                table_oid,
                                attoids_of(&fx.resource, columns),
                                std::move(batch),
+                               services::disk::insert_defaults_t{},
                                false);
             REQUIRE_FALSE(r.has_error());
             written += rows;

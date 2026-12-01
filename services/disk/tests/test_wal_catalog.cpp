@@ -763,6 +763,7 @@ TEST_CASE("services::disk::wal_catalog::a_growth_append_journals_the_add_column_
                                table_oid,
                                std::pmr::vector<catalog::oid_t>(&fx.resource),
                                bigint_batch(&fx.resource, {"a"}, 1, 1),
+                               services::disk::insert_defaults_t{},
                                false);
             REQUIRE_FALSE(r.has_error());
             REQUIRE(r.value().count == 1);
@@ -774,6 +775,7 @@ TEST_CASE("services::disk::wal_catalog::a_growth_append_journals_the_add_column_
                                table_oid,
                                std::pmr::vector<catalog::oid_t>(&fx.resource),
                                bigint_batch(&fx.resource, {"a", "b"}, 1, 2),
+                               services::disk::insert_defaults_t{},
                                false);
             INFO("the drained add-column path must not hang and must not fail the growth append");
             REQUIRE_FALSE(r.has_error());

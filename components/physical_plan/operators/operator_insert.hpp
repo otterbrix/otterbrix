@@ -34,7 +34,7 @@ namespace components::operators {
         }
 
         // Omitted columns' fill values, resolved by enrich from pg_attribute.attdefspec (the only
-        // place a default is read); push() materialises them so storage never substitutes anything.
+        // place a default is read); push() materialises them, and storage_append names those columns.
         void set_fill_list(logical_plan::insert_fill_list_t fill) { fill_list_ = std::move(fill); }
 
         // The DEFAULT cells of written columns, with the defaults enrich resolved for them; push() writes them.
@@ -75,14 +75,6 @@ namespace components::operators {
 
         std::pmr::string explain_label_impl() const override;
 
-        // One write message: its rows and the attoids of their columns.
-        struct write_round_t {
-            chunks_vector_t chunks;
-            std::pmr::vector<catalog::oid_t> attoids;
-        };
-
-        void append_written_runs_(vector::data_chunk_t&& input, uint64_t first_row);
-
         catalog::oid_t table_oid_;
         table::storage_address_t address_;
         std::pmr::string name_;
@@ -96,8 +88,6 @@ namespace components::operators {
         logical_plan::insert_written_defaults_t written_defaults_{resource_};
         // Rows pushed so far: where the next chunk starts in the numbering of the DEFAULT cells.
         uint64_t rows_pushed_{0};
-        // A connection's table: the attoids of each buffered chunk's columns, parallel to output_'s chunks.
-        std::pmr::vector<std::pmr::vector<catalog::oid_t>> written_attoids_{resource_};
         bool table_has_indexes_{true};
         std::pmr::vector<types::complex_logical_type> table_types_{resource_};
     };

@@ -574,6 +574,7 @@ namespace services::disk {
                                    catalog::oid_t table_oid,
                                    std::pmr::vector<catalog::oid_t> attoids,
                                    std::pmr::vector<components::vector::data_chunk_t> data,
+                                   insert_defaults_t /*defaults*/,
                                    bool returning) {
         write_receipt_t receipt{0, 0, true, std::pmr::vector<components::vector::data_chunk_t>{resource()}, 0};
         bool has_rows = false;

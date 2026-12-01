@@ -65,6 +65,7 @@ namespace services::disk {
                        components::catalog::oid_t table_oid,
                        std::pmr::vector<components::catalog::oid_t> attoids,
                        std::pmr::vector<components::vector::data_chunk_t> data,
+                       insert_defaults_t defaults,
                        bool returning);
         unique_future<core::result_wrapper_t<update_receipt_t>>
         storage_update(execution_context_t ctx,

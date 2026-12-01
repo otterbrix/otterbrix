@@ -87,6 +87,16 @@ namespace services::disk {
         std::pmr::vector<uint32_t> residual;
     };
 
+    struct default_column_t {
+        components::catalog::oid_t attoid{components::catalog::INVALID_OID};
+        std::pmr::vector<uint64_t> rows;
+    };
+
+    struct insert_defaults_t {
+        std::pmr::vector<components::catalog::oid_t> omitted_columns;
+        std::pmr::vector<default_column_t> default_cells;
+    };
+
     // A write message (storage_append, storage_update, storage_delete_rows) to a connection's table carries at most
     // the connection's max_rows_per_write rows (backend_address_t); the backend may run it as several remote
     // statements of the same transaction.
@@ -107,12 +117,15 @@ namespace services::disk {
         // An estimate is an answer too: it only orders the sides of a hash join.
         unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
                                                                            components::catalog::oid_t table_oid);
-        // `attoids` name the chunk's columns: the ones the statement wrote, the others the storage fills itself.
+        // `attoids` name every column of the table, in its order. `defaults`: what the statement did not write, the
+        // columns it did not name and its DEFAULT cells, by attoid; a row is numbered from the statement's first, and
+        // every message of the statement carries the whole of it.
         unique_future<core::result_wrapper_t<write_receipt_t>>
         storage_append(execution_context_t ctx,
                        components::catalog::oid_t table_oid,
                        std::pmr::vector<components::catalog::oid_t> attoids,
                        std::pmr::vector<components::vector::data_chunk_t> data,
+                       insert_defaults_t defaults,
                        bool returning);
         unique_future<core::result_wrapper_t<update_receipt_t>>
         storage_update(execution_context_t ctx,

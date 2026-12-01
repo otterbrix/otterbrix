@@ -322,6 +322,10 @@ namespace host_actor {
             std::lock_guard<std::mutex> guard(state_mutex_);
             return write_rounds_;
         }
+        std::vector<complex_logical_type> appended_types() const {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            return appended_types_;
+        }
         // The sizes of the windows of row numbers of every storage_delete_rows, in order.
         std::vector<std::vector<std::size_t>> delete_windows() const {
             std::lock_guard<std::mutex> guard(state_mutex_);
@@ -499,6 +503,7 @@ namespace host_actor {
                        components::catalog::oid_t oid,
                        std::pmr::vector<components::catalog::oid_t> attoids,
                        std::pmr::vector<components::vector::data_chunk_t> data,
+                       disk::insert_defaults_t defaults,
                        bool returning) {
             std::lock_guard<std::mutex> guard(state_mutex_);
             auto* table = find(oid);
@@ -513,23 +518,32 @@ namespace host_actor {
             if (auto refused = round_refusal(table->name, rows); refused.contains_error()) {
                 co_return refused;
             }
-            // The chunk's column of each table column, by attoid; a column the INSERT does not write takes the
-            // backend's default.
+            const auto column_of = [table](components::catalog::oid_t attoid) {
+                return static_cast<std::size_t>(
+                    std::find_if(table->columns.begin(),
+                                 table->columns.end(),
+                                 [attoid](const column_t& column) { return column.attoid == attoid; }) -
+                    table->columns.begin());
+            };
+            const auto other_columns = [this] {
+                return core::error_t{core::error_code_t::invalid_parameter,
+                                     std::pmr::string{"the test backend got the attoids of other columns", resource_}};
+            };
+            // The chunk's column of each table column, by attoid; a column the INSERT does not write, or a DEFAULT
+            // cell, takes the backend's default.
             std::vector<std::size_t> source(table->columns.size(), attoids.size());
             std::string types;
             for (std::size_t written_column = 0; written_column < attoids.size(); ++written_column) {
-                auto found = std::find_if(table->columns.begin(), table->columns.end(), [&](const column_t& column) {
-                    return column.attoid == attoids[written_column];
-                });
-                const auto index = static_cast<std::size_t>(found - table->columns.begin());
-                if (found == table->columns.end() || source[index] != attoids.size()) {
-                    co_return core::error_t{
-                        core::error_code_t::invalid_parameter,
-                        std::pmr::string{"the test backend got the attoids of other columns", resource_}};
+                const auto index = column_of(attoids[written_column]);
+                if (index == table->columns.size() || source[index] != attoids.size()) {
+                    co_return other_columns();
                 }
                 source[index] = written_column;
-                types += (written_column == 0 ? "" : ",") + found->name + ":" +
-                         (found->type.type() == logical_type::BIGINT ? "bigint" : "other");
+                types += (written_column == 0 ? "" : ",") + table->columns[index].name + ":" +
+                         (table->columns[index].type.type() == logical_type::BIGINT ? "bigint" : "other");
+            }
+            if (std::find(source.begin(), source.end(), attoids.size()) != source.end()) {
+                co_return other_columns();
             }
             for (const auto& chunk : data) {
                 if (chunk.column_count() != attoids.size()) {
@@ -538,13 +552,52 @@ namespace host_actor {
                         std::pmr::string{"the test backend got rows of other columns than their attoids", resource_}};
                 }
             }
-            note("insert " + table->name + " " + types, ctx.session.data(), ctx.txn);
+            if (!data.empty()) {
+                const auto types_of_chunk = data.front().types();
+                appended_types_.assign(types_of_chunk.begin(), types_of_chunk.end());
+            }
+            std::vector<bool> omitted(table->columns.size(), false);
+            std::string unnamed;
+            for (const auto attoid : defaults.omitted_columns) {
+                const auto index = column_of(attoid);
+                if (index == table->columns.size()) {
+                    co_return other_columns();
+                }
+                omitted[index] = true;
+                unnamed += (unnamed.empty() ? " " : ",") + table->columns[index].name;
+            }
+            std::vector<const std::pmr::vector<uint64_t>*> default_rows(table->columns.size(), nullptr);
+            std::string default_cells;
+            for (const auto& cells : defaults.default_cells) {
+                const auto index = column_of(cells.attoid);
+                if (index == table->columns.size()) {
+                    co_return other_columns();
+                }
+                default_rows[index] = &cells.rows;
+                default_cells += " " + table->columns[index].name + "@";
+                for (std::size_t i = 0; i < cells.rows.size(); ++i) {
+                    default_cells += (i == 0 ? "" : ",") + std::to_string(cells.rows[i]);
+                }
+            }
+            note("insert " + table->name + " " + types + " unnamed:" + unnamed + " default:" + default_cells,
+                 ctx.session.data(),
+                 ctx.txn);
+            auto& statement = transactions_[ctx.txn.transaction_id];
+            if (statement.insert_command != ctx.txn.command_id) {
+                statement.insert_command = ctx.txn.command_id;
+                statement.inserted_rows = 0;
+            }
+            uint64_t statement_row = statement.inserted_rows;
+            statement.inserted_rows += rows;
             std::vector<row_t> written;
             for (const auto& chunk : data) {
-                for (uint64_t row = 0; row < chunk.size(); ++row) {
+                for (uint64_t row = 0; row < chunk.size(); ++row, ++statement_row) {
                     row_t added{next_row_id_++, {}};
                     for (std::size_t column = 0; column < table->columns.size(); ++column) {
-                        if (source[column] != attoids.size()) {
+                        const auto* cells = default_rows[column];
+                        const bool in_cells =
+                            cells != nullptr && std::find(cells->begin(), cells->end(), statement_row) != cells->end();
+                        if (!omitted[column] && !in_cells) {
                             added.values.push_back(cell_of(chunk, source[column], row));
                         } else if (table->columns[column].auto_increment) {
                             const auto generated = table->next_auto_increment++;
@@ -1349,6 +1402,8 @@ namespace host_actor {
 
         struct transaction_state_t {
             std::vector<undo_t> undo;
+            uint64_t insert_command{0};
+            uint64_t inserted_rows{0};
         };
 
         struct cursor_t {
@@ -1974,6 +2029,7 @@ namespace host_actor {
         bool pages_without_cursor_{false};
         std::vector<oid_call_t> oid_calls_;
         std::vector<std::size_t> write_rounds_;
+        std::vector<complex_logical_type> appended_types_;
         std::vector<std::vector<std::size_t>> delete_windows_;
         int block_pages_{0};
         bool wide_returned_{false};

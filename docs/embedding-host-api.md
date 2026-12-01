@@ -158,7 +158,7 @@ publication at COMMIT). Every table's operator reaches its storage only by
 | `storage_fetch_next_batch(session, oid, cursor, limit, projected, txn)` | `fetch_batch_t{batch, cursor_id}` | cursor 0 opens a scan; an EMPTY batch ends it |
 | `storage_close_cursor(session, oid, cursor)` | — | a scan left before its end |
 | `storage_total_rows(session, oid)` | rows | an estimate is an answer: it only orders the sides of a hash join |
-| `storage_append(ctx, oid, attoids, chunks, returning)` | `write_receipt_t` | INSERT; `attoids` name the chunk's columns (the written ones), the table's declared order |
+| `storage_append(ctx, oid, attoids, chunks, defaults, returning)` | `write_receipt_t` | INSERT; `attoids` name every column of the table, in its declared order; `defaults` names what the statement did not write |
 | `storage_update(ctx, oid, row_ids, chunks, returning)` | `update_receipt_t` | UPDATE of the rows the backend's scan numbered |
 | `storage_delete_rows(ctx, oid, row_ids, returning)` | `write_receipt_t` | DELETE by the same numbers |
 | `create_storage_disk(ctx, oid, database_oid, name, columns, computed)` | `ddl_reply_t` | CREATE TABLE |
@@ -217,12 +217,22 @@ block (see "Pushdown").
 
 ## Writes
 
-- **INSERT.** otterbrix's own: column list, arity, an assignment cast to every declared type. A connection's table
-  declares no defaults, so what the statement does not write is the backend's to fill with its own: `storage_append`
-  gets the written columns only, in the declared column order, already cast, and `attoids` name them. An omitted
-  column is not sent, nor is a `DEFAULT` cell of `VALUES`: rows whose `DEFAULT` cells differ go in messages of their
-  own, in the order written, each naming the columns its rows write. `DEFAULT VALUES` sends rows of no columns
-  (`insert_into_a_storage_table`, `an_omitted_column_is_null`, `backend_defaults`).
+- **INSERT.** otterbrix's own: column list, arity, an assignment cast to every declared type. `storage_append` gets
+  full rows, as the disk does: every column, in the declared column order, already cast, and `attoids` name them. A
+  connection's table declares no defaults, so what the statement does not write arrives as NULL and is the backend's
+  to fill with its own, or to leave NULL: `defaults` (`insert_defaults_t`) names it by attoid, `omitted_columns` the
+  columns the statement did not name and `default_cells` the `DEFAULT` cells of `VALUES` in the named ones, per
+  column with its rows. A column named and written as `DEFAULT` in every row stays a named one, with all its rows in
+  `default_cells`. A row is numbered from the statement's first row, not the message's, and every message of the
+  statement carries the whole of `defaults`. A message does not say at which row of the statement it starts: the
+  backend counts the rows the statement's messages brought so far itself. The messages of one statement carry the
+  same `transaction_id` and `command_id` of `ctx.txn`; those of different statements, a different pair.
+  `DEFAULT VALUES` names every column omitted (`insert_into_a_storage_table`,
+  `an_omitted_column_is_null`, `backend_defaults`, `every_message_names_the_default_cells_of_the_statement`,
+  `default_cells_of_more_rows_than_a_chunk`). The rows an INSERT into a connection's table holds are bounded by the
+  connection's `max_rows_per_write`, on which it flushes, but not `default_cells`: every message carries the whole
+  statement's; without a limit the rows take what an INSERT into otterbrix's own table does, as otterbrix holds them
+  full width.
 - **UPDATE and DELETE.** Whatever the backend does not take as one statement runs as otterbrix's own: the backend's
   scan numbers the rows, otterbrix applies the WHERE, the FROM / USING semi-join, LIMIT and RETURNING, and the chosen
   rows go to `storage_update` (every column of the row, the new values set) or `storage_delete_rows` with their numbers

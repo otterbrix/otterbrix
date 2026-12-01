@@ -78,7 +78,8 @@ TEST_CASE("integration::cpp::host_transactions::a_commit_of_both_parts") {
     host.db.ok(session, "INSERT INTO m2.shop.public.orders (id, amount) VALUES (4, 400);");
     host.db.ok(session, "COMMIT;");
     CHECK(local_rows(host) == 1);
-    CHECK(host.backend().journal() == strings{"insert " + orders + " id:bigint,amount:bigint", "prepare 1", "release"});
+    CHECK(host.backend().journal() ==
+          strings{"insert " + orders + " id:bigint,amount:bigint unnamed: default:", "prepare 1", "release"});
     CHECK(host.backend().rows(orders).size() == 4);
 }
 

@@ -540,6 +540,7 @@ TEST_CASE("services::disk::ddl::vacuum_physical_compaction_removes_dropped_colum
                                 table_oid,
                                 std::pmr::vector<catalog::oid_t>(&fx.resource),
                                 to_batch(&fx.resource, std::move(chunk)),
+                                services::disk::insert_defaults_t{},
                                 false);
     }
 
@@ -680,6 +681,7 @@ TEST_CASE("services::disk::ddl::storage_expand_on_write_for_dynamic_schema") {
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(&fx.resource),
                                   to_batch(&fx.resource, std::move(chunk)),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(append_r.has_error());
         REQUIRE(append_r.value().count == 1);
@@ -702,6 +704,7 @@ TEST_CASE("services::disk::ddl::storage_expand_on_write_for_dynamic_schema") {
                                 table_oid,
                                 std::pmr::vector<catalog::oid_t>(&fx.resource),
                                 to_batch(&fx.resource, std::move(chunk)),
+                                services::disk::insert_defaults_t{},
                                 false);
     }
 
@@ -731,6 +734,7 @@ TEST_CASE("services::disk::ddl::storage_expand_on_write_for_dynamic_schema") {
                                 table_oid,
                                 std::pmr::vector<catalog::oid_t>(&fx.resource),
                                 to_batch(&fx.resource, std::move(chunk)),
+                                services::disk::insert_defaults_t{},
                                 false);
     }
 
@@ -782,6 +786,7 @@ TEST_CASE("services::disk::ddl::drop_storage_many_erases_n") {
                                 oid,
                                 std::pmr::vector<catalog::oid_t>(&fx.resource),
                                 to_batch(&fx.resource, std::move(chunk)),
+                                services::disk::insert_defaults_t{},
                                 false);
     };
 

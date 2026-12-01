@@ -112,6 +112,7 @@ namespace {
                                table_oid,
                                std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fd.resource),
                                std::move(batch),
+                               services::disk::insert_defaults_t{},
                                false);
             REQUIRE_FALSE(r.has_error());
             written += rows;
@@ -313,6 +314,7 @@ TEST_CASE("services::disk::checkpoint_dirty::a_round_that_defers_everything_is_c
                                table_oid,
                                std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fd.resource),
                                std::move(batch),
+                               services::disk::insert_defaults_t{},
                                false);
             REQUIRE_FALSE(r.has_error());
         }
@@ -385,6 +387,7 @@ TEST_CASE("services::disk::checkpoint_dirty::a_refused_message_writes_none_of_it
                                  table_oid,
                                  std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fd.resource),
                                  std::move(chunks),
+                                 services::disk::insert_defaults_t{},
                                  false);
         REQUIRE(refused.has_error());
         CHECK(refused.error().type == core::error_code_t::not_null_violation);

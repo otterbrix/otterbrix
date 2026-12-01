@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 126> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 153> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -532,7 +532,34 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"tanh", 122},
         std::pair<std::string, function_uid>{"asinh", 123},
         std::pair<std::string, function_uid>{"acosh", 124},
-        std::pair<std::string, function_uid>{"atanh", 125}};
+        std::pair<std::string, function_uid>{"atanh", 125},
+        std::pair<std::string, function_uid>{"any_value", 126},
+        std::pair<std::string, function_uid>{"bool_and", 127},
+        std::pair<std::string, function_uid>{"bool_or", 128},
+        std::pair<std::string, function_uid>{"every", 129},
+        std::pair<std::string, function_uid>{"bit_and", 130},
+        std::pair<std::string, function_uid>{"bit_or", 131},
+        std::pair<std::string, function_uid>{"bit_xor", 132},
+        std::pair<std::string, function_uid>{"string_agg", 133},
+        std::pair<std::string, function_uid>{"array_agg", 134},
+        std::pair<std::string, function_uid>{"var_pop", 135},
+        std::pair<std::string, function_uid>{"var_samp", 136},
+        std::pair<std::string, function_uid>{"variance", 137},
+        std::pair<std::string, function_uid>{"stddev_pop", 138},
+        std::pair<std::string, function_uid>{"stddev_samp", 139},
+        std::pair<std::string, function_uid>{"stddev", 140},
+        std::pair<std::string, function_uid>{"covar_pop", 141},
+        std::pair<std::string, function_uid>{"covar_samp", 142},
+        std::pair<std::string, function_uid>{"corr", 143},
+        std::pair<std::string, function_uid>{"regr_count", 144},
+        std::pair<std::string, function_uid>{"regr_avgx", 145},
+        std::pair<std::string, function_uid>{"regr_avgy", 146},
+        std::pair<std::string, function_uid>{"regr_sxx", 147},
+        std::pair<std::string, function_uid>{"regr_syy", 148},
+        std::pair<std::string, function_uid>{"regr_sxy", 149},
+        std::pair<std::string, function_uid>{"regr_slope", 150},
+        std::pair<std::string, function_uid>{"regr_intercept", 151},
+        std::pair<std::string, function_uid>{"regr_r2", 152}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -571,6 +598,7 @@ namespace components::compute {
     void register_catalog_functions(function_registry_t& registry);
     void register_text_functions(function_registry_t& registry);
     void register_numeric_functions(function_registry_t& registry);
+    void register_aggregate_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

@@ -105,6 +105,12 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 1);
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "string_agg" || name == "covar_pop" || name == "covar_samp" || name == "corr" ||
+                       name.starts_with("regr_")) {
+                // string_agg(text, delimiter), corr(y, x), regr_slope(y, x)
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pi") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

@@ -593,7 +593,7 @@ TEST_CASE("integration::list_array::unsupported_clean_failures") {
         REQUIRE(std::string(cur->get_error().what).find("complex types") != std::string::npos);
     }
 
-    INFO("list/array scalar & aggregate functions are not registered");
+    INFO("list/array scalar functions are not registered");
     {
         REQUIRE(exec(dispatcher, "CREATE TABLE TestDatabase.f (id bigint, v int[3]);")->is_success());
         REQUIRE(exec(dispatcher, "INSERT INTO TestDatabase.f (id, v) VALUES (1, ARRAY[1,2,3]);")->is_success());
@@ -601,8 +601,7 @@ TEST_CASE("integration::list_array::unsupported_clean_failures") {
                                "SELECT len(v) FROM TestDatabase.f;",
                                "SELECT cardinality(v) FROM TestDatabase.f;",
                                "SELECT array_contains(v, 2) FROM TestDatabase.f;",
-                               "SELECT unnest(v) FROM TestDatabase.f;",
-                               "SELECT array_agg(id) FROM TestDatabase.f;"}) {
+                               "SELECT unnest(v) FROM TestDatabase.f;"}) {
             auto cur = exec(dispatcher, fn);
             INFO("function call: " << fn);
             REQUIRE_FALSE(cur->is_success());

@@ -2,6 +2,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <components/compute/function.hpp>
 
+#include <cmath>
+#include <string>
+#include <string_view>
+#include <vector>
+
 using namespace components::compute;
 using namespace components::types;
 using namespace components::vector;
@@ -91,7 +96,7 @@ namespace {
                                              const std::vector<data_chunk_t>& chunks,
                                              const std::vector<std::vector<uint32_t>>& groups,
                                              uint64_t group_count,
-                                             logical_type output_type) {
+                                             const complex_logical_type& output_type) {
             auto in_types = chunks.empty() ? std::pmr::vector<complex_logical_type>(&resource) : chunks.front().types();
             auto executor = fn.make_executor(&resource, in_types, nullptr, ctx);
             if (executor.has_error()) {
@@ -122,7 +127,7 @@ namespace {
 
         // One group, one chunk of rows.
         core::result_wrapper_t<vector_t>
-        run_one_group(const function& fn, data_chunk_t chunk, logical_type output_type) {
+        run_one_group(const function& fn, data_chunk_t chunk, const complex_logical_type& output_type) {
             std::vector<std::vector<uint32_t>> groups{std::vector<uint32_t>(chunk.size(), 0)};
             std::vector<data_chunk_t> chunks;
             chunks.emplace_back(std::move(chunk));
@@ -370,6 +375,280 @@ TEST_CASE("components::compute::aggregate::sum_of_ubigint_refuses_to_wrap") {
                                 logical_type::UBIGINT);
     REQUIRE(sum.has_error());
     REQUIRE(sum.error().type == core::error_code_t::numeric_value_out_of_range);
+}
+
+namespace {
+    // Columns of one type, `rows` long; a row outside `is_null` holds value(column, row).
+    template<typename T, typename Value, typename IsNull>
+    data_chunk_t filled_chunk(std::pmr::memory_resource* resource,
+                              std::initializer_list<logical_type> columns,
+                              uint64_t rows,
+                              Value value,
+                              IsNull is_null) {
+        std::pmr::vector<complex_logical_type> types(resource);
+        for (const auto type : columns) {
+            types.emplace_back(type);
+        }
+        data_chunk_t chunk(resource, types, rows);
+        for (uint64_t column = 0; column < types.size(); column++) {
+            for (uint64_t row = 0; row < rows; row++) {
+                if (is_null(column, row)) {
+                    chunk.data[column].set_null(row, true);
+                } else {
+                    chunk.data[column].set_value(row, T{value(column, row)});
+                }
+            }
+        }
+        chunk.set_cardinality(rows);
+        return chunk;
+    }
+
+    constexpr auto never_null = [](uint64_t, uint64_t) { return false; };
+
+    // To the last bit.
+    bool is_exactly(double answer, double expected) { return answer <= expected && answer >= expected; }
+
+    double single_number(const core::result_wrapper_t<vector_t>& res) {
+        REQUIRE_FALSE(res.has_error());
+        REQUIRE_FALSE(res.value().is_null(0));
+        return res.value().data<double>()[0];
+    }
+
+    // The elements of a TEXT list row; "<null>" for a NULL one.
+    std::vector<std::string> text_list(const vector_t& output, uint64_t row) {
+        const auto list = output.data<list_entry_t>()[row];
+        std::vector<std::string> elements;
+        for (uint64_t index = list.offset; index < list.offset + list.length; index++) {
+            elements.emplace_back(output.entry().is_null(index) ? std::string_view{"<null>"}
+                                                                : output.entry().data<std::string_view>()[index]);
+        }
+        return elements;
+    }
+} // namespace
+
+TEST_CASE("components::compute::aggregate::any_value") {
+    aggregate_registry_fixture fx;
+    auto chunk = filled_chunk<std::string_view>(
+        &fx.resource,
+        {logical_type::TEXT},
+        5,
+        [](uint64_t, uint64_t row) { return row < 3 ? std::string_view{"first, longer than an inlined string"} : "x"; },
+        [](uint64_t, uint64_t row) { return row == 0 || row == 4; });
+    std::vector<data_chunk_t> chunks;
+    chunks.emplace_back(std::move(chunk));
+    auto result = fx.run(*fx.get("any_value"), chunks, {{0, 0, 0, 0, 1}}, 2, logical_type::TEXT);
+    REQUIRE_FALSE(result.has_error());
+    CHECK(result.value().data<std::string_view>()[0] == "first, longer than an inlined string");
+    CHECK(result.value().is_null(1));
+}
+
+TEST_CASE("components::compute::aggregate::booleans") {
+    aggregate_registry_fixture fx;
+    // group 0: true, true, NULL; group 1: true, false; group 2: false, false; group 3: NULL; group 4: no row
+    const std::vector<uint32_t> groups{0, 0, 0, 1, 1, 2, 2, 3};
+    const std::vector<bool> values{true, true, false, true, false, false, false, false};
+    for (const std::string name : {"bool_and", "every", "bool_or"}) {
+        CAPTURE(name);
+        std::vector<data_chunk_t> chunks;
+        chunks.emplace_back(filled_chunk<bool>(
+            &fx.resource,
+            {logical_type::BOOLEAN},
+            groups.size(),
+            [&](uint64_t, uint64_t row) { return bool{values[row]}; },
+            [](uint64_t, uint64_t row) { return row == 2 || row == 7; }));
+        auto result = fx.run(*fx.get(name), chunks, {groups}, 5, logical_type::BOOLEAN);
+        REQUIRE_FALSE(result.has_error());
+        CHECK(result.value().data<bool>()[0]);
+        CHECK(result.value().data<bool>()[1] == (name == "bool_or"));
+        CHECK_FALSE(result.value().data<bool>()[2]);
+        CHECK(result.value().is_null(3));
+        CHECK(result.value().is_null(4));
+    }
+}
+
+TEST_CASE("components::compute::aggregate::bits") {
+    aggregate_registry_fixture fx;
+    auto run = [&](const std::string& name) {
+        auto result = fx.run_one_group(*fx.get(name), fx.int_chunk({12, 10, 14}), logical_type::INTEGER);
+        REQUIRE_FALSE(result.has_error());
+        return result.value().data<int32_t>()[0];
+    };
+    CHECK(run("bit_and") == 8);
+    CHECK(run("bit_or") == 14);
+    CHECK(run("bit_xor") == 8);
+
+    auto wide = fx.run_one_group(*fx.get("bit_or"),
+                                 fx.typed_chunk<uint64_t>(logical_type::UBIGINT, {uint64_t{1} << 63, uint64_t{1}}),
+                                 logical_type::UBIGINT);
+    REQUIRE_FALSE(wide.has_error());
+    CHECK(wide.value().data<uint64_t>()[0] == ((uint64_t{1} << 63) | 1));
+
+    for (const std::string name : {"bit_and", "bit_or", "bit_xor"}) {
+        CAPTURE(name);
+        require_single_null(
+            fx.run_one_group(*fx.get(name), fx.empty_chunk(logical_type::INTEGER), logical_type::INTEGER));
+    }
+}
+
+TEST_CASE("components::compute::aggregate::string_agg") {
+    aggregate_registry_fixture fx;
+    const std::vector<std::string_view> values{"a", "b", "", "c", "d"};
+    const std::vector<std::string_view> delimiters{"unused", "-", ", ", "+", "*"};
+    auto part = [&] {
+        return filled_chunk<std::string_view>(
+            &fx.resource,
+            {logical_type::TEXT, logical_type::TEXT},
+            values.size(),
+            [&](uint64_t column, uint64_t row) { return column == 0 ? values[row] : delimiters[row]; },
+            // the value of row 2 is empty, that of row 3 NULL; the delimiter of row 4 is NULL
+            [](uint64_t column, uint64_t row) { return (column == 0 && row == 3) || (column == 1 && row == 4); });
+    };
+    std::vector<data_chunk_t> chunks;
+    chunks.emplace_back(part());
+    chunks.emplace_back(part());
+    auto result = fx.run(*fx.get("string_agg"), chunks, {{0, 0, 0, 1, 0}, {0, 2, 2, 1, 2}}, 4, logical_type::TEXT);
+    REQUIRE_FALSE(result.has_error());
+    CHECK(result.value().data<std::string_view>()[0] == "a-b, dunuseda");
+    CHECK(result.value().is_null(1));
+    CHECK(result.value().data<std::string_view>()[2] == "b, d");
+    CHECK(result.value().is_null(3));
+}
+
+TEST_CASE("components::compute::aggregate::array_agg") {
+    aggregate_registry_fixture fx;
+    const auto type = complex_logical_type::create_list(logical_type::TEXT);
+    // Two chunks of 1000 rows: group 0 takes every row but the last of each, which group 1 takes; every seventh is
+    // NULL. The parts of a group's rows double up to a chunk's capacity, so group 0 spans several of them.
+    constexpr uint64_t rows = 1000;
+    std::vector<std::string> names;
+    for (uint64_t row = 0; row < rows; row++) {
+        names.push_back("value number " + std::to_string(row) + " of the chunk");
+    }
+    std::vector<uint32_t> groups(rows, 0);
+    groups.back() = 1;
+    std::vector<data_chunk_t> chunks;
+    for (int chunk = 0; chunk < 2; chunk++) {
+        chunks.emplace_back(filled_chunk<std::string_view>(
+            &fx.resource,
+            {logical_type::TEXT},
+            rows,
+            [&](uint64_t, uint64_t row) { return std::string_view{names[row]}; },
+            [](uint64_t, uint64_t row) { return row % 7 == 0; }));
+    }
+    auto result = fx.run(*fx.get("array_agg"), chunks, {groups, groups}, 3, type);
+    REQUIRE_FALSE(result.has_error());
+
+    const auto first = text_list(result.value(), 0);
+    REQUIRE(first.size() == 2 * (rows - 1));
+    for (uint64_t index = 0; index < first.size(); index++) {
+        const auto row = index % (rows - 1);
+        INFO("element " << index);
+        REQUIRE(first[index] == (row % 7 == 0 ? "<null>" : names[row]));
+    }
+    CHECK(text_list(result.value(), 1) == std::vector<std::string>{names[rows - 1], names[rows - 1]});
+    CHECK(result.value().is_null(2));
+}
+
+TEST_CASE("components::compute::aggregate::variance_and_deviation") {
+    aggregate_registry_fixture fx;
+    auto run = [&](const std::string& name, std::initializer_list<double> values) {
+        auto result =
+            fx.run_one_group(*fx.get(name), fx.typed_chunk<double>(logical_type::DOUBLE, values), logical_type::DOUBLE);
+        REQUIRE_FALSE(result.has_error());
+        REQUIRE_FALSE(result.value().is_null(0));
+        return result.value().data<double>()[0];
+    };
+    // mean 5, squares 32
+    const std::initializer_list<double> values{2, 4, 4, 4, 5, 5, 7, 9};
+    CHECK(run("var_pop", values) == Catch::Approx(4.0));
+    CHECK(run("stddev_pop", values) == Catch::Approx(2.0));
+    for (const std::string name : {"var_samp", "variance"}) {
+        CHECK(run(name, values) == Catch::Approx(32.0 / 7.0));
+    }
+    for (const std::string name : {"stddev_samp", "stddev"}) {
+        CHECK(run(name, values) == Catch::Approx(std::sqrt(32.0 / 7.0)));
+    }
+    // A large offset does not cost the precision of the spread.
+    CHECK(run("var_pop", {1e9 + 4, 1e9 + 7, 1e9 + 13, 1e9 + 16}) == Catch::Approx(22.5));
+    CHECK(is_exactly(run("var_pop", {0.1, 0.1, 0.1}), 0.0));
+    CHECK(is_exactly(run("var_pop", {3}), 0.0));
+    CHECK(is_exactly(run("stddev_pop", {3}), 0.0));
+
+    for (const std::string name : {"var_samp", "variance", "stddev_samp", "stddev"}) {
+        CAPTURE(name);
+        require_single_null(
+            fx.run_one_group(*fx.get(name), fx.typed_chunk<double>(logical_type::DOUBLE, {3}), logical_type::DOUBLE));
+    }
+    for (const std::string name : {"var_pop", "var_samp", "stddev_pop", "stddev"}) {
+        CAPTURE(name);
+        require_single_null(
+            fx.run_one_group(*fx.get(name), fx.empty_chunk(logical_type::DOUBLE), logical_type::DOUBLE));
+    }
+}
+
+TEST_CASE("components::compute::aggregate::pairs") {
+    aggregate_registry_fixture fx;
+    // (y, x): a row of which either is NULL does not count.
+    const std::vector<std::vector<double>> fitted{{1, 100, 3, 4, 8, 100}, {1, 100, 2, 3, 4, 100}};
+    auto run = [&](const std::string& name, const std::vector<std::vector<double>>& columns, auto is_null) {
+        return fx.run_one_group(*fx.get(name),
+                                filled_chunk<double>(
+                                    &fx.resource,
+                                    {logical_type::DOUBLE, logical_type::DOUBLE},
+                                    columns[0].size(),
+                                    [&](uint64_t column, uint64_t row) { return double{columns[column][row]}; },
+                                    is_null),
+                                name == "regr_count" ? logical_type::BIGINT : logical_type::DOUBLE);
+    };
+    auto missing = [](uint64_t column, uint64_t row) { return (column == 0 && row == 1) || (column == 1 && row == 5); };
+    auto value = [&](const std::string& name) {
+        auto result = run(name, fitted, missing);
+        return single_number(result);
+    };
+    // y {1, 3, 4, 8}, x {1, 2, 3, 4}: sxx 5, syy 26, sxy 11
+    CHECK(value("regr_avgy") == Catch::Approx(4.0));
+    CHECK(value("regr_avgx") == Catch::Approx(2.5));
+    CHECK(value("regr_sxx") == Catch::Approx(5.0));
+    CHECK(value("regr_syy") == Catch::Approx(26.0));
+    CHECK(value("regr_sxy") == Catch::Approx(11.0));
+    CHECK(value("covar_pop") == Catch::Approx(11.0 / 4));
+    CHECK(value("covar_samp") == Catch::Approx(11.0 / 3));
+    CHECK(value("corr") == Catch::Approx(11.0 / std::sqrt(130.0)));
+    CHECK(value("regr_slope") == Catch::Approx(2.2));
+    CHECK(value("regr_intercept") == Catch::Approx(-1.5));
+    CHECK(value("regr_r2") == Catch::Approx(121.0 / 130.0));
+    auto count = run("regr_count", fitted, missing);
+    REQUIRE_FALSE(count.has_error());
+    CHECK(count.value().data<int64_t>()[0] == 4);
+
+    SECTION("x does not vary") {
+        const std::vector<std::vector<double>> upright{{1, 2, 3}, {7, 7, 7}};
+        for (const std::string name : {"corr", "regr_slope", "regr_intercept", "regr_r2"}) {
+            CAPTURE(name);
+            require_single_null(run(name, upright, never_null));
+        }
+    }
+    SECTION("y does not vary") {
+        const std::vector<std::vector<double>> level{{7, 7, 7}, {1, 2, 3}};
+        require_single_null(run("corr", level, never_null));
+        CHECK(is_exactly(single_number(run("regr_r2", level, never_null)), 1.0));
+        CHECK(is_exactly(single_number(run("regr_slope", level, never_null)), 0.0));
+    }
+    SECTION("one pair") {
+        const std::vector<std::vector<double>> single{{7}, {1}};
+        require_single_null(run("covar_samp", single, never_null));
+        CHECK(is_exactly(single_number(run("covar_pop", single, never_null)), 0.0));
+    }
+    SECTION("no pair") {
+        auto all_null = [](uint64_t, uint64_t) { return true; };
+        for (const std::string name : {"covar_pop", "corr", "regr_avgx", "regr_sxy", "regr_slope"}) {
+            CAPTURE(name);
+            require_single_null(run(name, fitted, all_null));
+        }
+        auto none = run("regr_count", fitted, all_null);
+        REQUIRE_FALSE(none.has_error());
+        CHECK(none.value().data<int64_t>()[0] == 0);
+    }
 }
 
 #if not defined(NDEBUG)

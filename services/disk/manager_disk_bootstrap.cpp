@@ -443,6 +443,7 @@ namespace services::disk {
         if (freshly_created.count(pg_namespace_oid_tbl) == 0) {
             // A catalog older than information_schema has no row for its namespace: write it before the views,
             // which are rows of that namespace (a fresh bootstrap writes it too).
+            bool namespace_read_failed = false;
             const bool namespace_present = [&] {
                 auto* entry = boot_entry(boot, pg_namespace_oid_tbl);
                 if (entry == nullptr) {
@@ -463,6 +464,10 @@ namespace services::disk {
                                                            chunk_types,
                                                            components::vector::DEFAULT_VECTOR_CAPACITY);
                     table.scan(chunk, scan_state);
+                    if (scan_state.table_state.has_error()) {
+                        namespace_read_failed = true;
+                        return false;
+                    }
                     if (chunk.size() == 0) {
                         break;
                     }
@@ -475,6 +480,9 @@ namespace services::disk {
                 }
                 return false;
             }();
+            if (namespace_read_failed) {
+                warn(log_, "bootstrap , main information_schema catch-up skipped , pg_namespace could not be read");
+            } else {
             if (!namespace_present) {
                 auto writes = catalog::build_create_namespace_writes(resource(),
                                                                      "information_schema",
@@ -565,6 +573,7 @@ namespace services::disk {
                         }
                     }
                 }
+            }
             }
         }
 
@@ -920,6 +929,9 @@ namespace services::disk {
                                                        chunk_types,
                                                        components::vector::DEFAULT_VECTOR_CAPACITY);
                 table.scan(chunk, scan_state);
+                if (scan_state.table_state.has_error()) {
+                    return scan_state.table_state.scan_error;
+                }
                 if (chunk.size() == 0) {
                     break;
                 }
@@ -935,51 +947,74 @@ namespace services::disk {
             std::string name;
         };
         std::vector<database_row_t> databases;
-        RETURN_IF_ERROR(scan_table(wk::pg_database_table, {0, 1, 2}, [&](const auto& chunk, uint64_t row) {
-            if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
-                return;
-            }
-            if (!chunk.template get_value<std::string_view>(2, row).empty()) {
-                return; // a connection's database has no information_schema of its own
-            }
-            const auto oid = chunk.template get_value<catalog::oid_t>(0, row);
-            if (oid == wk::main_database) {
-                return;
-            }
-            databases.push_back({oid, std::string{chunk.template get_value<std::string_view>(1, row)}});
-        }));
+        if (auto read = scan_table(wk::pg_database_table, {0, 1, 2}, [&](const auto& chunk, uint64_t row) {
+                if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
+                    return;
+                }
+                if (!chunk.template get_value<std::string_view>(2, row).empty()) {
+                    return; // a connection's database has no information_schema of its own
+                }
+                const auto oid = chunk.template get_value<catalog::oid_t>(0, row);
+                if (oid == wk::main_database) {
+                    return;
+                }
+                databases.push_back({oid, std::string{chunk.template get_value<std::string_view>(1, row)}});
+            });
+            read.contains_error()) {
+            // A failed catalog read is not "there is nothing to catch up": start as before this step.
+            warn(log_,
+                 "bootstrap , information_schema catch-up skipped , pg_database could not be read: {}",
+                 read.what.c_str());
+            return core::error_t::no_error();
+        }
         for (const auto& database : databases) {
             catalog::oid_t namespace_oid = catalog::INVALID_OID;
-            RETURN_IF_ERROR(scan_table(wk::pg_namespace_table, {0, 1, 2}, [&](const auto& chunk, uint64_t row) {
-                if (namespace_oid != catalog::INVALID_OID || chunk.is_null(0, row) || chunk.is_null(1, row) ||
-                    chunk.is_null(2, row)) {
-                    return;
-                }
-                if (chunk.template get_value<catalog::oid_t>(2, row) != database.oid) {
-                    return;
-                }
-                if (chunk.template get_value<std::string_view>(1, row) != "information_schema") {
-                    return;
-                }
-                namespace_oid = chunk.template get_value<catalog::oid_t>(0, row);
-            }));
+            if (auto read =
+                    scan_table(wk::pg_namespace_table, {0, 1, 2}, [&](const auto& chunk, uint64_t row) {
+                        if (namespace_oid != catalog::INVALID_OID || chunk.is_null(0, row) ||
+                            chunk.is_null(1, row) || chunk.is_null(2, row)) {
+                            return;
+                        }
+                        if (chunk.template get_value<catalog::oid_t>(2, row) != database.oid) {
+                            return;
+                        }
+                        if (chunk.template get_value<std::string_view>(1, row) != "information_schema") {
+                            return;
+                        }
+                        namespace_oid = chunk.template get_value<catalog::oid_t>(0, row);
+                    });
+                read.contains_error()) {
+                warn(log_,
+                     "bootstrap , information_schema catch-up for database {} skipped , pg_namespace could not be "
+                     "read: {}",
+                     database.name,
+                     read.what.c_str());
+                continue;
+            }
             if (namespace_oid == catalog::INVALID_OID) {
                 continue;
             }
             std::vector<std::string> existing_views;
-            RETURN_IF_ERROR(scan_table(wk::pg_class_table, {2, 1, 3}, [&](const auto& chunk, uint64_t row) {
-                if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
-                    return;
-                }
-                if (chunk.template get_value<catalog::oid_t>(0, row) != namespace_oid) {
-                    return;
-                }
-                const auto kind = chunk.template get_value<std::string_view>(2, row);
-                if (kind.size() != 1 || kind.front() != 'v') {
-                    return;
-                }
-                existing_views.emplace_back(chunk.template get_value<std::string_view>(1, row));
-            }));
+            if (auto read = scan_table(wk::pg_class_table, {2, 1, 3}, [&](const auto& chunk, uint64_t row) {
+                    if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
+                        return;
+                    }
+                    if (chunk.template get_value<catalog::oid_t>(0, row) != namespace_oid) {
+                        return;
+                    }
+                    const auto kind = chunk.template get_value<std::string_view>(2, row);
+                    if (kind.size() != 1 || kind.front() != 'v') {
+                        return;
+                    }
+                    existing_views.emplace_back(chunk.template get_value<std::string_view>(1, row));
+                });
+                read.contains_error()) {
+                warn(log_,
+                     "bootstrap , information_schema catch-up for database {} skipped , pg_class could not be read: {}",
+                     database.name,
+                     read.what.c_str());
+                continue;
+            }
             const auto views = catalog::information_schema_views();
             bool touched_rewrite = false;
             std::vector<bool> include;

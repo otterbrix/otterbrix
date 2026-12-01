@@ -195,4 +195,13 @@ TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {
     CHECK(text("SELECT concat('a', NULL::text, 'b');") == "ab");
     CHECK(text("SELECT md5('abc');") == "900150983cd24fb0d6963f7d28e17f72");
     CHECK(text("SELECT md5('');") == "d41d8cd98f00b204e9800998ecf8427e");
+    CHECK(text("SELECT concat('a');") == "a");
+    CHECK(text("SELECT concat('a','b','c','d','e','f','g');") == "abcdefg");
+    CHECK(text("SELECT concat('0','1','2','3','4','5','6','7','8','9','0','1','2','3','4','5','6','7','8','9');") ==
+          "01234567890123456789");
+    REQUIRE(ok(d, "CREATE SCHEMA c;"));
+    REQUIRE(ok(d, "CREATE TABLE c.t (name text, g bigint);"));
+    REQUIRE(ok(d, "INSERT INTO c.t (name, g) VALUES ('a', 1), ('b', 1);"));
+    CHECK(text("SELECT max(name) || 'x' FROM c.t;") == "bx");
+    CHECK(text("SELECT name || 'x' FROM c.t GROUP BY name ORDER BY name LIMIT 1;") == "ax");
 }

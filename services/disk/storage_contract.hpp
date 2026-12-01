@@ -118,8 +118,8 @@ namespace services::disk {
         unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
                                                                            components::catalog::oid_t table_oid);
         // `attoids` name every column of the table, in its order. `defaults`: what the statement did not write, the
-        // columns it did not name and its DEFAULT cells, by attoid; a row is numbered from the statement's first, and
-        // every message of the statement carries the whole of it.
+        // columns it did not name and its DEFAULT cells, by attoid; a row is numbered from 0 at the statement's first,
+        // and every message of the statement carries the whole of it.
         unique_future<core::result_wrapper_t<write_receipt_t>>
         storage_append(execution_context_t ctx,
                        components::catalog::oid_t table_oid,

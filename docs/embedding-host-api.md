@@ -223,7 +223,7 @@ block (see "Pushdown").
   to fill with its own, or to leave NULL: `defaults` (`insert_defaults_t`) names it by attoid, `omitted_columns` the
   columns the statement did not name and `default_cells` the `DEFAULT` cells of `VALUES` in the named ones, per
   column with its rows. A column named and written as `DEFAULT` in every row stays a named one, with all its rows in
-  `default_cells`. A row is numbered from the statement's first row, not the message's, and every message of the
+  `default_cells`. A row is numbered from 0 at the statement's first row, not the message's, and every message of the
   statement carries the whole of `defaults`. A message does not say at which row of the statement it starts: the
   backend counts the rows the statement's messages brought so far itself. The messages of one statement carry the
   same `transaction_id` and `command_id` of `ctx.txn`; those of different statements, a different pair.

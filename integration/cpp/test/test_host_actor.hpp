@@ -190,6 +190,7 @@ namespace host_actor {
             calls_.clear();
             oid_calls_.clear();
             write_rounds_.clear();
+            appended_types_.clear();
             delete_windows_.clear();
             block_pages_ = 0;
         }
@@ -575,8 +576,10 @@ namespace host_actor {
                 }
                 default_rows[index] = &cells.rows;
                 default_cells += " " + table->columns[index].name + "@";
-                for (std::size_t i = 0; i < cells.rows.size(); ++i) {
-                    default_cells += (i == 0 ? "" : ",") + std::to_string(cells.rows[i]);
+                std::vector<uint64_t> rows(cells.rows.begin(), cells.rows.end());
+                std::sort(rows.begin(), rows.end());
+                for (std::size_t i = 0; i < rows.size(); ++i) {
+                    default_cells += (i == 0 ? "" : ",") + std::to_string(rows[i]);
                 }
             }
             note("insert " + table->name + " " + types + " unnamed:" + unnamed + " default:" + default_cells,

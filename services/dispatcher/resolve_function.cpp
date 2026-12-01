@@ -26,6 +26,7 @@ namespace services::dispatcher {
             uint64_t precision_loss{0};
             uint64_t footprint{0};
             uint64_t matched_arguments{0};
+            bool variadic{false};
 
             void add(cast_cost cost) {
                 precision_loss += cost.precision_loss;
@@ -39,11 +40,14 @@ namespace services::dispatcher {
                 if (footprint != other.footprint) {
                     return footprint < other.footprint;
                 }
-                return matched_arguments > other.matched_arguments;
+                if (matched_arguments != other.matched_arguments) {
+                    return matched_arguments > other.matched_arguments;
+                }
+                return !variadic && other.variadic;
             }
             bool operator==(const total_cost_t& other) const {
                 return precision_loss == other.precision_loss && footprint == other.footprint &&
-                       matched_arguments == other.matched_arguments;
+                       matched_arguments == other.matched_arguments && variadic == other.variadic;
             }
         };
 
@@ -63,7 +67,7 @@ namespace services::dispatcher {
             std::optional<complex_logical_type> unified;
             bool saw_literal = false;
             for (size_t i = 0; i < arguments.size(); ++i) {
-                const auto& parameter = signature.input_types[i];
+                const auto& parameter = signature.parameter_at(i);
                 if (!parameter.is_variable() || parameter.id() != id || is_null_argument(arguments[i])) {
                     continue;
                 }
@@ -143,18 +147,20 @@ namespace services::dispatcher {
                                                  const cast_registry_t& cast_registry,
                                                  const kernel_signature_t& signature,
                                                  const std::pmr::vector<complex_logical_type>& arguments) {
-            if (signature.input_types.size() != arguments.size() || signature.output_types.empty()) {
+            if (!signature.accepts_count(arguments.size()) || signature.output_types.empty()) {
                 return std::nullopt;
             }
 
             candidate_t candidate{resource};
+            candidate.cost.variadic = signature.variadic;
             candidate.arguments.reserve(arguments.size());
             std::pmr::vector<complex_logical_type> targets(resource);
             targets.reserve(arguments.size());
             std::pmr::vector<std::pair<parameter_type::variable_id, complex_logical_type>> variables(resource);
 
             for (size_t i = 0; i < arguments.size(); ++i) {
-                const auto& parameter = signature.input_types[i];
+                const auto& parameter = signature.parameter_at(i);
+                const auto allowed = parameter.converts() ? cast_type::assignment : cast_type::implicit;
                 complex_logical_type target;
                 if (!parameter.is_variable()) {
                     if (is_family_entry(parameter.type())) {
@@ -192,10 +198,10 @@ namespace services::dispatcher {
                     ++candidate.cost.matched_arguments;
                 } else if (!is_null_argument(arguments[i])) {
                     auto info = cast_registry.lookup(arguments[i], target);
-                    if (!info.has_value() || !allowed_in(info->level, cast_type::implicit)) {
+                    if (!info.has_value() || !allowed_in(info->level, allowed)) {
                         return std::nullopt;
                     }
-                    auto cast = cast_registry.resolve(arguments[i], target, cast_type::implicit);
+                    auto cast = cast_registry.resolve(arguments[i], target, allowed);
                     if (!cast.has_value()) {
                         return std::nullopt;
                     }

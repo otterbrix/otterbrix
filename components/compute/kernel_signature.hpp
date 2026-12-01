@@ -42,11 +42,14 @@ namespace components::compute {
         parameter_type(parameter_type&& other, const allocator_type& allocator);
 
         static parameter_type exact(types::complex_logical_type type);
+        // As exact(), and an argument of any type an assignment cast takes to `type` is converted to it
+        static parameter_type converted(types::complex_logical_type type);
         // `admissible` empty == the variable accepts any type
         static parameter_type variable(variable_id id, std::pmr::vector<types::complex_logical_type> admissible);
         static parameter_type variable(variable_id id);
 
         [[nodiscard]] bool is_variable() const noexcept { return is_variable_; }
+        [[nodiscard]] bool converts() const noexcept { return converts_; }
         [[nodiscard]] variable_id id() const noexcept { return id_; }
         [[nodiscard]] const types::complex_logical_type& type() const noexcept { return type_; }
         // Variables only; empty means unconstrained.
@@ -65,6 +68,7 @@ namespace components::compute {
             , admissible_(std::move(admissible)) {}
 
         bool is_variable_{false};
+        bool converts_{false};
         variable_id id_{0};
         types::complex_logical_type type_{types::logical_type::ANY};
         // null_memory_resource() on purpose: this member is never allocated through
@@ -152,14 +156,20 @@ namespace components::compute {
         kernel_signature_t() = delete;
         kernel_signature_t(function_type_t function_type,
                            std::pmr::vector<parameter_type> input_types,
-                           std::pmr::vector<struct output_type> output_types);
+                           std::pmr::vector<struct output_type> output_types,
+                           bool variadic = false);
         kernel_signature_t(const kernel_signature_t& other, const allocator_type& allocator);
         kernel_signature_t(kernel_signature_t&& other, const allocator_type& allocator);
 
         function_type_t function_type;
         std::pmr::vector<parameter_type> input_types;
         std::pmr::vector<output_type> output_types;
+        // The last parameter takes one argument or more
+        bool variadic{false};
 
+        [[nodiscard]] bool accepts_count(size_t arguments) const noexcept;
+        // The parameter the argument `index` is given to
+        [[nodiscard]] const parameter_type& parameter_at(size_t index) const;
         [[nodiscard]] bool matches_inputs(const std::pmr::vector<types::complex_logical_type>& types) const;
     };
 

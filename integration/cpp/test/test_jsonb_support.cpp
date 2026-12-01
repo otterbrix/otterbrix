@@ -239,6 +239,13 @@ TEST_CASE("integration::cpp::test_jsonb_support::predicates_and_dml") {
         CHECK(ids(exec(d, "SELECT id FROM jp.t WHERE t ->> 'id' = 1;")) == std::set<int64_t>{1});
     }
 
+    SECTION("LIKE") {
+        CHECK(ids(exec(d, "SELECT id FROM jp.t WHERE t ->> 'x' LIKE 'p%';")) == std::set<int64_t>{1});
+        CHECK(ids(exec(d, "SELECT id FROM jp.t WHERE t ->> 'x' NOT LIKE 'p%';")) == std::set<int64_t>{2});
+        CHECK(ids(exec(d, "SELECT id FROM jp.t WHERE t ->> 'x' ILIKE 'P%';")) == std::set<int64_t>{1});
+        CHECK_FALSE(exec(d, "SELECT id FROM jp.t WHERE t ->> 'nokey' LIKE 'p%';")->is_success());
+    }
+
     SECTION("UPDATE ... WHERE <navigation> touches exactly the matching row") {
         REQUIRE(exec(d, "UPDATE jp.t SET x = 'z' WHERE t #>> 'a.b' = 30;")->is_success());
         auto cur = exec(d, "SELECT id, x FROM jp.t ORDER BY id;");
@@ -488,7 +495,6 @@ TEST_CASE("integration::cpp::test_jsonb_support::clean_rejections") {
     const char* rejected[] = {
         "CREATE INDEX ix ON jp.t (t #>> 'a.b');",
         "SELECT id FROM jp.t WHERE t #>> 'a.b' IN (10, 30);",
-        "SELECT id FROM jp.t WHERE t ->> 'x' LIKE 'p%';",
         "SELECT id FROM jp.t WHERE t #- 'a.b' = 1;",
         "DELETE FROM jp.t WHERE id = 3 RETURNING t - 'x';",
         "SELECT t -> 'a' FROM jp.t UNION SELECT t -> 'nokey' FROM jp.t;",

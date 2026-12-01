@@ -261,9 +261,10 @@ namespace services::disk {
                                               }),
                                children.end());
                 const auto oid = found.select->table_oid();
-                const bool read_again = std::any_of(walk.found.begin() + static_cast<std::ptrdiff_t>(i) + 1,
-                                                    walk.found.end(),
-                                                    [oid](const auto& later) { return later.select->table_oid() == oid; });
+                const bool read_again =
+                    std::any_of(walk.found.begin() + static_cast<std::ptrdiff_t>(i) + 1,
+                                walk.found.end(),
+                                [oid](const auto& later) { return later.select->table_oid() == oid; });
                 auto& table = *std::find_if(block.tables.begin(), block.tables.end(), [oid](const auto& candidate) {
                     return candidate.oid == oid;
                 });

@@ -407,6 +407,65 @@ TEST_CASE("dispatcher::resolve_function: an untyped NULL breaks a tie toward the
     REQUIRE(like.value().arguments[2].target.type() == logical_type::TEXT);
 }
 
+TEST_CASE("dispatcher::resolve_function: a variadic parameter converts each of its arguments") {
+    auto resolved =
+        resolve("concat", {logical_type::TEXT, logical_type::INTEGER, logical_type::NA, logical_type::DATE});
+    INFO((resolved.has_error() ? std::string{resolved.error().what} : std::string{}));
+    REQUIRE_FALSE(resolved.has_error());
+    REQUIRE(resolved.value().arguments.size() == 4);
+    for (const auto& argument : resolved.value().arguments) {
+        CHECK(argument.target.type() == logical_type::TEXT);
+    }
+    CHECK_FALSE(static_cast<bool>(resolved.value().arguments[0].cast));
+    CHECK(static_cast<bool>(resolved.value().arguments[1].cast));
+
+    CHECK(resolve("concat", {}).has_error());
+    CHECK(resolve("concat_ws", {logical_type::TEXT}).has_error());
+    // The separator is a plain text parameter: it converts nothing.
+    CHECK(resolve("concat_ws", {logical_type::INTEGER, logical_type::TEXT}).has_error());
+}
+
+TEST_CASE("dispatcher::resolve_function: a fixed signature is preferred to a variadic one") {
+    using namespace components::compute;
+    for (const bool fixed_first : {true, false}) {
+        INFO("fixed first: " << fixed_first);
+        function_registry_t registry(resource());
+        auto function = core::pmr::make_polymorphic_unique<vector_function>(resource(),
+                                                                            "pick",
+                                                                            arity::var_args(1),
+                                                                            function_doc{resource()},
+                                                                            size_t{2},
+                                                                            volatility_t::immutable);
+        for (const bool variadic : {fixed_first ? false : true, fixed_first ? true : false}) {
+            kernel_signature_t signature(function_type_t::vector,
+                                         {parameter_type::exact(logical_type::TEXT)},
+                                         {output_type::fixed(logical_type::BOOLEAN)},
+                                         variadic);
+            REQUIRE_FALSE(
+                function->add_kernel(resource(), vector_kernel(std::move(signature), no_exec)).contains_error());
+        }
+        auto added = registry.add_function(std::move(function));
+        REQUIRE_FALSE(added.has_error());
+        const size_t fixed_index = fixed_first ? 0 : 1;
+        for (const size_t count : {size_t{1}, size_t{2}}) {
+            std::pmr::vector<complex_logical_type> arguments(count,
+                                                             complex_logical_type{logical_type::TEXT},
+                                                             resource());
+            auto resolved = resolve_function(resource(),
+                                             casts(),
+                                             registry,
+                                             function_qualified_name_t{core::function_name_t{"pick"}},
+                                             arguments,
+                                             any_kind(),
+                                             function_scope_t{},
+                                             {});
+            INFO((resolved.has_error() ? std::string{resolved.error().what} : std::string{}));
+            REQUIRE_FALSE(resolved.has_error());
+            CHECK(resolved.value().pin.signature == (count == 1 ? fixed_index : 1 - fixed_index));
+        }
+    }
+}
+
 TEST_CASE("dispatcher::resolve_function: an internal builtin resolves only for a call that pins it") {
     const auto* row = std::find_if(components::compute::DEFAULT_FUNCTIONS.begin(),
                                    components::compute::DEFAULT_FUNCTIONS.end(),

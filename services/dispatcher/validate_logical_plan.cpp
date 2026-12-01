@@ -3044,6 +3044,12 @@ namespace services::dispatcher {
                 const std::string& alias =
                     function_node->result_alias().empty() ? function_node->name() : function_node->result_alias();
                 function_node->add_function_uid(fn_resolved.value().pin.uid);
+                std::pmr::vector<components::logical_plan::argument_cast_t> argument_casts(node->resource());
+                argument_casts.reserve(fn_resolved.value().arguments.size());
+                for (auto& argument : fn_resolved.value().arguments) {
+                    argument_casts.push_back({std::move(argument.cast), std::move(argument.target)});
+                }
+                function_node->set_argument_casts(std::move(argument_casts));
                 complex_logical_type out_type = fn_resolved.value().result;
                 out_type.set_alias(alias);
                 result.emplace_back(type_from_t{alias, std::move(out_type)});

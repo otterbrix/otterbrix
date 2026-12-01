@@ -4,10 +4,12 @@
 
 #include <components/compute/function.hpp>
 #include <components/expressions/expression.hpp>
+#include <components/logical_plan/node_function.hpp>
 
 namespace components::operators {
 
-    // FROM-clause table (set-returning) function, e.g. generate_series(1, 10).
+    // FROM-clause table (set-returning) function, e.g. generate_series(1, 10). A scalar function
+    // answers one row.
     //
     // A SOURCE that materializes its relation lazily on the first source_next (it
     // needs the pipeline context for the parameter map, which is absent at
@@ -23,6 +25,7 @@ namespace components::operators {
                             log_t log,
                             compute::function_ptr function,
                             std::pmr::vector<expressions::param_storage> args,
+                            std::pmr::vector<logical_plan::argument_cast_t> argument_casts,
                             std::string result_alias);
 
         [[nodiscard]] pipeline_role role() const noexcept override { return pipeline_role::source; }
@@ -40,6 +43,7 @@ namespace components::operators {
 
         compute::function_ptr function_;
         std::pmr::vector<expressions::param_storage> args_;
+        std::pmr::vector<logical_plan::argument_cast_t> argument_casts_;
         std::string result_alias_;
 
         bool materialized_{false};

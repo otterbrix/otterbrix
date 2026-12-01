@@ -407,6 +407,9 @@ namespace components::sql::transform {
         if (op == "@") {
             return {"abs", operator_fixity_t::prefix};
         }
+        if (op == "||") {
+            return {"textcat", operator_fixity_t::infix};
+        }
         return {};
     }
 
@@ -1454,6 +1457,24 @@ namespace components::sql::transform {
         }
         if (right.has_error()) {
             return right;
+        }
+
+        if (op_str == "||") {
+            const auto& head = left.value();
+            const auto& tail = right.value();
+            const auto concatenates = [](const vector::vector_t& operand) {
+                return operand.type().type() == types::logical_type::NA || types::is_string(operand.type().type());
+            };
+            if (!concatenates(head) || !concatenates(tail)) {
+                return core::error_t(core::error_code_t::unrecognized_function,
+                                     std::pmr::string{"operator || is defined for text only", resource});
+            }
+            if (head.is_null(0) || tail.is_null(0)) {
+                return vector::make_null(resource, types::complex_logical_type{types::logical_type::NA});
+            }
+            std::pmr::string joined{head.get_value<std::string_view>(0), resource};
+            joined.append(tail.get_value<std::string_view>(0));
+            return vector::make_scalar(resource, std::string_view{joined});
         }
 
         using op_t = operators::operator_code;

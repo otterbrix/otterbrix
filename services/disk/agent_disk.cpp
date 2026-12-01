@@ -2149,11 +2149,12 @@ namespace services::disk {
                 }
 
                 if (has_active_scan_for_oid(tbl_oid)) {
-                    trace(log_,
-                          "agent_disk[{}]::checkpoint_inner oid={} has an active scan cursor — deferring the whole entry "
-                          "this round (no compact, no checkpoint); its WAL floor is unchanged",
-                          pool_idx_,
-                          static_cast<unsigned>(tbl_oid));
+                    trace(
+                        log_,
+                        "agent_disk[{}]::checkpoint_inner oid={} has an active scan cursor — deferring the whole entry "
+                        "this round (no compact, no checkpoint); its WAL floor is unchanged",
+                        pool_idx_,
+                        static_cast<unsigned>(tbl_oid));
                     min_prev_id = std::min(min_prev_id, entry->table_storage.prev_checkpoint_wal_id());
                     ++deferred;
                     continue;

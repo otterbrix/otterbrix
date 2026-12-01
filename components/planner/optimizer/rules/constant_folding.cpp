@@ -8,9 +8,9 @@
 #include <components/vector/operations/apply_operator.hpp>
 #include <components/vector/operations/apply_quantified.hpp>
 
+#include <core/tracy/tracy.hpp>
 #include <limits>
 #include <optional>
-#include <core/tracy/tracy.hpp>
 
 namespace components::planner::optimizer {
 

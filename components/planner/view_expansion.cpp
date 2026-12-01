@@ -16,9 +16,9 @@
 #include <core/pmr.hpp>
 
 #include <algorithm>
+#include <core/tracy/tracy.hpp>
 #include <queue>
 #include <string>
-#include <core/tracy/tracy.hpp>
 
 namespace components::planner {
 

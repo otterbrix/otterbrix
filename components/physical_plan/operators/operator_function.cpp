@@ -11,10 +11,12 @@ namespace components::operators {
                                              log_t log,
                                              compute::function_ptr function,
                                              std::pmr::vector<expressions::param_storage> args,
+                                             std::pmr::vector<logical_plan::argument_cast_t> argument_casts,
                                              std::string result_alias)
         : read_only_operator_t(resource, std::move(log), operator_type::function)
         , function_(std::move(function))
         , args_(std::move(args))
+        , argument_casts_(std::move(argument_casts))
         , result_alias_(std::move(result_alias)) {}
 
     void operator_function_t::reset_pipeline_state() noexcept {
@@ -42,26 +44,33 @@ namespace components::operators {
 
         std::pmr::vector<types::complex_logical_type> arg_types(resource_);
         arg_types.reserve(arg_ids.size());
-        for (const auto id : arg_ids) {
-            arg_types.emplace_back(ctx->parameters.type(id));
-        }
-        vector::data_chunk_t args(resource_, arg_types, 1);
-        for (size_t col = 0; col < arg_ids.size(); ++col) {
-            vector::vector_ops::copy(ctx->parameters.at(arg_ids[col]), args.data[col], 1, 0, 0);
-        }
-        args.set_cardinality(1);
-
-        if (!function_) {
+        if (!function_ || argument_casts_.size() != arg_ids.size()) {
             return core::error_t(core::error_code_t::internal_error,
                                  std::pmr::string{"table function: not resolved by validation", resource_});
         }
+        for (size_t col = 0; col < arg_ids.size(); ++col) {
+            arg_types.emplace_back(argument_casts_[col].cast ? argument_casts_[col].target
+                                                             : ctx->parameters.type(arg_ids[col]));
+        }
+        vector::data_chunk_t args(resource_, arg_types, 1);
+        for (size_t col = 0; col < arg_ids.size(); ++col) {
+            const auto& value = ctx->parameters.at(arg_ids[col]);
+            if (argument_casts_[col].cast) {
+                RETURN_IF_ERROR(argument_casts_[col]
+                                    .cast(casts::cast_kind::cast, value, &args.data[col], ctx->execution_context, 1));
+            } else {
+                vector::vector_ops::copy(value, args.data[col], 1, 0, 0);
+            }
+        }
+        args.set_cardinality(1);
+
         auto kernel_res = function_->dispatch_exact(resource_, arg_types);
         if (kernel_res.has_error()) {
             return kernel_res.error();
         }
-        const auto& kernel = static_cast<const compute::expand_kernel&>(kernel_res.value().get());
+        const auto& signature = kernel_res.value().get().signature();
 
-        auto out_type_res = kernel.signature().output_types.front().resolve(resource_, arg_types);
+        auto out_type_res = signature.output_types.front().resolve(resource_, arg_types);
         if (out_type_res.has_error()) {
             return out_type_res.error();
         }
@@ -70,10 +79,14 @@ namespace components::operators {
 
         compute::exec_context_t exec_ctx(resource_);
         exec_ctx.set_settings(&ctx->execution_context);
-        compute::kernel_context kernel_ctx(exec_ctx, kernel);
         std::pmr::vector<vector::data_chunk_t> produced(resource_);
-        if (auto err = kernel.execute(kernel_ctx, args, produced); err.contains_error()) {
-            return err;
+        if (signature.function_type == compute::function_type_t::expand) {
+            const auto& kernel = static_cast<const compute::expand_kernel&>(kernel_res.value().get());
+            compute::kernel_context kernel_ctx(exec_ctx, kernel);
+            RETURN_IF_ERROR(kernel.execute(kernel_ctx, args, produced));
+        } else {
+            VALUE_OR_RETURN(auto row, function_->execute(args, nullptr, exec_ctx));
+            produced.emplace_back(std::move(row));
         }
 
         chunks_vector_t chunks(resource_);

@@ -875,5 +875,6 @@ namespace components::compute {
         register_boolean_test_function(r);
         register_datetime_functions(r);
         register_catalog_functions(r);
+        register_text_functions(r);
     }
 } // namespace components::compute

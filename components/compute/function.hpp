@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 30> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 77> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -436,7 +436,54 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"date_trunc", 26},
         std::pair<std::string, function_uid>{"date_part", 27},
         std::pair<std::string, function_uid>{"timezone", 28},
-        std::pair<std::string, function_uid>{"format_type", 29}};
+        std::pair<std::string, function_uid>{"format_type", 29},
+        std::pair<std::string, function_uid>{"btrim", 30},
+        std::pair<std::string, function_uid>{"ltrim", 31},
+        std::pair<std::string, function_uid>{"rtrim", 32},
+        std::pair<std::string, function_uid>{"lpad", 33},
+        std::pair<std::string, function_uid>{"rpad", 34},
+        std::pair<std::string, function_uid>{"repeat", 35},
+        std::pair<std::string, function_uid>{"replace", 36},
+        std::pair<std::string, function_uid>{"reverse", 37},
+        std::pair<std::string, function_uid>{"translate", 38},
+        std::pair<std::string, function_uid>{"overlay", 39},
+        std::pair<std::string, function_uid>{"initcap", 40},
+        std::pair<std::string, function_uid>{"substr", 41},
+        std::pair<std::string, function_uid>{"left", 42},
+        std::pair<std::string, function_uid>{"right", 43},
+        std::pair<std::string, function_uid>{"position", 44},
+        std::pair<std::string, function_uid>{"strpos", 45},
+        std::pair<std::string, function_uid>{"split_part", 46},
+        std::pair<std::string, function_uid>{"starts_with", 47},
+        std::pair<std::string, function_uid>{"char_length", 48},
+        std::pair<std::string, function_uid>{"character_length", 49},
+        std::pair<std::string, function_uid>{"octet_length", 50},
+        std::pair<std::string, function_uid>{"bit_length", 51},
+        std::pair<std::string, function_uid>{"ascii", 52},
+        std::pair<std::string, function_uid>{"chr", 53},
+        std::pair<std::string, function_uid>{"unistr", 54},
+        std::pair<std::string, function_uid>{"md5", 55},
+        std::pair<std::string, function_uid>{"to_hex", 56},
+        std::pair<std::string, function_uid>{"to_oct", 57},
+        std::pair<std::string, function_uid>{"to_bin", 58},
+        std::pair<std::string, function_uid>{"quote_literal", 59},
+        std::pair<std::string, function_uid>{"quote_nullable", 60},
+        std::pair<std::string, function_uid>{"regexp_count", 61},
+        std::pair<std::string, function_uid>{"regexp_instr", 62},
+        std::pair<std::string, function_uid>{"regexp_substr", 63},
+        std::pair<std::string, function_uid>{"concat", 64},
+        std::pair<std::string, function_uid>{"concat_ws", 65},
+        std::pair<std::string, function_uid>{"format", 66},
+        std::pair<std::string, function_uid>{"quote_ident", 67},
+        std::pair<std::string, function_uid>{"regexp_match", 68},
+        std::pair<std::string, function_uid>{"regexp_split_to_array", 69},
+        std::pair<std::string, function_uid>{"string_to_array", 70},
+        std::pair<std::string, function_uid>{"parse_ident", 71},
+        std::pair<std::string, function_uid>{"pg_client_encoding", 72},
+        std::pair<std::string, function_uid>{"regexp_matches", 73},
+        std::pair<std::string, function_uid>{"regexp_split_to_table", 74},
+        std::pair<std::string, function_uid>{"string_to_table", 75},
+        std::pair<std::string, function_uid>{"textcat", 76}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -473,6 +520,7 @@ namespace components::compute {
     void register_boolean_test_function(function_registry_t& registry);
     void register_datetime_functions(function_registry_t& registry);
     void register_catalog_functions(function_registry_t& registry);
+    void register_text_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

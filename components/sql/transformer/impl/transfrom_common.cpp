@@ -315,6 +315,40 @@ namespace components::sql::transform {
         return expression_ptr{call};
     }
 
+    core::result_wrapper_t<expression_ptr>
+    transformer::lower_like(A_Expr* node, std::string_view op, const expression_context_t& context) {
+        if (!node->lexpr || !node->rexpr) {
+            return core::error_t(
+                core::error_code_t::sql_parse_error,
+                std::pmr::string{"operator " + std::string(op) + " is missing its operand", resource_});
+        }
+        VALUE_OR_RETURN(auto subject, transform_expression(node->lexpr, context));
+        VALUE_OR_RETURN(auto raw_val, get_value(resource_, node->rexpr));
+        if (raw_val.is_null(0)) {
+            // Must not be wrapped in union_not, or match-nothing becomes match-everything.
+            return make_compare_expression(resource_, compare_type::all_false);
+        }
+        if (!types::is_string(raw_val.type().type())) {
+            return core::error_t(core::error_code_t::sql_parse_error,
+                                 std::pmr::string{"LIKE: right side must be a string", resource_});
+        }
+        auto* params = context.plan->parameters.get();
+        auto param_id = params->add_parameter(std::move(raw_val), vector::parameter_kind::literal);
+
+        // NOT [I]LIKE is the mode's negate bit rather than a union_not, so a NULL subject stays UNKNOWN.
+        std::pmr::vector<expressions::param_storage> args{resource_};
+        args.emplace_back(std::move(subject));
+        args.emplace_back(param_id);
+        args.emplace_back(
+            params->add_parameter(vector::make_scalar(resource_, like_mode_of(op)), vector::parameter_kind::literal));
+        auto call = make_function_expression(
+            resource_,
+            function_qualified_name_t{core::function_name_t{std::string{compute::like_match_name}}},
+            std::move(args));
+        call->set_pins(std::pmr::vector<compute::function_pin_t>({{compute::like_match_uid, 0}}, resource_));
+        return expression_ptr{call};
+    }
+
     core::result_wrapper_t<param_storage> transformer::transform_expression(Node* node,
                                                                             const expression_context_t& context) {
         VALUE_OR_RETURN(auto operand, transform_expression_impl(node, context));
@@ -502,6 +536,10 @@ namespace components::sql::transform {
                     }
                     if (auto function = operator_function(sub_op); !function.name.empty()) {
                         VALUE_OR_RETURN(auto call, lower_operator_function(sub, sub_op, function, context));
+                        return param_storage{std::move(call)};
+                    }
+                    if (is_like_operator(sub_op)) {
+                        VALUE_OR_RETURN(auto call, lower_like(sub, sub_op, context));
                         return param_storage{std::move(call)};
                     }
                     if (auto compare_op = get_compare_type(sub_op);
@@ -886,50 +924,9 @@ namespace components::sql::transform {
                 }
 
                 if (is_like_operator(op_str)) {
-                    if (!node->lexpr || !node->rexpr) {
-                        return core::error_t(
-                            core::error_code_t::sql_parse_error,
-                            std::pmr::string{"operator " + std::string(op_str) + " is missing its operand", resource_});
-                    }
-                    column_ref_t key_left(resource_);
-                    if (nodeTag(node->lexpr) == T_ColumnRef) {
-                        VALUE_OR_RETURN(auto resolved,
-                                        columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(node->lexpr), names));
-                        key_left = std::move(resolved);
-                    } else if (nodeTag(node->lexpr) == T_A_Indirection) {
-                        VALUE_OR_RETURN(
-                            key_left,
-                            indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(node->lexpr), names));
-                    } else {
-                        return core::error_t(core::error_code_t::sql_parse_error,
-                                             std::pmr::string{"LIKE: left side must be a column reference", resource_});
-                    }
-                    VALUE_OR_RETURN(auto raw_val, get_value(resource_, node->rexpr));
-                    if (raw_val.is_null(0)) {
-                        // Must not be wrapped in union_not, or match-nothing becomes match-everything.
-                        return make_compare_expression(resource_, compare_type::all_false);
-                    }
-                    if (!types::is_string(raw_val.type().type())) {
-                        return core::error_t(core::error_code_t::sql_parse_error,
-                                             std::pmr::string{"LIKE: right side must be a string", resource_});
-                    }
-                    auto param_id =
-                        plan->parameters->add_parameter(std::move(raw_val), vector::parameter_kind::literal);
-
-                    // NOT [I]LIKE is the mode's negate bit rather than a union_not, so a NULL subject stays UNKNOWN.
-                    std::pmr::vector<expressions::param_storage> args{resource_};
-                    args.emplace_back(key_left.field);
-                    args.emplace_back(param_id);
-                    args.emplace_back(
-                        plan->parameters->add_parameter(vector::make_scalar(resource_, like_mode_of(op_str)),
-                                                        vector::parameter_kind::literal));
-                    auto call = make_function_expression(
-                        resource_,
-                        function_qualified_name_t{core::function_name_t{std::string{compute::like_match_name}}},
-                        std::move(args));
-                    call->set_pins(
-                        std::pmr::vector<compute::function_pin_t>({{compute::like_match_uid, 0}}, resource_));
-                    return call;
+                    expression_context_t subject_context{names, plan};
+                    subject_context.cast_annotates_key = true;
+                    return lower_like(node, op_str, subject_context);
                 }
 
                 if (op_str == "?" || op_str == "?|" || op_str == "?&") {
@@ -1266,6 +1263,11 @@ namespace components::sql::transform {
                 if (sub->kind == AEXPR_OP && is_arithmetic_operator(strVal(sub->name->lst.front().data))) {
                     VALUE_OR_RETURN(auto arith, transform_a_expr_arithmetic(sub, names, plan));
                     args.emplace_back(std::move(arith));
+                } else if (sub->kind == AEXPR_OP &&
+                           !operator_function(strVal(sub->name->lst.front().data)).name.empty()) {
+                    VALUE_OR_RETURN(auto call,
+                                    transform_expression(pg_ptr_cast<Node>(sub), expression_context_t{names, plan}));
+                    args.emplace_back(std::move(call));
                 } else {
                     VALUE_OR_RETURN(auto param, add_param_value(pg_ptr_cast<Node>(arg.data), params));
                     args.emplace_back(param);
@@ -1665,6 +1667,12 @@ namespace components::sql::transform {
             auto a_expr = pg_ptr_cast<A_Expr>(node);
             if (a_expr->kind == AEXPR_OP) {
                 auto op_str = std::string_view(strVal(a_expr->name->lst.back().data));
+                if (is_like_operator(op_str)) {
+                    return lower_like(
+                        a_expr,
+                        op_str,
+                        expression_context_t{names, plan, expression_placement_t::bind, group, group_keys});
+                }
                 if (!is_arithmetic_operator(op_str)) {
                     auto comp_type = get_compare_type(op_str);
                     if (comp_type == compare_type::invalid) {

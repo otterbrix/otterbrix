@@ -2951,7 +2951,7 @@ namespace services::collection::executor {
                     }
                     const auto signatures = function->get_signatures();
                     return std::any_of(signatures.begin(), signatures.end(), [&](const auto& signature) {
-                        return signature.matches_inputs(node->inputs());
+                        return !signature.variadic && signature.matches_inputs(node->inputs());
                     });
                 };
                 const bool builtin = std::any_of(named.begin(), named.end(), builtin_overload);

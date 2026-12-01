@@ -1,8 +1,8 @@
 #include "row_version_manager.hpp"
 
-#include <core/tracy/tracy.hpp>
 #include <algorithm>
 #include <atomic>
+#include <core/tracy/tracy.hpp>
 
 #include <cassert>
 #include <cstdlib>

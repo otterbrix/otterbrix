@@ -5,14 +5,16 @@
 namespace components::logical_plan {
     node_function_t::node_function_t(std::pmr::memory_resource* resource, function_qualified_name_t&& name)
         : node_t(resource, node_type::function_t)
-        , name_(std::move(name)) {}
+        , name_(std::move(name))
+        , argument_casts_(resource) {}
 
     node_function_t::node_function_t(std::pmr::memory_resource* resource,
                                      function_qualified_name_t&& name,
                                      std::pmr::vector<expressions::param_storage>&& args)
         : node_t(resource, node_type::function_t)
         , name_(std::move(name))
-        , args_(std::move(args)) {}
+        , args_(std::move(args))
+        , argument_casts_(resource) {}
 
     const std::string& node_function_t::name() const noexcept { return name_.function.t; }
 
@@ -23,6 +25,10 @@ namespace components::logical_plan {
     void node_function_t::add_function_uid(compute::function_uid uid) { function_uid_ = uid; }
 
     compute::function_uid node_function_t::function_uid() const { return function_uid_; }
+
+    void node_function_t::set_argument_casts(std::pmr::vector<argument_cast_t> argument_casts) {
+        argument_casts_ = std::move(argument_casts);
+    }
 
     hash_t node_function_t::hash_impl() const { return 0; }
 

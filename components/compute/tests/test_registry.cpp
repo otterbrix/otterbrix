@@ -97,8 +97,62 @@ TEST_CASE("components::compute::registry::basic") {
             } else if (name == "pow") {
                 // pow(base, exponent)
                 REQUIRE(fn->fn_arity().num_args == 2);
+            } else if (name == "btrim" || name == "ltrim" || name == "rtrim") {
+                // btrim(string [, characters])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "lpad" || name == "rpad" || name == "substr") {
+                // lpad(string, length [, fill]), substr(string, start [, count])
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "overlay") {
+                // overlay(string, newsubstring, start [, count])
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "repeat" || name == "left" || name == "right" || name == "position" ||
+                       name == "strpos" || name == "starts_with" || name == "textcat") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "replace" || name == "translate" || name == "split_part") {
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "to_hex" || name == "to_oct" || name == "to_bin") {
+                // to_hex(integer | bigint)
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "concat" || name == "format" || name == "parse_ident") {
+                // concat(value [, ...]), format(formatstr [, value [, ...]]), parse_ident(string [, strict])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == (name == "concat" ? 1 : 2));
+            } else if (name == "concat_ws") {
+                // concat_ws(separator, value [, ...])
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regexp_match" || name == "regexp_matches" || name == "regexp_split_to_array" ||
+                       name == "regexp_split_to_table" || name == "string_to_array" || name == "string_to_table") {
+                // two texts and an optional third
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "pg_client_encoding") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regexp_count" || name == "regexp_instr" || name == "regexp_substr") {
+                // one kernel per number of optional arguments given
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == (name == "regexp_count" ? 3 : name == "regexp_instr" ? 6 : 5));
             } else {
-                // sum, min, max, avg, length, abs, sqrt, cbrt, factorial
+                // sum, min, max, avg, length, abs, sqrt, cbrt, factorial, ascii, chr, ...
                 REQUIRE(fn->fn_arity().num_args == 1);
             }
         }

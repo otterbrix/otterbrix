@@ -1,9 +1,16 @@
 #pragma once
 
 #include "node.hpp"
+#include <components/casts/cast_function.hpp>
 #include <components/compute/function.hpp>
 
 namespace components::logical_plan {
+    // What an argument of a call is converted by; `cast` is empty when it already fits
+    struct argument_cast_t {
+        casts::cast_t cast;
+        types::complex_logical_type target;
+    };
+
     class node_function_t final : public node_t {
     public:
         explicit node_function_t(std::pmr::memory_resource* resource, function_qualified_name_t&& name);
@@ -16,6 +23,9 @@ namespace components::logical_plan {
         const std::pmr::vector<expressions::param_storage>& args() const noexcept;
         void add_function_uid(compute::function_uid uid);
         compute::function_uid function_uid() const;
+        void set_argument_casts(std::pmr::vector<argument_cast_t> argument_casts);
+        // One per argument, set by the validation
+        const std::pmr::vector<argument_cast_t>& argument_casts() const noexcept { return argument_casts_; }
         void set_scope(const compute::function_scope_t& scope) noexcept { scope_ = scope; }
         const compute::function_scope_t& scope() const noexcept { return scope_; }
 
@@ -25,6 +35,7 @@ namespace components::logical_plan {
 
         function_qualified_name_t name_;
         std::pmr::vector<expressions::param_storage> args_;
+        std::pmr::vector<argument_cast_t> argument_casts_;
         compute::function_uid function_uid_{compute::invalid_function_uid};
         compute::function_scope_t scope_;
     };

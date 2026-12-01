@@ -222,6 +222,10 @@ namespace components::sql::transform {
                                 operator_function_t function,
                                 const expression_context_t& context);
 
+        // [NOT] [I]LIKE: any expression matched against a constant pattern
+        core::result_wrapper_t<expressions::expression_ptr>
+        lower_like(A_Expr* node, std::string_view op, const expression_context_t& context);
+
         // Handle T_A_Expr in SELECT target list (may contain aggregates)
         core::error_t transform_select_a_expr(A_Expr* node,
                                               const char* alias,

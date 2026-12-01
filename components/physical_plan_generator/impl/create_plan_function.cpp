@@ -27,6 +27,11 @@ namespace services::planner::impl {
             }
         }
 
+        std::pmr::vector<components::logical_plan::argument_cast_t> argument_casts(
+            function_node->argument_casts().begin(),
+            function_node->argument_casts().end(),
+            resource);
+
         const std::string& alias =
             function_node->result_alias().empty() ? function_node->name() : function_node->result_alias();
 
@@ -37,6 +42,7 @@ namespace services::planner::impl {
             std::move(log),
             function == nullptr ? components::compute::no_function() : function->get_copy(resource),
             std::move(args),
+            std::move(argument_casts),
             alias));
     }
 

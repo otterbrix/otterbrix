@@ -942,23 +942,6 @@ namespace components::sql::transform {
                         std::pmr::string{"operator " + std::string(op_str) + " is missing its operand", resource_});
                 }
 
-                if (op_str == "||") {
-                    // PostgreSQL's string concatenation: a function expression with NULL propagation, so the
-                    // dialect writers can spell MySQL's CONCAT (never MySQL's `||`, which is OR).
-                    expression_context_t operand_context{names, plan};
-                    operand_context.cast_annotates_key = true;
-                    VALUE_OR_RETURN(auto left, transform_expression(node->lexpr, operand_context));
-                    VALUE_OR_RETURN(auto right, transform_expression(node->rexpr, operand_context));
-                    std::pmr::vector<param_storage> args{resource_};
-                    args.emplace_back(std::move(left));
-                    args.emplace_back(std::move(right));
-                    return make_function_expression(
-                        resource_,
-                        function_qualified_name_t{core::function_name_t{
-                            std::string{components::compute::concat_op_name}}},
-                        std::move(args));
-                }
-
                 auto comp_type = get_compare_type(op_str);
                 if (comp_type == compare_type::invalid) {
                     return core::error_t(core::error_code_t::sql_parse_error,

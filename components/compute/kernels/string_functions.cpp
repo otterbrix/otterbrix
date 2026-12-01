@@ -1045,9 +1045,9 @@ namespace components::compute {
                                                                       std::string{null_propagating ? "concat_op"
                                                                                                    : "concat"},
                                                                       null_propagating ? arity::binary()
-                                                                                       : arity::var_args(2),
+                                                                                       : arity::var_args(1),
                                                                       doc,
-                                                                      /*available_kernel_slots=*/size_t{6},
+                                                                      /*available_kernel_slots=*/size_t{100},
                                                                       volatility_t::immutable);
         const auto text = parameter_type::exact(logical_type::TEXT);
         auto add = [&](std::size_t arity_count) {
@@ -1066,7 +1066,7 @@ namespace components::compute {
         if (null_propagating) {
             add(2);
         } else {
-            for (std::size_t n = 2; n <= 6; ++n) {
+            for (std::size_t n = 1; n <= 100; ++n) {
                 add(n);
             }
         }

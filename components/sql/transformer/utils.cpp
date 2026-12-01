@@ -392,6 +392,9 @@ namespace components::sql::transform {
         if (op == "^") {
             return {"pow", operator_fixity_t::infix};
         }
+        if (op == "||") {
+            return {"concat_op", operator_fixity_t::infix};
+        }
         if (op == "|/") {
             return {"sqrt", operator_fixity_t::prefix};
         }

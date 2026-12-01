@@ -2831,11 +2831,32 @@ namespace services::dispatcher {
                             result.emplace_back(type_from_t{node->result_alias(), std::move(type)});
                             shows(expr, nullptr);
                             key_schema.emplace_back(result.back());
+                        } else if (expr->group() == expression_group::compare) {
+                            // A comparison over an aggregate (dbt's test wrapper: `count(*) != 0 AS x`) is a
+                            // post-aggregation boolean. Its operands are aggregate slots the execution graph
+                            // types itself; resolving the nested aggregate here would need a key the transformer
+                            // does not give it.
+                            complex_logical_type type{logical_type::BOOLEAN};
+                            if (!expr->key().is_null()) {
+                                type.set_alias(expr->key().as_string());
+                            }
+                            result.emplace_back(type_from_t{node->result_alias(), std::move(type)});
+                            shows(expr, nullptr);
+                            key_schema.emplace_back(result.back());
+                        } else if (expr->group() == expression_group::cast) {
+                            auto type = expr->result_type();
+                            if (!expr->key().is_null()) {
+                                type.set_alias(expr->key().as_string());
+                            }
+                            result.emplace_back(type_from_t{node->result_alias(), std::move(type)});
+                            shows(expr, nullptr);
+                            key_schema.emplace_back(result.back());
                         } else {
-                            // TODO: add check to validate schema, if assert is triggered
-                            assert(false);
-                            return core::error_t(core::error_code_t::unimplemented_yet,
-                                                 std::pmr::string{"unrecognized state in validate_schema", resource});
+                            return core::error_t{
+                                core::error_code_t::internal_error,
+                                std::pmr::string{"validate_schema: unsupported expression group " +
+                                                     std::to_string(static_cast<int>(expr->group())),
+                                                 resource}};
                         }
                     }
 

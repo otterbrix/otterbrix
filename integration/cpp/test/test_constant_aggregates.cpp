@@ -118,3 +118,47 @@ TEST_CASE("integration::cpp::constant_aggregates::count_of_null") {
     CHECK(col(d, "SELECT count(1) FROM m.n;") == L{"2"});
     CHECK(col(d, "SELECT count(id) FROM m.n;") == L{"2"});
 }
+
+// E6: a comparison (or cast) over an aggregate is a post-aggregation expression (dbt's test wrapper uses it).
+TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggregate") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/comparison"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+
+    {
+        auto c = exec(d, "SELECT count(*) != 0 AS x FROM m.t;");
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        REQUIRE(c->size() == 1);
+        auto v = c->get<bool>(0, 0);
+        REQUIRE_FALSE(v.has_error());
+        CHECK(v.value());
+    }
+    {
+        auto c = exec(d, "SELECT CAST(count(*) AS BIGINT) AS x FROM m.t;");
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        auto v = c->get<int64_t>(0, 0);
+        REQUIRE_FALSE(v.has_error());
+        CHECK(v.value() == 3);
+    }
+    {
+        auto c = exec(d, "SELECT g, count(*) AS c FROM m.t GROUP BY g HAVING count(*) > 0 ORDER BY g;");
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        REQUIRE(c->size() == 2);
+        auto c1 = c->get<int64_t>(1, 0);
+        auto c2 = c->get<int64_t>(1, 1);
+        REQUIRE_FALSE(c1.has_error());
+        REQUIRE_FALSE(c2.has_error());
+        CHECK(c1.value() == 2);
+        CHECK(c2.value() == 1);
+    }
+    {
+        auto c = exec(d, "SELECT g FROM m.t GROUP BY g ORDER BY count(*) != 0, g;");
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        CHECK(c->size() == 2);
+    }
+}

@@ -319,6 +319,10 @@ before the first reply is awaited.
   the backend reads — oid, full name, columns with attoid, name, type. The backend owns it and may keep what it
   takes until the take's release (`the_offered_block_is_the_backends`). The parameters come along; a correlated one
   (kind `execution`) gets its value only when the node runs.
+- **The clock.** A backend that evaluates a condition itself reads `now()`, `CURRENT_TIMESTAMP` and the other functions
+  of the transaction's time from `ctx.transaction_time`, `statement_timestamp()` from `ctx.statement_time`, and the
+  session's zone from `ctx.session_tz`, as `storage_run_block` and `storage_run_write` bring them (`storage_offer` does
+  not); a clock of its own would answer another time than otterbrix's part of the statement.
 - **The answer** is a list of `block_take_t{preorder, request, explain, residual}`: the preorder position of each
   node the backend takes (taken nodes never overlap; an UPDATE / DELETE only as the block itself), the backend's own
   description of how to run it, the lines EXPLAIN prints under it, and the WHERE conjuncts it leaves to otterbrix.
@@ -589,7 +593,8 @@ session runs in one executor, so `CLOSE ALL` reaches them there.
   `active_sql_transaction` (PostgreSQL 25001), `ALTER SYSTEM cannot run inside a transaction block`; while
   `autocommit` is off and no block is open it runs as its own statement, as psql sends it.
 - A session's own values stay in the dispatcher until the session is closed (Sessions); the executor of a statement
-  gets a copy of the values in effect (`context_storage_t::execution_context`).
+  gets a copy of the values in effect (`context_storage_t::execution_context`), with the time its transaction and the
+  statement began.
 
 ## Error position
 

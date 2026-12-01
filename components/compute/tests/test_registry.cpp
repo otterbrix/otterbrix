@@ -112,6 +112,13 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "to_char" || name == "to_date" || name == "to_number" ||
+                       (name == "to_timestamp" && fn->volatility() == volatility_t::stable)) {
+                // to_char(value, format); to_timestamp(text, format) is a builtin of its own beside
+                // to_timestamp(double precision)
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "overlaps") {
                 // an end or a length in either period, and a form of four times
                 REQUIRE(fn->fn_arity().num_args == 4);

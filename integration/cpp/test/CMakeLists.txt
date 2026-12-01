@@ -199,6 +199,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_string_functions.cpp
         test_math_functions.cpp
         test_aggregate_functions.cpp
+        test_formatting_functions.cpp
         test_null_case_3vl.cpp
         test_null_semantics_matrix.cpp
         test_production_scenarios.cpp

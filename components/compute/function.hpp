@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 179> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 183> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -585,7 +585,11 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"justify_days", 175},
         std::pair<std::string, function_uid>{"justify_hours", 176},
         std::pair<std::string, function_uid>{"justify_interval", 177},
-        std::pair<std::string, function_uid>{"overlaps", 178}};
+        std::pair<std::string, function_uid>{"overlaps", 178},
+        std::pair<std::string, function_uid>{"to_char", 179},
+        std::pair<std::string, function_uid>{"to_date", 180},
+        std::pair<std::string, function_uid>{"to_timestamp", 181},
+        std::pair<std::string, function_uid>{"to_number", 182}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -626,6 +630,7 @@ namespace components::compute {
     void register_numeric_functions(function_registry_t& registry);
     void register_aggregate_functions(function_registry_t& registry);
     void register_clock_functions(function_registry_t& registry);
+    void register_formatting_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

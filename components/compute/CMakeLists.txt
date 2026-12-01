@@ -14,6 +14,7 @@ set(${PROJECT_NAME}_SOURCES
         kernels/math_functions.cpp
         kernels/datetime_functions.cpp
         kernels/catalog_functions.cpp
+        kernels/formatting_functions.cpp
 )
 
 add_library(otterbrix_${PROJECT_NAME}

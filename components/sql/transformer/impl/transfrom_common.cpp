@@ -553,7 +553,11 @@ namespace components::sql::transform {
                 });
                 for (const auto& expr : context.group->expressions()) {
                     if (const auto* found = find_call(expr.get(), called, args, args_comparable, func->agg_distinct)) {
-                        return found->key();
+                        // Only a group expression of its own has an output slot; an aggregate nested in a
+                        // SELECT-list comparison has no key, so HAVING needs its own hidden aggregate.
+                        if (!found->key().is_null() && !found->key().storage().empty()) {
+                            return found->key();
+                        }
                     }
                 }
                 std::string alias = "__having_" + called.function.t + "_" + std::to_string(aggregate_counter_++);

@@ -437,7 +437,47 @@ namespace services::dispatcher {
                 context.column_uses,
                 context.parameter_types,
                 schema_right};
+            // A HAVING aggregate reused from a SELECT-list comparison can arrive keyless: the aggregate's
+            // slot is already in the group output. Resolving it would ask find_types for an empty key.
+            auto keyless = [&](const param_storage& param, auto&& self) -> bool {
+                if (std::holds_alternative<components::expressions::key_t>(param)) {
+                    return components::expressions::as_key(param).storage().empty();
+                }
+                if (!std::holds_alternative<expression_ptr>(param)) {
+                    return false;
+                }
+                auto& sub = components::expressions::as_expr(param);
+                if (!sub) {
+                    return false;
+                }
+                if (sub->group() == expression_group::scalar) {
+                    for (auto& child : static_cast<scalar_expression_t*>(sub.get())->params()) {
+                        if (self(child, self)) {
+                            return true;
+                        }
+                    }
+                } else if (sub->group() == expression_group::compare) {
+                    auto* cmp = static_cast<compare_expression_t*>(sub.get());
+                    if (cmp->is_union()) {
+                        for (auto& child : cmp->children()) {
+                            param_storage child_param{child};
+                            if (self(child_param, self)) {
+                                return true;
+                            }
+                        }
+                    } else {
+                        return self(cmp->left(), self) || self(cmp->right(), self);
+                    }
+                }
+                return false;
+            };
             expression_ptr expression{expr};
+            if (!keyless(expr->left(), keyless) && !keyless(expr->right(), keyless)) {
+                if (auto error = validation::resolve_expression(expression, expression_context);
+                    error.contains_error()) {
+                    return error;
+                }
+            }
             if (auto error = validation::resolve_expression(expression, expression_context); error.contains_error()) {
                 return error;
             }
@@ -2692,7 +2732,10 @@ namespace services::dispatcher {
                             return error;
                         }
                         const auto projected = expr->cardinality();
-                        if (projected == cardinality_t::row) {
+                        // A comparison / cast resolves its own operands below, where the offending column can be
+                        // named (PostgreSQL's message); the generic check would lose the name.
+                        if (projected == cardinality_t::row && expr->group() != expression_group::compare &&
+                            expr->group() != expression_group::cast) {
                             return core::error_t(core::error_code_t::sql_parse_error,
                                                  std::pmr::string{"column must appear in a GROUP BY clause or be "
                                                                   "used in an aggregate function",
@@ -2712,6 +2755,89 @@ namespace services::dispatcher {
                     };
                     std::vector<size_t> post_agg_indices;
                     std::vector<size_t> agg_result_positions;
+
+                    // A comparison or cast under GROUP BY resolves its operands against the grouping schema.
+                    // Aggregates are slots the execution graph types itself; a bare column neither grouped nor
+                    // aggregated is the ordinary PostgreSQL refusal.
+                    auto validate_grouped_operand = [&](auto&& self,
+                                                        const param_storage& param) -> core::error_t {
+                        if (std::holds_alternative<components::expressions::key_t>(param)) {
+                            auto key = components::expressions::as_key(param);
+                            if (key.storage().empty()) {
+                                return core::error_t::no_error();
+                            }
+                            auto found = validation::find_types(resource, key, grouping_schema, context.column_uses);
+                            if (found.has_error()) {
+                                return found.error();
+                            }
+                            const bool grouped =
+                                !found.value().empty() &&
+                                std::any_of(group_keys.begin(), group_keys.end(), [&](const auto& entry) {
+                                    return entry.reference.path() == key.path();
+                                });
+                            if (!grouped) {
+                                return core::error_t{
+                                    core::error_code_t::sql_parse_error,
+                                    std::pmr::string{"column \"" + key.as_string() +
+                                                         "\" must appear in the GROUP BY clause or be used in an "
+                                                         "aggregate function",
+                                                     resource}};
+                            }
+                            return core::error_t::no_error();
+                        }
+                        if (!std::holds_alternative<expression_ptr>(param)) {
+                            return core::error_t::no_error();
+                        }
+                        auto& sub = components::expressions::as_expr(param);
+                        if (!sub) {
+                            return core::error_t::no_error();
+                        }
+                        switch (sub->group()) {
+                            case expression_group::scalar: {
+                                auto* scalar = static_cast<scalar_expression_t*>(sub.get());
+                                for (auto& child : scalar->params()) {
+                                    if (auto error = self(self, child); error.contains_error()) {
+                                        return error;
+                                    }
+                                }
+                                return core::error_t::no_error();
+                            }
+                            case expression_group::compare: {
+                                auto* cmp = static_cast<compare_expression_t*>(sub.get());
+                                if (cmp->is_union()) {
+                                    for (auto& child : cmp->children()) {
+                                        param_storage child_param{child};
+                                        if (auto error = self(self, child_param); error.contains_error()) {
+                                            return error;
+                                        }
+                                    }
+                                } else {
+                                    if (auto error = self(self, cmp->left()); error.contains_error()) {
+                                        return error;
+                                    }
+                                    if (auto error = self(self, cmp->right()); error.contains_error()) {
+                                        return error;
+                                    }
+                                }
+                                return core::error_t::no_error();
+                            }
+                            case expression_group::cast: {
+                                auto* cast = static_cast<cast_expression_t*>(sub.get());
+                                return self(self, cast->child());
+                            }
+                            case expression_group::function: {
+                                auto* function = static_cast<function_expression_t*>(sub.get());
+                                for (auto& child : function->args()) {
+                                    if (auto error = self(self, child); error.contains_error()) {
+                                        return error;
+                                    }
+                                }
+                                return core::error_t::no_error();
+                            }
+                            default:
+                                return core::error_t::no_error();
+                        }
+                    };
 
                     for (size_t i = 0; i < node_group->expressions().size(); i++) {
                         auto& expr = node_group->expressions()[i];
@@ -2834,8 +2960,44 @@ namespace services::dispatcher {
                         } else if (expr->group() == expression_group::compare) {
                             // A comparison over an aggregate (dbt's test wrapper: `count(*) != 0 AS x`) is a
                             // post-aggregation boolean. Its operands are aggregate slots the execution graph
-                            // types itself; resolving the nested aggregate here would need a key the transformer
-                            // does not give it.
+                            // types itself; a bare column must still be grouped.
+                            auto* cmp = static_cast<compare_expression_t*>(expr.get());
+                            if (cmp->is_union()) {
+                                for (auto& child : cmp->children()) {
+                                    param_storage child_param{child};
+                                    if (auto error = validate_grouped_operand(validate_grouped_operand, child_param);
+                                        error.contains_error()) {
+                                        return error;
+                                    }
+                                }
+                            } else {
+                                if (auto error = validate_grouped_operand(validate_grouped_operand, cmp->left());
+                                    error.contains_error()) {
+                                    return error;
+                                }
+                                if (auto error = validate_grouped_operand(validate_grouped_operand, cmp->right());
+                                    error.contains_error()) {
+                                    return error;
+                                }
+                            }
+                            if (context.parameter_types != nullptr) {
+                                auto stamp = [&](const param_storage& slot, const param_storage& other) {
+                                    if (std::holds_alternative<expression_ptr>(other) &&
+                                        components::expressions::is_parameter(slot)) {
+                                        auto& sub = components::expressions::as_expr(other);
+                                        if (sub) {
+                                            auto type = sub->result_type();
+                                            if (type.type() != logical_type::INVALID) {
+                                                (void) context.parameter_types->give(
+                                                    components::expressions::as_parameter(slot),
+                                                    type);
+                                            }
+                                        }
+                                    }
+                                };
+                                stamp(cmp->left(), cmp->right());
+                                stamp(cmp->right(), cmp->left());
+                            }
                             complex_logical_type type{logical_type::BOOLEAN};
                             if (!expr->key().is_null()) {
                                 type.set_alias(expr->key().as_string());
@@ -2844,6 +3006,17 @@ namespace services::dispatcher {
                             shows(expr, nullptr);
                             key_schema.emplace_back(result.back());
                         } else if (expr->group() == expression_group::cast) {
+                            auto* cast = static_cast<cast_expression_t*>(expr.get());
+                            if (auto error = validate_grouped_operand(validate_grouped_operand, cast->child());
+                                error.contains_error()) {
+                                return error;
+                            }
+                            if (context.parameter_types != nullptr &&
+                                components::expressions::is_parameter(cast->child())) {
+                                (void) context.parameter_types->give(
+                                    components::expressions::as_parameter(cast->child()),
+                                    expr->result_type());
+                            }
                             auto type = expr->result_type();
                             if (!expr->key().is_null()) {
                                 type.set_alias(expr->key().as_string());

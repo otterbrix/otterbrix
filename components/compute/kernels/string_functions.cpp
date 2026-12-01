@@ -4,6 +4,7 @@
 
 #include <core/regex/like_to_regex.hpp>
 #include <core/regex/regex.hpp>
+#include <core/date/date_to_string.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <charconv>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -983,24 +985,74 @@ namespace components::compute {
         return core::error_t::no_error();
     }
 
+    // A value of any scalar type as text: PostgreSQL's concat() takes every type.
+    template<typename T>
+    std::string number_text(T value) {
+        char buffer[64];
+        const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+        (void) error;
+        return std::string{buffer, static_cast<std::size_t>(end - buffer)};
+    }
+
+    std::string value_text(const vector_t& column, uint64_t row) {
+        switch (column.type().type()) {
+            case logical_type::BOOLEAN:
+                return column.get_value<bool>(row) ? std::string{"true"} : std::string{"false"};
+            case logical_type::TINYINT:
+                return number_text(column.get_value<int8_t>(row));
+            case logical_type::SMALLINT:
+                return number_text(column.get_value<int16_t>(row));
+            case logical_type::INTEGER:
+            case logical_type::INTEGER_LITERAL:
+                return number_text(column.get_value<int32_t>(row));
+            case logical_type::BIGINT:
+                return number_text(column.get_value<int64_t>(row));
+            case logical_type::UTINYINT:
+                return number_text(column.get_value<uint8_t>(row));
+            case logical_type::USMALLINT:
+                return number_text(column.get_value<uint16_t>(row));
+            case logical_type::UINTEGER:
+                return number_text(column.get_value<uint32_t>(row));
+            case logical_type::UBIGINT:
+                return number_text(column.get_value<uint64_t>(row));
+            case logical_type::FLOAT:
+                return number_text(column.get_value<float>(row));
+            case logical_type::DOUBLE:
+                return number_text(column.get_value<double>(row));
+            case logical_type::DATE:
+                return core::date::to_string(column.get_value<core::date::date_t>(row));
+            case logical_type::TIME:
+                return core::date::to_string(column.get_value<core::date::time_t>(row));
+            case logical_type::TIME_TZ:
+                return core::date::to_string(column.get_value<core::date::timetz_t>(row));
+            case logical_type::TIMESTAMP:
+                return core::date::to_string(column.get_value<core::date::timestamp_t>(row));
+            case logical_type::TIMESTAMP_TZ:
+                return core::date::to_string(column.get_value<core::date::timestamptz_t>(row));
+            case logical_type::INTERVAL:
+                return core::date::to_string(column.get_value<core::date::interval_t>(row));
+            case logical_type::TEXT:
+            case logical_type::STRING_LITERAL:
+            case logical_type::BLOB:
+                return std::string{column.get_value<std::string_view>(row)};
+            default:
+                return std::string{};
+        }
+    }
+
     // concat_op (`||`): NULL when either operand is NULL.
     core::error_t vector_concat_op(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
         const auto& left = inputs.data[0];
         const auto& right = inputs.data[1];
-        const auto* lhs = left.data<std::string_view>();
-        const auto* rhs = right.data<std::string_view>();
-        auto* heap = static_cast<string_vector_buffer_t*>(output.auxiliary().get());
-        auto* rows = output.data<std::string_view>();
+        std::string combined;
         for (uint64_t row = 0; row < inputs.size(); ++row) {
             if (left.is_null(row) || right.is_null(row)) {
                 output.set_null(row, true);
                 continue;
             }
-            const std::size_t size = lhs[row].size() + rhs[row].size();
-            auto* copy = reinterpret_cast<char*>(heap->empty_string(size));
-            std::copy(lhs[row].begin(), lhs[row].end(), copy);
-            std::copy(rhs[row].begin(), rhs[row].end(), copy + lhs[row].size());
-            rows[row] = std::string_view{copy, size};
+            combined = value_text(left, row);
+            combined += value_text(right, row);
+            output.set_value(row, std::string_view{combined});
             output.set_null(row, false);
         }
         return core::error_t::no_error();
@@ -1008,26 +1060,15 @@ namespace components::compute {
 
     // concat(...): NULL arguments skipped (PostgreSQL's concat); all-NULL answers the empty string.
     core::error_t vector_concat(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
-        auto* heap = static_cast<string_vector_buffer_t*>(output.auxiliary().get());
-        auto* rows = output.data<std::string_view>();
+        std::string combined;
         for (uint64_t row = 0; row < inputs.size(); ++row) {
-            std::size_t size = 0;
+            combined.clear();
             for (const auto& column : inputs.data) {
                 if (!column.is_null(row)) {
-                    size += column.data<std::string_view>()[row].size();
+                    combined += value_text(column, row);
                 }
             }
-            auto* copy = reinterpret_cast<char*>(heap->empty_string(size));
-            std::size_t at = 0;
-            for (const auto& column : inputs.data) {
-                if (column.is_null(row)) {
-                    continue;
-                }
-                const auto text = column.data<std::string_view>()[row];
-                std::copy(text.begin(), text.end(), copy + at);
-                at += text.size();
-            }
-            rows[row] = std::string_view{copy, size};
+            output.set_value(row, std::string_view{combined});
             output.set_null(row, false);
         }
         return core::error_t::no_error();
@@ -1049,12 +1090,28 @@ namespace components::compute {
                                                                       doc,
                                                                       /*available_kernel_slots=*/size_t{100},
                                                                       volatility_t::immutable);
-        const auto text = parameter_type::exact(logical_type::TEXT);
         auto add = [&](std::size_t arity_count) {
             std::pmr::vector<parameter_type> inputs(resource);
             inputs.reserve(arity_count);
             for (std::size_t i = 0; i < arity_count; ++i) {
-                inputs.push_back(text);
+                // A distinct variable per position: any scalar type, mixed freely. The one-argument form
+                // leaves TEXT out: a user-defined aggregate concat(text) keeps its slot (the engine's UDF
+                // tests register one), while numbers and dates still concatenate.
+                if (arity_count == 1) {
+                    std::pmr::vector<complex_logical_type> admissible(resource);
+                    for (auto type : {logical_type::BOOLEAN,   logical_type::TINYINT,   logical_type::SMALLINT,
+                                      logical_type::INTEGER,   logical_type::BIGINT,    logical_type::UTINYINT,
+                                      logical_type::USMALLINT, logical_type::UINTEGER,  logical_type::UBIGINT,
+                                      logical_type::FLOAT,     logical_type::DOUBLE,    logical_type::DATE,
+                                      logical_type::TIME,      logical_type::TIME_TZ,   logical_type::TIMESTAMP,
+                                      logical_type::TIMESTAMP_TZ, logical_type::INTERVAL}) {
+                        admissible.emplace_back(type);
+                    }
+                    inputs.push_back(parameter_type::variable(static_cast<parameter_type::variable_id>(i + 1),
+                                                              std::move(admissible)));
+                } else {
+                    inputs.push_back(parameter_type::variable(static_cast<parameter_type::variable_id>(i + 1)));
+                }
             }
             kernel_signature_t sig(function_type_t::vector,
                                    std::move(inputs),

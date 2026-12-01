@@ -161,6 +161,42 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
         REQUIRE(c->is_success());
         CHECK(c->size() == 2);
     }
+    {
+        auto c = exec(d, "SELECT g, count(*) != 0 FROM m.t GROUP BY g;");
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        CHECK(c->size() == 2);
+    }
+    {
+        auto c = exec(d, "SELECT g, count(*) > 1 AS many FROM m.t GROUP BY g HAVING count(*) > 0 ORDER BY g;");
+        REQUIRE(c);
+        INFO("error: " << (c->is_error() ? c->get_error().what : "none"));
+        REQUIRE(c->is_success());
+        CHECK(c->size() == 2);
+    }
+    {
+        std::vector<std::pair<size_t, components::vector::vector_t>> params{
+            {1, components::vector::make_scalar(d->resource(), static_cast<int64_t>(0))}};
+        auto c = d->execute_sql_with_params(otterbrix::session_id_t(), "SELECT count(*) != $1 FROM m.t;", params);
+        REQUIRE(c);
+        INFO("error: " << (c->is_error() ? c->get_error().what : "none"));
+        REQUIRE(c->is_success());
+        auto v = c->get<bool>(0, 0);
+        REQUIRE_FALSE(v.has_error());
+        CHECK(v.value());
+    }
+    auto refused = [&](const std::string& sql) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        REQUIRE(c->is_error());
+        return std::string(c->get_error().what);
+    };
+    CHECK(refused("SELECT g, id > 1 FROM m.t GROUP BY g;")
+              .find("must appear in the GROUP BY clause or be used in an aggregate function") != std::string::npos);
+    CHECK_FALSE(refused("SELECT g, count(*) > 'abc' FROM m.t GROUP BY g;").empty());
+    CHECK_FALSE(refused("SELECT g, count(*) > 'abc' FROM m.t GROUP BY g HAVING count(*) > 0;").empty());
+    CHECK(refused("SELECT g, CAST(id AS BIGINT) FROM m.t GROUP BY g;")
+              .find("must appear in the GROUP BY clause or be used in an aggregate function") != std::string::npos);
 }
 
 // E5: `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
@@ -195,7 +231,13 @@ TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {
     CHECK(text("SELECT concat('a', NULL::text, 'b');") == "ab");
     CHECK(text("SELECT md5('abc');") == "900150983cd24fb0d6963f7d28e17f72");
     CHECK(text("SELECT md5('');") == "d41d8cd98f00b204e9800998ecf8427e");
-    CHECK(text("SELECT concat('a');") == "a");
+    CHECK(text("SELECT concat(1);") == "1");
+    CHECK(text("SELECT concat(1, 2);") == "12");
+    CHECK(text("SELECT 1 || 2;") == "12");
+    CHECK(text("SELECT concat(1.5, 'x');") == "1.5x");
+    CHECK(text("SELECT concat(DATE '2020-01-15');") == "2020-01-15");
+    CHECK(text("SELECT concat(1, NULL);") == "1");
+    CHECK(is_null("SELECT 1 || NULL;"));
     CHECK(text("SELECT concat('a','b','c','d','e','f','g');") == "abcdefg");
     CHECK(text("SELECT concat('0','1','2','3','4','5','6','7','8','9','0','1','2','3','4','5','6','7','8','9');") ==
           "01234567890123456789");

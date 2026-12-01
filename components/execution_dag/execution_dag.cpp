@@ -756,7 +756,7 @@ namespace components::execution_dag {
             if (std::find(outputs.begin(), outputs.end(), slot) == outputs.end()) {
                 continue;
             }
-            if (node->reduces() || node->input_indices().empty()) {
+            if (node->reduces() || node->is_volatile() || node->input_indices().empty()) {
                 return true;
             }
             for (auto input : node->input_indices()) {
@@ -1103,8 +1103,9 @@ namespace components::execution_dag {
         for (auto slot : node->input_indices()) {
             count = std::min(count, slot_sizes_[slot]);
         }
-        // A reduction folds every row of the chunk it is handed, even over constant arguments (count(1)).
-        if (node->reduces() && count == unconstrained_rows) {
+        // A reduction folds every row of the chunk it is handed, even over constant arguments (count(1)), and a
+        // volatile call answers every one.
+        if ((node->reduces() || node->is_volatile()) && count == unconstrained_rows) {
             count = ambient;
         }
         // The outputs' sizes are set here alone: a constant node processes one row, yet its outputs stay

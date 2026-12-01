@@ -197,6 +197,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_catalog_compat.cpp
         test_datetime_functions.cpp
         test_string_functions.cpp
+        test_math_functions.cpp
         test_null_case_3vl.cpp
         test_null_semantics_matrix.cpp
         test_production_scenarios.cpp

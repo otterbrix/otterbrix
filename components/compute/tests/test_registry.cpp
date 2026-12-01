@@ -94,9 +94,31 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 5);
-            } else if (name == "pow") {
+            } else if (name == "pow" || name == "power" || name == "mod" || name == "div" || name == "gcd" ||
+                       name == "lcm" || name == "atan2" || name == "atan2d") {
                 // pow(base, exponent)
                 REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "round" || name == "trunc" || name == "log") {
+                // round(x [, digits]), log([base,] x)
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "pi") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "random" || name == "random_normal") {
+                // random(), random(min, max), random_normal([mean [, stddev]])
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == (name == "random" ? 2 : 3));
+                REQUIRE(fn->volatility() == volatility_t::volatile_);
+            } else if (name == "width_bucket") {
+                REQUIRE(fn->fn_arity().num_args == 4);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "btrim" || name == "ltrim" || name == "rtrim") {
                 // btrim(string [, characters])
                 REQUIRE(fn->fn_arity().num_args == 1);

@@ -47,6 +47,8 @@ namespace components::execution_dag {
         virtual core::error_t process(const graph_execution_context& context, uint64_t count) = 0;
 
         [[nodiscard]] virtual bool reduces() const noexcept { return false; }
+        // Answers anew for every row, whatever its arguments
+        [[nodiscard]] virtual bool is_volatile() const noexcept { return false; }
 
         const slot_list_t& input_indices() const noexcept { return input_indices_; }
         const slot_list_t& output_indices() const noexcept { return output_indices_; }
@@ -145,6 +147,9 @@ namespace components::execution_dag {
         core::error_t process(const graph_execution_context& context, uint64_t count) override;
 
         [[nodiscard]] bool reduces() const noexcept override { return reduces_; }
+        [[nodiscard]] bool is_volatile() const noexcept override {
+            return function_->volatility() == compute::volatility_t::volatile_;
+        }
 
         // -- reducing nodes only -----------------------------------------------------------
         // Reserves space for aggregators arena

@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 77> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 126> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -483,7 +483,56 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"regexp_matches", 73},
         std::pair<std::string, function_uid>{"regexp_split_to_table", 74},
         std::pair<std::string, function_uid>{"string_to_table", 75},
-        std::pair<std::string, function_uid>{"textcat", 76}};
+        std::pair<std::string, function_uid>{"textcat", 76},
+        std::pair<std::string, function_uid>{"power", 77},
+        std::pair<std::string, function_uid>{"ceil", 78},
+        std::pair<std::string, function_uid>{"ceiling", 79},
+        std::pair<std::string, function_uid>{"floor", 80},
+        std::pair<std::string, function_uid>{"round", 81},
+        std::pair<std::string, function_uid>{"trunc", 82},
+        std::pair<std::string, function_uid>{"sign", 83},
+        std::pair<std::string, function_uid>{"mod", 84},
+        std::pair<std::string, function_uid>{"div", 85},
+        std::pair<std::string, function_uid>{"exp", 86},
+        std::pair<std::string, function_uid>{"ln", 87},
+        std::pair<std::string, function_uid>{"log10", 88},
+        std::pair<std::string, function_uid>{"log", 89},
+        std::pair<std::string, function_uid>{"pi", 90},
+        std::pair<std::string, function_uid>{"degrees", 91},
+        std::pair<std::string, function_uid>{"radians", 92},
+        std::pair<std::string, function_uid>{"gcd", 93},
+        std::pair<std::string, function_uid>{"lcm", 94},
+        std::pair<std::string, function_uid>{"scale", 95},
+        std::pair<std::string, function_uid>{"min_scale", 96},
+        std::pair<std::string, function_uid>{"width_bucket", 97},
+        std::pair<std::string, function_uid>{"erf", 98},
+        std::pair<std::string, function_uid>{"erfc", 99},
+        std::pair<std::string, function_uid>{"gamma", 100},
+        std::pair<std::string, function_uid>{"lgamma", 101},
+        std::pair<std::string, function_uid>{"random", 102},
+        std::pair<std::string, function_uid>{"random_normal", 103},
+        std::pair<std::string, function_uid>{"sin", 104},
+        std::pair<std::string, function_uid>{"cos", 105},
+        std::pair<std::string, function_uid>{"tan", 106},
+        std::pair<std::string, function_uid>{"cot", 107},
+        std::pair<std::string, function_uid>{"asin", 108},
+        std::pair<std::string, function_uid>{"acos", 109},
+        std::pair<std::string, function_uid>{"atan", 110},
+        std::pair<std::string, function_uid>{"atan2", 111},
+        std::pair<std::string, function_uid>{"sind", 112},
+        std::pair<std::string, function_uid>{"cosd", 113},
+        std::pair<std::string, function_uid>{"tand", 114},
+        std::pair<std::string, function_uid>{"cotd", 115},
+        std::pair<std::string, function_uid>{"asind", 116},
+        std::pair<std::string, function_uid>{"acosd", 117},
+        std::pair<std::string, function_uid>{"atand", 118},
+        std::pair<std::string, function_uid>{"atan2d", 119},
+        std::pair<std::string, function_uid>{"sinh", 120},
+        std::pair<std::string, function_uid>{"cosh", 121},
+        std::pair<std::string, function_uid>{"tanh", 122},
+        std::pair<std::string, function_uid>{"asinh", 123},
+        std::pair<std::string, function_uid>{"acosh", 124},
+        std::pair<std::string, function_uid>{"atanh", 125}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -521,6 +570,7 @@ namespace components::compute {
     void register_datetime_functions(function_registry_t& registry);
     void register_catalog_functions(function_registry_t& registry);
     void register_text_functions(function_registry_t& registry);
+    void register_numeric_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

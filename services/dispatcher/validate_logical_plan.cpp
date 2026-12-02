@@ -3406,6 +3406,22 @@ namespace services::dispatcher {
                         bindings.emplace_back(std::move(binding));
                     }
                     insert_node->set_column_bindings(std::move(bindings));
+                    if (source_values == nullptr) {
+                        // INSERT ... SELECT: the source's declared output follows the target column, so an untyped
+                        // literal never reaches a backend as STRING_LITERAL. The insert still casts the row.
+                        auto* source_child = node->children().front().get();
+                        if (source_child->has_output_types()) {
+                            auto source_types = source_child->output_types();
+                            const auto& bound = insert_node->column_bindings();
+                            const size_t width = std::min(source_types.size(), bound.size());
+                            for (size_t i = 0; i < width; ++i) {
+                                auto type = bound[i].target_type;
+                                type.set_alias(std::string(bound[i].target_name));
+                                source_types[i] = std::move(type);
+                            }
+                            source_child->set_output_types(std::move(source_types));
+                        }
+                    }
 
                     // Each deferred cell is cast to the TABLE column's type by assignment, as PostgreSQL's
                     // transformInsertRow does.

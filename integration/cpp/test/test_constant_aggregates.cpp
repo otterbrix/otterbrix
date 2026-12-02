@@ -206,6 +206,39 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
 }
 
 // E5: `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
+TEST_CASE("integration::cpp::constant_aggregates::insert_select_types_the_source_literal") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/insert_select"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    REQUIRE(ok(d, "CREATE TABLE m.b (k TEXT, n BIGINT);"));
+    REQUIRE(ok(d, "CREATE TABLE m.d (d DATE);"));
+
+    CHECK(ok(d, "INSERT INTO m.b SELECT 'x', count(*) FROM m.t;"));
+    CHECK(col(d, "SELECT n FROM m.b;") == L{"3"});
+    auto text = exec(d, "SELECT k FROM m.b;");
+    REQUIRE(text);
+    REQUIRE(text->is_success());
+    auto cell = text->get<std::string_view>(0, 0);
+    REQUIRE_FALSE(cell.has_error());
+    CHECK(cell.value() == "x");
+
+    CHECK(ok(d, "INSERT INTO m.d SELECT '2024-01-01' FROM m.t LIMIT 1;"));
+    auto date = exec(d, "SELECT d FROM m.d;");
+    REQUIRE(date);
+    REQUIRE(date->is_success());
+    REQUIRE(date->size() == 1);
+
+    CHECK(ok(d, "INSERT INTO m.b SELECT 42, count(*) FROM m.t;"));
+    CHECK(col(d, "SELECT n FROM m.b ORDER BY n;") == L{"3", "3"});
+
+    CHECK(ok(d, "INSERT INTO m.b SELECT NULL, count(*) FROM m.t;"));
+    auto null = exec(d, "SELECT k FROM m.b WHERE k IS NULL;");
+    REQUIRE(null);
+    REQUIRE(null->is_success());
+    CHECK(null->size() == 1);
+}
+
 TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/concat"));
     test_spaces space(config);

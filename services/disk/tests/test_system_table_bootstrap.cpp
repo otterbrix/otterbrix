@@ -674,6 +674,82 @@ TEST_CASE("services::disk::sysboot::an older catalog gets the information_schema
     cleanup_boot_dir();
 }
 
+TEST_CASE("services::disk::sysboot::an older catalog gets the pg_catalog views it lacks") {
+    cleanup_boot_dir();
+    auto base = std::filesystem::path(boot_test_dir());
+    std::filesystem::create_directories(base);
+
+    const auto views = components::catalog::pg_catalog_views();
+    REQUIRE(views.size() == 3);
+    std::uint64_t pg_class_before = 0;
+
+    {
+        disk_only_fixture fd(base);
+        REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
+        std::vector<bool> include(views.size(), true);
+        const auto demand = components::catalog::pg_catalog_view_oid_demand();
+        std::vector<components::catalog::oid_t> oids;
+        oids.reserve(demand);
+        for (std::size_t index = 0; index < demand; ++index) {
+            oids.push_back(components::catalog::oid_t{
+                static_cast<unsigned>(components::catalog::FIRST_PG_CATALOG_VIEW_OID) +
+                static_cast<std::uint32_t>(index)});
+        }
+        auto batch = components::catalog::oid_batch_t::make(&fd.resource, std::move(oids), demand);
+        REQUIRE_FALSE(batch.has_error());
+        auto writes_r = components::catalog::build_pg_catalog_views_writes(&fd.resource,
+                                                                           well_known_oid::pg_catalog_namespace,
+                                                                           batch.value(),
+                                                                           include);
+        REQUIRE_FALSE(writes_r.has_error());
+        for (const auto& write : writes_r.value()) {
+            if (write.table_oid == well_known_oid::pg_depend_table) {
+                continue;
+            }
+            for (std::uint64_t row = 0; row < write.row.size(); ++row) {
+                const auto row_oid = write.row.get_value<components::catalog::oid_t>(0, row);
+                disk_test_helpers::delete_rows_ok(fd,
+                                                  disk_test_helpers::auto_ctx(),
+                                                  write.table_oid,
+                                                  std::int64_t{0},
+                                                  row_oid);
+            }
+        }
+        fd.checkpoint(services::wal::id_t{1});
+        pg_class_before = disk_test_helpers::read_ok(
+            fd.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, well_known_oid::pg_class_table));
+    }
+
+    std::uint64_t pg_class_caught_up = 0;
+    {
+        disk_only_fixture fd2(base);
+        REQUIRE_FALSE(fd2.boot.bootstrap_system_tables_sync().contains_error());
+        for (const auto& view : views) {
+            const auto oid = components::catalog::oid_t{
+                static_cast<unsigned>(components::catalog::FIRST_PG_CATALOG_VIEW_OID) +
+                static_cast<std::uint32_t>(view.oid_offset)};
+            auto relkind = fd2.boot.relkind_for_oid_sync(oid);
+            REQUIRE_FALSE(relkind.has_error());
+            CHECK(relkind.value() == 'v');
+            auto probed = test_probe::probe_table(fd2, fd2.ctx(), well_known_oid::pg_catalog_namespace, view.name);
+            CHECK(probed.found);
+            CHECK_FALSE(probed.columns.empty());
+        }
+        pg_class_caught_up = disk_test_helpers::read_ok(
+            fd2.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, well_known_oid::pg_class_table));
+        CHECK(pg_class_caught_up > pg_class_before);
+    }
+
+    {
+        disk_only_fixture fd3(base);
+        REQUIRE_FALSE(fd3.boot.bootstrap_system_tables_sync().contains_error());
+        CHECK(disk_test_helpers::read_ok(
+                  fd3.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, well_known_oid::pg_class_table)) ==
+              pg_class_caught_up);
+    }
+    cleanup_boot_dir();
+}
+
 TEST_CASE("services::disk::sysboot::an older database gets the information_schema views it lacks") {
     cleanup_boot_dir();
     auto base = std::filesystem::path(boot_test_dir());

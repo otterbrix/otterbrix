@@ -593,15 +593,12 @@ TEST_CASE("integration::list_array::unsupported_clean_failures") {
         REQUIRE(std::string(cur->get_error().what).find("complex types") != std::string::npos);
     }
 
-    INFO("list/array scalar functions are not registered");
+    INFO("list functions outside PostgreSQL are not registered");
     {
         REQUIRE(exec(dispatcher, "CREATE TABLE TestDatabase.f (id bigint, v int[3]);")->is_success());
         REQUIRE(exec(dispatcher, "INSERT INTO TestDatabase.f (id, v) VALUES (1, ARRAY[1,2,3]);")->is_success());
-        for (const char* fn : {"SELECT array_length(v) FROM TestDatabase.f;",
-                               "SELECT len(v) FROM TestDatabase.f;",
-                               "SELECT cardinality(v) FROM TestDatabase.f;",
-                               "SELECT array_contains(v, 2) FROM TestDatabase.f;",
-                               "SELECT unnest(v) FROM TestDatabase.f;"}) {
+        for (const char* fn :
+             {"SELECT len(v) FROM TestDatabase.f;", "SELECT array_contains(v, 2) FROM TestDatabase.f;"}) {
             auto cur = exec(dispatcher, fn);
             INFO("function call: " << fn);
             REQUIRE_FALSE(cur->is_success());

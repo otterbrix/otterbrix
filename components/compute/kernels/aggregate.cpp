@@ -1104,10 +1104,10 @@ namespace {
         for (uint64_t row = 0; row < groups.size(); row++) {
             auto& accumulator = states.at<list_state_t>(groups[row]);
             if (accumulator.last_size == accumulator.last_capacity) {
-                accumulator.last_capacity = accumulator.parts.empty()
-                                                ? list_state_t::first_capacity
-                                                : std::min<uint64_t>(accumulator.last_capacity * 2,
-                                                                     DEFAULT_VECTOR_CAPACITY);
+                accumulator.last_capacity =
+                    accumulator.parts.empty()
+                        ? list_state_t::first_capacity
+                        : std::min<uint64_t>(accumulator.last_capacity * 2, DEFAULT_VECTOR_CAPACITY);
                 accumulator.parts.emplace_back(accumulator.parts.get_allocator().resource(),
                                                column.type(),
                                                accumulator.last_capacity);

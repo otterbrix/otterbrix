@@ -186,11 +186,9 @@ TEST_CASE("components::sql::errors") {
     TEST_TRANSFORMER_OK("SELECT * FROM TEST_DATABASE.TEST_COLLECTION WHERE (SELECT count FROM "
                         "TEST_DATABASE.TEST_COLLECTION);");
 
-    // #563 finding 4: a SubLink (or any non-column) as the operand of a simple CASE must be a clean
-    // transformer error, not a blind pg_ptr_cast<ColumnRef> that reinterprets the node and crashes.
-    TEST_TRANSFORMER_ERROR("SELECT CASE (SELECT count FROM TEST_DATABASE.TEST_COLLECTION) WHEN 1 THEN 2 ELSE 3 END "
-                           "FROM TEST_DATABASE.TEST_COLLECTION;",
-                           R"_(CASE operand must be a column reference)_");
+    // A sub-query as the operand of a simple CASE is an ordinary value: it transforms cleanly.
+    TEST_TRANSFORMER_OK("SELECT CASE (SELECT count FROM TEST_DATABASE.TEST_COLLECTION) WHEN 1 THEN 2 ELSE 3 END "
+                        "FROM TEST_DATABASE.TEST_COLLECTION;");
 
     // ARRAY(SELECT ...) projected in the SELECT list is not supported yet (deferred, #559): a clear
     // error, not a crash and not a misleading "unknown node type". It is refused wherever nothing

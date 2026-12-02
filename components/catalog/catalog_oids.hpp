@@ -40,6 +40,7 @@ namespace components::catalog {
 
     // main's information_schema views
     inline constexpr oid_t FIRST_INFORMATION_SCHEMA_OID{12001};
+    inline constexpr oid_t FIRST_PG_CATALOG_VIEW_OID{14000};
 
     // Well-known OIDs — built-in objects assigned at bootstrap.
     namespace well_known_oid {

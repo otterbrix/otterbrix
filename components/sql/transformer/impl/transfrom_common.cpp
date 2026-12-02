@@ -976,6 +976,22 @@ namespace components::sql::transform {
             case AEXPR_IN: {
                 return lower_in(node, expression_context_t{names, plan});
             }
+            // x IS DISTINCT FROM y: is_distinct_from(x, y), never NULL; IS NOT DISTINCT FROM arrives as its NOT.
+            case AEXPR_DISTINCT: {
+                const expression_context_t context{names, plan};
+                VALUE_OR_RETURN(auto left, transform_expression(node->lexpr, context));
+                VALUE_OR_RETURN(auto right, transform_expression(node->rexpr, context));
+                std::pmr::vector<expressions::param_storage> args{resource_};
+                args.emplace_back(std::move(left));
+                args.emplace_back(std::move(right));
+                auto call = make_function_expression(
+                    resource_,
+                    function_qualified_name_t{core::function_name_t{std::string{compute::is_distinct_from_name}}},
+                    std::move(args));
+                call->set_pins(
+                    std::pmr::vector<compute::function_pin_t>({{compute::is_distinct_from_uid, 0}}, resource_));
+                return expression_ptr{call};
+            }
             default:
                 return core::error_t(
                     core::error_code_t::sql_parse_error,

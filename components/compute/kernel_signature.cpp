@@ -96,7 +96,7 @@ namespace components::compute {
             return candidate.type() == types::logical_type::LIST || candidate.type() == types::logical_type::ARRAY;
         }
         if (!is_variable_) {
-            return admitted_by(type_);
+            return type_.type() == types::logical_type::ANY || admitted_by(type_);
         }
         if (admissible_.empty()) {
             return true;

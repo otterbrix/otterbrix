@@ -175,7 +175,12 @@ namespace services::dispatcher {
                 const auto allowed = parameter.converts() ? cast_type::assignment : cast_type::implicit;
                 complex_logical_type target;
                 if (!parameter.binds_variable()) {
-                    if (is_family_entry(parameter.type())) {
+                    if (parameter.type().type() == logical_type::ANY) {
+                        // An untyped literal is text, as PostgreSQL resolves an unknown given to "any".
+                        target = arguments[i].type() == logical_type::STRING_LITERAL
+                                     ? complex_logical_type{logical_type::TEXT}
+                                     : arguments[i];
+                    } else if (is_family_entry(parameter.type())) {
                         auto materialized = materialize_family(parameter.type(), arguments[i]);
                         if (!materialized.has_value()) {
                             return std::nullopt;

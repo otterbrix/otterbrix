@@ -227,6 +227,10 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "is_distinct_from") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "array_replace") {
                 REQUIRE(fn->fn_arity().num_args == 3);
                 REQUIRE(fn->fn_arity().varargs == false);
@@ -376,8 +380,9 @@ TEST_CASE("components::compute::registry::every builtin uid is its own DEFAULT_F
 TEST_CASE("components::compute::registry::internal builtins") {
     REQUIRE(DEFAULT_FUNCTIONS[like_match_uid].first == "like_match");
     REQUIRE(DEFAULT_FUNCTIONS[boolean_test_uid].first == "boolean_test");
+    REQUIRE(DEFAULT_FUNCTIONS[is_distinct_from_uid].first == "is_distinct_from");
     for (const auto& [name, uid] : DEFAULT_FUNCTIONS) {
         INFO(name);
-        CHECK(is_internal(uid) == (name == "like_match" || name == "boolean_test"));
+        CHECK(is_internal(uid) == (name == "like_match" || name == "boolean_test" || name == "is_distinct_from"));
     }
 }

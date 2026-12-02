@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 204> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 207> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -610,7 +610,10 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"array_upper", 200},
         std::pair<std::string, function_uid>{"cardinality", 201},
         std::pair<std::string, function_uid>{"trim_array", 202},
-        std::pair<std::string, function_uid>{"unnest", 203}};
+        std::pair<std::string, function_uid>{"unnest", 203},
+        std::pair<std::string, function_uid>{"num_nonnulls", 204},
+        std::pair<std::string, function_uid>{"num_nulls", 205},
+        std::pair<std::string, function_uid>{"is_distinct_from", 206}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -619,7 +622,12 @@ namespace components::compute {
     // boolean_test(value, test): what x IS [NOT] TRUE / FALSE / UNKNOWN lower to (PostgreSQL 18 BooleanTest).
     inline constexpr function_uid boolean_test_uid = 23;
     inline constexpr std::string_view boolean_test_name = "boolean_test";
-    inline bool is_internal(function_uid uid) noexcept { return uid == like_match_uid || uid == boolean_test_uid; }
+    // is_distinct_from(left, right): what x IS [NOT] DISTINCT FROM lowers to; never NULL.
+    inline constexpr function_uid is_distinct_from_uid = 206;
+    inline constexpr std::string_view is_distinct_from_name = "is_distinct_from";
+    inline bool is_internal(function_uid uid) noexcept {
+        return uid == like_match_uid || uid == boolean_test_uid || uid == is_distinct_from_uid;
+    }
 
     // The test boolean_test applies; never NULL, whatever the value.
     enum class boolean_test_t : std::uint8_t
@@ -653,6 +661,7 @@ namespace components::compute {
     void register_clock_functions(function_registry_t& registry);
     void register_formatting_functions(function_registry_t& registry);
     void register_array_functions(function_registry_t& registry);
+    void register_comparison_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

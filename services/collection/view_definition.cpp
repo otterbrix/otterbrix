@@ -61,6 +61,8 @@ namespace services::collection {
                     out += "anycompatiblearray";
                 } else if (parameter.is_variable()) {
                     out += "anyelement";
+                } else if (parameter.type().type() == components::types::logical_type::ANY) {
+                    out += "\"any\"";
                 } else {
                     out += catalog::logical_type_to_pg_name(parameter.type().type());
                 }

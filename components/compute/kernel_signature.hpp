@@ -41,6 +41,7 @@ namespace components::compute {
         parameter_type(const parameter_type& other, const allocator_type& allocator);
         parameter_type(parameter_type&& other, const allocator_type& allocator);
 
+        // ANY: an argument of any type, as it is (PostgreSQL's "any")
         static parameter_type exact(types::complex_logical_type type);
         // As exact(), and an argument of any type an assignment cast takes to `type` is converted to it
         static parameter_type converted(types::complex_logical_type type);

@@ -215,6 +215,27 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "array_append" || name == "array_cat" || name == "array_length" ||
+                       name == "array_lower" || name == "array_upper" || name == "array_positions" ||
+                       name == "array_prepend" || name == "array_remove" || name == "array_sample" ||
+                       name == "trim_array") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "array_fill" || name == "array_position" || name == "array_to_string") {
+                // two arguments and an optional third
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "array_replace") {
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "array_sort") {
+                // array_sort(array [, descending [, nulls_first]])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 3);
             } else if (name == "pg_client_encoding") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

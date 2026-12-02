@@ -5,6 +5,7 @@
 #include <components/vector/data_chunk.hpp>
 #include <core/result_wrapper.hpp>
 #include <memory_resource>
+#include <random>
 #include <type_traits>
 #include <vector>
 
@@ -18,6 +19,9 @@ namespace components::compute {
     bool column_all_valid(const vector::vector_t& column);
     bool all_inputs_valid(const vector::data_chunk_t& inputs);
     bool row_contains_null(const vector::data_chunk_t& inputs, uint64_t row);
+
+    // The engine of the volatile functions that draw at random, one per thread.
+    std::mt19937_64& random_engine();
 
     // Calls `apply` for every row of no NULL argument; the other rows answer NULL.
     template<typename Apply>

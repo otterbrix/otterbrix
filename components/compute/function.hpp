@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 183> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 204> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -589,7 +589,28 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"to_char", 179},
         std::pair<std::string, function_uid>{"to_date", 180},
         std::pair<std::string, function_uid>{"to_timestamp", 181},
-        std::pair<std::string, function_uid>{"to_number", 182}};
+        std::pair<std::string, function_uid>{"to_number", 182},
+        std::pair<std::string, function_uid>{"array_append", 183},
+        std::pair<std::string, function_uid>{"array_cat", 184},
+        std::pair<std::string, function_uid>{"array_dims", 185},
+        std::pair<std::string, function_uid>{"array_fill", 186},
+        std::pair<std::string, function_uid>{"array_length", 187},
+        std::pair<std::string, function_uid>{"array_lower", 188},
+        std::pair<std::string, function_uid>{"array_ndims", 189},
+        std::pair<std::string, function_uid>{"array_position", 190},
+        std::pair<std::string, function_uid>{"array_positions", 191},
+        std::pair<std::string, function_uid>{"array_prepend", 192},
+        std::pair<std::string, function_uid>{"array_remove", 193},
+        std::pair<std::string, function_uid>{"array_replace", 194},
+        std::pair<std::string, function_uid>{"array_reverse", 195},
+        std::pair<std::string, function_uid>{"array_sample", 196},
+        std::pair<std::string, function_uid>{"array_shuffle", 197},
+        std::pair<std::string, function_uid>{"array_sort", 198},
+        std::pair<std::string, function_uid>{"array_to_string", 199},
+        std::pair<std::string, function_uid>{"array_upper", 200},
+        std::pair<std::string, function_uid>{"cardinality", 201},
+        std::pair<std::string, function_uid>{"trim_array", 202},
+        std::pair<std::string, function_uid>{"unnest", 203}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -631,6 +652,7 @@ namespace components::compute {
     void register_aggregate_functions(function_registry_t& registry);
     void register_clock_functions(function_registry_t& registry);
     void register_formatting_functions(function_registry_t& registry);
+    void register_array_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

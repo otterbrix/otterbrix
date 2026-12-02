@@ -47,8 +47,13 @@ namespace components::compute {
         // `admissible` empty == the variable accepts any type
         static parameter_type variable(variable_id id, std::pmr::vector<types::complex_logical_type> admissible);
         static parameter_type variable(variable_id id);
+        // A LIST or an ARRAY whose element is the variable `id`: the argument is converted to a LIST of it
+        static parameter_type array_of(variable_id id);
 
         [[nodiscard]] bool is_variable() const noexcept { return is_variable_; }
+        [[nodiscard]] bool is_array_of() const noexcept { return is_array_of_; }
+        // The variable an element of this parameter's argument binds, for a variable or an array of one
+        [[nodiscard]] bool binds_variable() const noexcept { return is_variable_ || is_array_of_; }
         [[nodiscard]] bool converts() const noexcept { return converts_; }
         [[nodiscard]] variable_id id() const noexcept { return id_; }
         [[nodiscard]] const types::complex_logical_type& type() const noexcept { return type_; }
@@ -68,6 +73,7 @@ namespace components::compute {
             , admissible_(std::move(admissible)) {}
 
         bool is_variable_{false};
+        bool is_array_of_{false};
         bool converts_{false};
         variable_id id_{0};
         types::complex_logical_type type_{types::logical_type::ANY};

@@ -839,11 +839,6 @@ namespace {
         return core::error_t::no_error();
     }
 
-    std::mt19937_64& random_engine() {
-        thread_local std::mt19937_64 engine{(uint64_t{std::random_device{}()} << 32) | std::random_device{}()};
-        return engine;
-    }
-
     // In [0, 1).
     core::error_t vector_random(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
         auto& engine = random_engine();

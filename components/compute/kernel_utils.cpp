@@ -19,6 +19,11 @@ namespace components::compute {
         });
     }
 
+    std::mt19937_64& random_engine() {
+        thread_local std::mt19937_64 engine{(uint64_t{std::random_device{}()} << 32) | std::random_device{}()};
+        return engine;
+    }
+
     exec_context_t::exec_context_t(std::pmr::memory_resource* resource)
         : resource_(resource) {
         assert(resource);

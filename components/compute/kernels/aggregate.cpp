@@ -1380,6 +1380,7 @@ namespace components::compute {
         register_aggregate_functions(r);
         register_clock_functions(r);
         register_formatting_functions(r);
+        register_array_functions(r);
     }
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries any_value (126) .. regr_r2 (152).

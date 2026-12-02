@@ -1042,6 +1042,11 @@ namespace components::catalog {
             if (i > 0)
                 out += '|';
             const auto& parameter = parameters[i];
+            if (parameter.is_array_of()) {
+                out += "a:";
+                out += std::to_string(static_cast<int>(parameter.id()));
+                continue;
+            }
             if (!parameter.is_variable()) {
                 out += "e:";
                 out += std::to_string(static_cast<int>(parameter.type().type()));
@@ -1089,6 +1094,12 @@ namespace components::catalog {
                 }
                 out.push_back(
                     parameter_type::exact(types::complex_logical_type{static_cast<types::logical_type>(type)}));
+            } else if (item[0] == 'a') {
+                int id = 0;
+                if (!number(item.substr(2), id)) {
+                    return corrupt();
+                }
+                out.push_back(parameter_type::array_of(static_cast<parameter_type::variable_id>(id)));
             } else if (item[0] == 'v') {
                 const auto rest = item.substr(2);
                 const auto colon = rest.find(':');

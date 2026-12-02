@@ -34,6 +34,27 @@ TEST_CASE("catalog::proargmatchers::exact_and_variable_matchers_round_trip") {
     CHECK_FALSE(stored.matches_inputs({{logical_type::BIGINT, logical_type::BIGINT, logical_type::BIGINT}, &resource}));
 }
 
+TEST_CASE("catalog::proargmatchers::array_matcher_round_trips") {
+    core::pmr::otterbrix_resource resource;
+    std::vector<parameter_type> parameters;
+    parameters.push_back(parameter_type::array_of(0));
+    parameters.push_back(parameter_type::variable(0));
+    const auto encoded = encode_proargmatchers(parameters);
+
+    auto decoded = decode_proargmatchers(&resource, encoded);
+    REQUIRE_FALSE(decoded.has_error());
+    REQUIRE(encode_proargmatchers(decoded.value()) == encoded);
+
+    const components::compute::kernel_signature_t stored(components::compute::function_type_t::vector,
+                                                         std::move(decoded.value()),
+                                                         std::pmr::vector<components::compute::output_type>{&resource});
+    const auto bigints = complex_logical_type::create_list(complex_logical_type{logical_type::BIGINT});
+    CHECK(stored.matches_inputs({{bigints, complex_logical_type{logical_type::BIGINT}}, &resource}));
+    CHECK_FALSE(stored.matches_inputs({{bigints, complex_logical_type{logical_type::TEXT}}, &resource}));
+    CHECK_FALSE(stored.matches_inputs(
+        {{complex_logical_type{logical_type::BIGINT}, complex_logical_type{logical_type::BIGINT}}, &resource}));
+}
+
 TEST_CASE("catalog::proargmatchers::no_arguments_is_the_empty_text") {
     core::pmr::otterbrix_resource resource;
     auto decoded = decode_proargmatchers(&resource, "");

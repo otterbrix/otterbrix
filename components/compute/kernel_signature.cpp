@@ -24,8 +24,12 @@ namespace components::compute {
         }
 
         bool same_parameter(const parameter_type& lhs, const parameter_type& rhs) {
-            if (lhs.is_variable() != rhs.is_variable() || lhs.converts() != rhs.converts()) {
+            if (lhs.is_variable() != rhs.is_variable() || lhs.is_array_of() != rhs.is_array_of() ||
+                lhs.converts() != rhs.converts()) {
                 return false;
+            }
+            if (lhs.is_array_of()) {
+                return lhs.id() == rhs.id();
             }
             if (lhs.is_variable()) {
                 return lhs.id() == rhs.id() && lhs.admissible() == rhs.admissible();
@@ -60,8 +64,16 @@ namespace components::compute {
         return result;
     }
 
+    parameter_type parameter_type::array_of(variable_id id) {
+        parameter_type result;
+        result.is_array_of_ = true;
+        result.id_ = id;
+        return result;
+    }
+
     parameter_type::parameter_type(const parameter_type& other, const allocator_type& allocator)
         : is_variable_(other.is_variable_)
+        , is_array_of_(other.is_array_of_)
         , converts_(other.converts_)
         , id_(other.id_)
         , type_(other.type_)
@@ -69,6 +81,7 @@ namespace components::compute {
 
     parameter_type::parameter_type(parameter_type&& other, const allocator_type& allocator)
         : is_variable_(other.is_variable_)
+        , is_array_of_(other.is_array_of_)
         , converts_(other.converts_)
         , id_(other.id_)
         , type_(std::move(other.type_))
@@ -79,6 +92,9 @@ namespace components::compute {
         auto admitted_by = [&candidate](const types::complex_logical_type& entry) {
             return entry.extension() == nullptr ? entry.type() == candidate.type() : entry == candidate;
         };
+        if (is_array_of_) {
+            return candidate.type() == types::logical_type::LIST || candidate.type() == types::logical_type::ARRAY;
+        }
         if (!is_variable_) {
             return admitted_by(type_);
         }
@@ -170,6 +186,9 @@ namespace components::compute {
         if (!accepts_count(types.size())) {
             return false;
         }
+        const auto element_at = [&](size_t index) -> const types::complex_logical_type& {
+            return parameter_at(index).is_array_of() ? types[index].child_type() : types[index];
+        };
         for (size_t i = 0; i < types.size(); ++i) {
             if (is_null_argument(types[i])) {
                 continue;
@@ -178,13 +197,13 @@ namespace components::compute {
             if (!parameter.admits(types[i])) {
                 return false;
             }
-            if (!parameter.is_variable()) {
+            if (!parameter.binds_variable()) {
                 continue;
             }
             // One variable, one type: every other position naming it must agree.
             for (size_t other = i + 1; other < types.size(); ++other) {
-                if (parameter_at(other).is_variable() && parameter_at(other).id() == parameter.id() &&
-                    !is_null_argument(types[other]) && types[other] != types[i]) {
+                if (parameter_at(other).binds_variable() && parameter_at(other).id() == parameter.id() &&
+                    !is_null_argument(types[other]) && element_at(other) != element_at(i)) {
                     return false;
                 }
             }

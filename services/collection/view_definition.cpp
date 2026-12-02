@@ -57,8 +57,13 @@ namespace services::collection {
                 if (!out.empty()) {
                     out += ", ";
                 }
-                out += parameter.is_variable() ? "anyelement"
-                                               : std::string{catalog::logical_type_to_pg_name(parameter.type().type())};
+                if (parameter.is_array_of()) {
+                    out += "anycompatiblearray";
+                } else if (parameter.is_variable()) {
+                    out += "anyelement";
+                } else {
+                    out += catalog::logical_type_to_pg_name(parameter.type().type());
+                }
             }
             return out;
         }

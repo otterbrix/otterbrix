@@ -408,7 +408,7 @@ namespace components::compute {
     // grow the pg_proc row a fresh bootstrap seeds for it (no builtin catch-up yet), so pg_proc is short a row there.
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 34> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 39> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -442,7 +442,12 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"concat", 30},
         std::pair<std::string, function_uid>{"concat_op", 31},
         std::pair<std::string, function_uid>{"md5", 32},
-        std::pair<std::string, function_uid>{"replace", 33}};
+        std::pair<std::string, function_uid>{"replace", 33},
+        std::pair<std::string, function_uid>{"current_user", 34},
+        std::pair<std::string, function_uid>{"has_schema_privilege", 35},
+        std::pair<std::string, function_uid>{"has_table_privilege", 36},
+        std::pair<std::string, function_uid>{"has_any_column_privilege", 37},
+        std::pair<std::string, function_uid>{"pg_get_expr", 38}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 

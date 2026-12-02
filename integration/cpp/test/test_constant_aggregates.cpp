@@ -240,6 +240,31 @@ TEST_CASE("integration::cpp::constant_aggregates::posix_regex_operators") {
     CHECK(cell.value());
 }
 
+TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/catalog_functions"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    auto boolean = [&](const std::string& sql) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        INFO(sql << ": " << (c->is_error() ? c->get_error().what : "ok"));
+        REQUIRE(c->is_success());
+        auto value = c->get<bool>(0, 0);
+        REQUIRE_FALSE(value.has_error());
+        return value.value();
+    };
+    CHECK(boolean("SELECT current_user = 'otterstax';"));
+    CHECK(boolean("SELECT has_schema_privilege('otterstax', 'public', 'usage');"));
+    CHECK(boolean("SELECT has_table_privilege('otterstax', 'local.public.t', 'select');"));
+    CHECK(boolean("SELECT has_any_column_privilege('otterstax', 'local.public.t', 'update');"));
+    auto null = exec(d, "SELECT pg_get_expr(1, 1) IS NULL;");
+    REQUIRE(null);
+    REQUIRE(null->is_success());
+    auto cell = null->get<bool>(0, 0);
+    REQUIRE_FALSE(cell.has_error());
+    CHECK(cell.value());
+}
+
 TEST_CASE("integration::cpp::constant_aggregates::current_schemas_first") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/current_schemas"));
     test_spaces space(config);

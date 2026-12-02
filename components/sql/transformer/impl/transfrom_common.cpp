@@ -1328,7 +1328,18 @@ namespace components::sql::transform {
                 VALUE_OR_RETURN(auto key, columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names));
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_A_Indirection) {
-                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(arg.data), names));
+                auto* indirection = pg_ptr_cast<A_Indirection>(arg.data);
+                if (nodeTag(indirection->arg) == T_FuncCall) {
+                    auto* call = pg_ptr_cast<FuncCall>(indirection->arg);
+                    if (call->funcname && !call->funcname->lst.empty() &&
+                        nodeTag(call->funcname->lst.back().data) == T_String &&
+                        std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas") {
+                        VALUE_OR_RETURN(auto expr, transform_a_indirection(indirection, names, plan));
+                        args.emplace_back(expression_ptr{std::move(expr)});
+                        continue;
+                    }
+                }
+                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_FuncCall) {
                 VALUE_OR_RETURN(auto call, transform_a_expr_func(pg_ptr_cast<FuncCall>(arg.data), names, plan));

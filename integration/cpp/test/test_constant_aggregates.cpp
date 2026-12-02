@@ -247,6 +247,16 @@ TEST_CASE("integration::cpp::constant_aggregates::current_schemas_first") {
     };
     CHECK(text("SELECT (current_schemas(true))[1];") == "pg_catalog");
     CHECK(text("SELECT (current_schemas(false))[1];") == "public");
+    CHECK(text("SELECT replace((pg_catalog.current_schemas(true))[1], 'pg_temp_', 'x');") == "pg_catalog");
+    CHECK(text("SELECT replace('a_b', '_', '-');") == "a-b");
+    auto schemas = exec(d,
+                        "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname <> 'pg_toast' AND "
+                        "(nspname !~ '^pg_temp_' OR nspname = (pg_catalog.current_schemas(true))[1]) AND "
+                        "(nspname !~ '^pg_toast_temp_' OR nspname = replace((pg_catalog.current_schemas(true))[1], "
+                        "'pg_temp_', 'pg_toast_temp_')) ORDER BY nspname;");
+    REQUIRE(schemas);
+    INFO("getSchemas: " << (schemas->is_error() ? schemas->get_error().what : "ok"));
+    REQUIRE(schemas->is_success());
 }
 
 TEST_CASE("integration::cpp::constant_aggregates::insert_select_types_the_source_literal") {

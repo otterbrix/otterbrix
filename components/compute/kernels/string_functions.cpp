@@ -1126,6 +1126,57 @@ namespace components::compute {
         return fn;
     }
 
+    // replace(subject, from, to): PostgreSQL's; an empty `from` leaves the subject unchanged.
+    core::error_t vector_replace(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        const auto& subjects = inputs.data[0];
+        const auto& froms = inputs.data[1];
+        const auto& tos = inputs.data[2];
+        const auto* subject = subjects.data<std::string_view>();
+        const auto* from = froms.data<std::string_view>();
+        const auto* to = tos.data<std::string_view>();
+        std::string result;
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            if (subjects.is_null(row) || froms.is_null(row) || tos.is_null(row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            result.assign(subject[row]);
+            if (!from[row].empty()) {
+                std::size_t at = 0;
+                while ((at = result.find(from[row], at)) != std::string::npos) {
+                    result.replace(at, from[row].size(), to[row]);
+                    at += to[row].size();
+                }
+            }
+            output.set_value(row, std::string_view{result});
+            output.set_null(row, false);
+        }
+        return core::error_t::no_error();
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_replace_func(std::pmr::memory_resource* resource) {
+        function_doc doc{resource,
+                         "String replacement",
+                         "replace(string, from, to) -> text; every occurrence of from",
+                         {"string", "from", "to"},
+                         false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      "replace",
+                                                                      arity::ternary(),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::immutable);
+        kernel_signature_t sig(function_type_t::vector,
+                               {parameter_type::exact(logical_type::TEXT),
+                                parameter_type::exact(logical_type::TEXT),
+                                parameter_type::exact(logical_type::TEXT)},
+                               {output_type::fixed(logical_type::TEXT)});
+        vector_kernel k(std::move(sig), vector_replace);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "replace kernel must fit the declared slots and arity");
+        return fn;
+    }
+
     core::pmr::polymorphic_unique_ptr<vector_function> make_md5_func(std::pmr::memory_resource* resource) {
         function_doc doc{resource, "MD5 hash", "md5(text) -> text; 32 lower-case hex characters", {"text"}, false};
         auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
@@ -1147,6 +1198,7 @@ namespace components::compute {
         r.add_builtin(make_concat_func(r.resource(), false));
         r.add_builtin(make_concat_func(r.resource(), true));
         r.add_builtin(make_md5_func(r.resource()));
+        r.add_builtin(make_replace_func(r.resource()));
     }
 
 } // namespace components::compute

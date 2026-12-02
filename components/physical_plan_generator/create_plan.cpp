@@ -46,6 +46,7 @@
 #include "impl/create_plan_set_setting.hpp"
 #include "impl/create_plan_sort.hpp"
 #include "impl/create_plan_union.hpp"
+#include "impl/create_plan_window.hpp"
 #include "impl/create_plan_unregister_udf.hpp"
 #include "impl/create_plan_update.hpp"
 #include "impl/create_plan_vacuum.hpp"
@@ -210,6 +211,8 @@ namespace services::planner {
                 return impl::create_plan_update(context, function_registry, node, params);
             case node_type::join_t:
                 return impl::create_plan_join(context, function_registry, node, params);
+            case node_type::window_t:
+                return impl::create_plan_window(context, function_registry, node, params);
             case node_type::check_constraint_t:
                 return impl::create_plan_check_constraint(context, function_registry, node, params);
             case node_type::fk_check_t:

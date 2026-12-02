@@ -52,6 +52,7 @@
 #include <components/logical_plan/node_recursive_cte.hpp>
 #include <components/logical_plan/node_select.hpp>
 #include <components/logical_plan/node_sort.hpp>
+#include <components/logical_plan/node_window.hpp>
 #include <components/table/column_data.hpp>
 #include <components/table/column_definition.hpp>
 #include <components/types/type_spec_codec.hpp>
@@ -4058,6 +4059,68 @@ namespace services::dispatcher {
                     cte_result.push_back(std::move(entry));
                 }
                 return cte_result;
+            }
+            case node_type::window_t: {
+                auto* window = static_cast<node_window_t*>(node);
+                if (window->children().size() != 1 || !window->children().front()) {
+                    return core::error_t(core::error_code_t::internal_error,
+                                         std::pmr::string{"a window needs exactly one input", resource});
+                }
+                auto child = validate_schema(context, window->children().front().get(), parameters, cte_schemas, literals);
+                if (child.has_error()) {
+                    return child;
+                }
+                auto input_schema = std::move(child.value());
+                validation::expression_context_t expression_context{
+                    context.resource,
+                    input_schema,
+                    parameters,
+                    context.cast_registry,
+                    context.function_registry,
+                    context.execution_context,
+                    components::compute::create_mask(components::compute::function_type_t::vector),
+                    context.column_uses,
+                    context.parameter_types};
+                expression_context.literals = literals;
+                for (auto& expression : window->partition_by()) {
+                    if (auto error = validation::resolve_expression(expression, expression_context);
+                        error.contains_error()) {
+                        return error;
+                    }
+                    if (expression->group() != expression_group::scalar) {
+                        return core::error_t(core::error_code_t::unimplemented_yet,
+                                             std::pmr::string{"a window PARTITION BY key must be a column", resource});
+                    }
+                }
+                for (auto& expression : window->order_by()) {
+                    if (!expression || expression->group() != expression_group::sort) {
+                        return core::error_t(core::error_code_t::internal_error,
+                                             std::pmr::string{"a window ORDER BY key is not a sort expression", resource});
+                    }
+                    auto* sort = static_cast<sort_expression_t*>(expression.get());
+                    auto& operand = sort->operand();
+                    if (is_key(operand)) {
+                        auto& key = as_key(operand);
+                        if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
+                            paths.has_error()) {
+                            return paths.convert_error<named_schema>();
+                        }
+                    } else if (is_expr(operand)) {
+                        if (auto error = validation::resolve_expression(as_expr(operand), expression_context);
+                            error.contains_error()) {
+                            return error;
+                        }
+                    } else {
+                        return core::error_t(core::error_code_t::unimplemented_yet,
+                                             std::pmr::string{"a window ORDER BY key must be a column", resource});
+                    }
+                }
+                result.assign(input_schema.begin(), input_schema.end());
+                components::types::complex_logical_type number_type{
+                    components::types::logical_type::BIGINT};
+                number_type.set_alias(window->result_alias());
+                result.emplace_back(type_from_t{window->result_alias(), std::move(number_type)});
+                break;
             }
             default:
                 // TODO: add check to validate schema, if assert is triggered

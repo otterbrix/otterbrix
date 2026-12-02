@@ -206,6 +206,32 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
 }
 
 // E5: `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
+TEST_CASE("integration::cpp::constant_aggregates::posix_regex_operators") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/regex"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    auto boolean = [&](const std::string& sql) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        INFO(sql << ": " << (c->is_error() ? c->get_error().what : "ok"));
+        REQUIRE(c->is_success());
+        auto value = c->get<bool>(0, 0);
+        REQUIRE_FALSE(value.has_error());
+        return value.value();
+    };
+    CHECK(boolean("SELECT 'abc' ~ 'b';"));
+    CHECK_FALSE(boolean("SELECT 'abc' ~ '^b';"));
+    CHECK(boolean("SELECT 'abc' !~ 'b';") == false);
+    CHECK(boolean("SELECT 'abc' ~* 'B';"));
+    CHECK(boolean("SELECT 'abc' !~* 'B';") == false);
+    auto null = exec(d, "SELECT 'abc' ~ NULL;");
+    REQUIRE(null);
+    REQUIRE(null->is_success());
+    auto cell = null->is_null(0, 0);
+    REQUIRE_FALSE(cell.has_error());
+    CHECK(cell.value());
+}
+
 TEST_CASE("integration::cpp::constant_aggregates::insert_select_types_the_source_literal") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/insert_select"));
     test_spaces space(config);
@@ -237,6 +263,28 @@ TEST_CASE("integration::cpp::constant_aggregates::insert_select_types_the_source
     REQUIRE(null);
     REQUIRE(null->is_success());
     CHECK(null->size() == 1);
+
+    REQUIRE(ok(d, "CREATE TABLE m.o (a BIGINT, b TEXT);"));
+    CHECK(ok(d, "INSERT INTO m.o (b, a) SELECT 'y', count(*) FROM m.t;"));
+    auto ordered = exec(d, "SELECT a, b FROM m.o;");
+    REQUIRE(ordered);
+    REQUIRE(ordered->is_success());
+    REQUIRE(ordered->size() == 1);
+    auto ordered_n = ordered->get<int64_t>(0, 0);
+    auto ordered_b = ordered->get<std::string_view>(1, 0);
+    REQUIRE_FALSE(ordered_n.has_error());
+    REQUIRE_FALSE(ordered_b.has_error());
+    CHECK(ordered_n.value() == 3);
+    CHECK(ordered_b.value() == "y");
+
+    REQUIRE(ok(d, "CREATE TABLE m.f (d DOUBLE);"));
+    REQUIRE(ok(d, "CREATE TABLE m.i (i INTEGER);"));
+    CHECK(ok(d, "INSERT INTO m.f SELECT 2.5 FROM m.t LIMIT 1;"));
+    CHECK(ok(d, "INSERT INTO m.i SELECT d FROM m.f;"));
+    auto widened = exec(d, "SELECT i FROM m.i;");
+    REQUIRE(widened);
+    REQUIRE(widened->is_success());
+    REQUIRE(widened->size() == 1);
 }
 
 TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {

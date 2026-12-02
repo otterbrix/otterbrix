@@ -989,6 +989,16 @@ namespace components::sql::transform {
                                     make_scalar_expression(resource_, scalar_type::jsonb_delete, prefix_key));
                                 break;
                             }
+                            if ((op_str == "~" || op_str == "!~" || op_str == "~*" || op_str == "!~*") &&
+                                a_expr->lexpr && a_expr->rexpr) {
+                                has_non_star = true;
+                                VALUE_OR_RETURN(auto regex_expr, transform_a_expr(a_expr, names, plan));
+                                if (res->name) {
+                                    regex_expr->key() = expressions::key_t{resource_, res->name};
+                                }
+                                select_node->append_expression(std::move(regex_expr));
+                                break;
+                            }
                             if (is_arithmetic_operator(op_str) || !operator_function(op_str).name.empty()) {
                                 has_non_star = true;
                                 logical_plan::node_ptr sel_node = select_node;

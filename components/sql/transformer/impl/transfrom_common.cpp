@@ -240,6 +240,36 @@ namespace components::sql::transform {
             uint8_t mode;
         };
 
+        bool is_posix_regex_operator(std::string_view op) {
+            return op == "~" || op == "!~" || op == "~*" || op == "!~*";
+        }
+
+        // PostgreSQL's `~` finds a match anywhere; regexp_like is that function, unlike LIKE's whole-string mode.
+        expression_ptr make_regex_like_expression(std::pmr::memory_resource* resource,
+                                                  logical_plan::execution_plan_t* plan,
+                                                  std::string_view op,
+                                                  param_storage left,
+                                                  param_storage right) {
+            std::pmr::vector<param_storage> args{resource};
+            args.emplace_back(std::move(left));
+            args.emplace_back(std::move(right));
+            if (op == "~*" || op == "!~*") {
+                args.emplace_back(
+                    plan->parameters->add_parameter(vector::make_scalar(resource, std::string{"i"}),
+                                                    vector::parameter_kind::literal));
+            }
+            auto call = make_function_expression(
+                resource,
+                function_qualified_name_t{core::function_name_t{std::string{"regexp_like"}}},
+                std::move(args));
+            if (op == "!~" || op == "!~*") {
+                auto negate = make_compare_union_expression(resource, compare_type::union_not);
+                negate->append_child(call);
+                return negate;
+            }
+            return call;
+        }
+
         quantified_op_t quantified_op(std::string_view op_str) {
             if (is_like_operator(op_str)) {
                 return {compare_type::regex, like_mode_of(op_str)};
@@ -476,6 +506,11 @@ namespace components::sql::transform {
                     if (is_jsonb_nav_operator(sub_op)) {
                         VALUE_OR_RETURN(auto key, resolve_jsonb_scalar_key(sub, names));
                         return key;
+                    }
+                    if (is_posix_regex_operator(sub_op) && sub->lexpr && sub->rexpr) {
+                        VALUE_OR_RETURN(auto lhs, recurse(sub->lexpr));
+                        VALUE_OR_RETURN(auto rhs, recurse(sub->rexpr));
+                        return param_storage{make_regex_like_expression(resource_, context.plan, sub_op, lhs, rhs)};
                     }
                     if (is_arithmetic_operator(sub_op)) {
                         auto stype = get_arithmetic_scalar_type(sub_op);
@@ -884,6 +919,14 @@ namespace components::sql::transform {
                                          std::pmr::string{"Unsupported expr in transform_a_exr", resource_});
                 }
                 auto op_str = std::string_view(strVal(node->name->lst.back().data));
+
+                if (is_posix_regex_operator(op_str) && node->lexpr && node->rexpr) {
+                    VALUE_OR_RETURN(auto left,
+                                    transform_expression(node->lexpr, expression_context_t{names, plan}));
+                    VALUE_OR_RETURN(auto right,
+                                    transform_expression(node->rexpr, expression_context_t{names, plan}));
+                    return make_regex_like_expression(resource_, plan, op_str, left, right);
+                }
 
                 if (is_arithmetic_operator(op_str)) {
                     return transform_a_expr_arithmetic(node, names, plan);

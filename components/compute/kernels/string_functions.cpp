@@ -1090,28 +1090,24 @@ namespace components::compute {
                                                                       doc,
                                                                       /*available_kernel_slots=*/size_t{100},
                                                                       volatility_t::immutable);
+        std::pmr::vector<complex_logical_type> admitted(resource);
+        for (auto type : {logical_type::BOOLEAN,     logical_type::TINYINT,     logical_type::SMALLINT,
+                          logical_type::INTEGER,     logical_type::INTEGER_LITERAL, logical_type::BIGINT,
+                          logical_type::UTINYINT,    logical_type::USMALLINT,   logical_type::UINTEGER,
+                          logical_type::UBIGINT,     logical_type::FLOAT,       logical_type::DOUBLE,
+                          logical_type::DATE,        logical_type::TIME,        logical_type::TIME_TZ,
+                          logical_type::TIMESTAMP,   logical_type::TIMESTAMP_TZ, logical_type::INTERVAL,
+                          logical_type::TEXT,        logical_type::STRING_LITERAL, logical_type::BLOB}) {
+            admitted.emplace_back(type);
+        }
         auto add = [&](std::size_t arity_count) {
             std::pmr::vector<parameter_type> inputs(resource);
             inputs.reserve(arity_count);
             for (std::size_t i = 0; i < arity_count; ++i) {
-                // A distinct variable per position: any scalar type, mixed freely. The one-argument form
-                // leaves TEXT out: a user-defined aggregate concat(text) keeps its slot (the engine's UDF
-                // tests register one), while numbers and dates still concatenate.
-                if (arity_count == 1) {
-                    std::pmr::vector<complex_logical_type> admissible(resource);
-                    for (auto type : {logical_type::BOOLEAN,   logical_type::TINYINT,   logical_type::SMALLINT,
-                                      logical_type::INTEGER,   logical_type::BIGINT,    logical_type::UTINYINT,
-                                      logical_type::USMALLINT, logical_type::UINTEGER,  logical_type::UBIGINT,
-                                      logical_type::FLOAT,     logical_type::DOUBLE,    logical_type::DATE,
-                                      logical_type::TIME,      logical_type::TIME_TZ,   logical_type::TIMESTAMP,
-                                      logical_type::TIMESTAMP_TZ, logical_type::INTERVAL}) {
-                        admissible.emplace_back(type);
-                    }
-                    inputs.push_back(parameter_type::variable(static_cast<parameter_type::variable_id>(i + 1),
-                                                              std::move(admissible)));
-                } else {
-                    inputs.push_back(parameter_type::variable(static_cast<parameter_type::variable_id>(i + 1)));
-                }
+                // A distinct variable per position, limited to the types value_text formats.
+                auto types = admitted;
+                inputs.push_back(parameter_type::variable(static_cast<parameter_type::variable_id>(i + 1),
+                                                          std::move(types)));
             }
             kernel_signature_t sig(function_type_t::vector,
                                    std::move(inputs),

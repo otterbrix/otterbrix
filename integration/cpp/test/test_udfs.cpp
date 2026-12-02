@@ -19,7 +19,7 @@ using key = components::expressions::key_t;
 using id_par = core::parameter_id_t;
 
 static constexpr int kNumInserts = 100;
-static const std::string udf1_name = "concat";
+static const std::string udf1_name = "udf_concat";
 static const std::string udf2_name = "mult";
 static const std::string udf3_name = "is_even";
 static const std::string udf4_name = "modulo";
@@ -280,7 +280,7 @@ TEST_CASE("integration::cpp::test_udfs") {
         {
             auto session = otterbrix::session_id_t();
             auto cur = dispatcher->execute_sql(session,
-                                               R"_(SELECT count, concat(count_str) AS result )_"
+                                               R"_(SELECT count, udf_concat(count_str) AS result )_"
                                                R"_(FROM TestDatabase.TestCollection )_"
                                                R"_(GROUP BY count )_"
                                                R"_(ORDER BY count DESC;)_");
@@ -459,18 +459,15 @@ TEST_CASE("integration::cpp::test_udfs") {
         }
     }
 
-    INFO("use udf after udf is deleted");
+    INFO("concat falls back to the builtin after the UDF is deleted");
     {
-        {
-            auto session = otterbrix::session_id_t();
-            auto cur = dispatcher->execute_sql(session,
-                                               R"_(SELECT count, concat(count_str) AS result )_"
-                                               R"_(FROM TestDatabase.TestCollection )_"
-                                               R"_(GROUP BY count )_"
-                                               R"_(ORDER BY count DESC;)_");
-            REQUIRE(cur->is_error());
-            REQUIRE(cur->get_error().type == core::error_code_t::unrecognized_function);
-        }
+        auto session = otterbrix::session_id_t();
+        auto cur = dispatcher->execute_sql(session, "SELECT concat('x');");
+        REQUIRE(cur->is_success());
+        REQUIRE(cur->size() == 1);
+        auto value = cur->get<std::string_view>(0, 0);
+        REQUIRE_FALSE(value.has_error());
+        CHECK(value.value() == "x");
     }
 }
 

@@ -437,47 +437,7 @@ namespace services::dispatcher {
                 context.column_uses,
                 context.parameter_types,
                 schema_right};
-            // A HAVING aggregate reused from a SELECT-list comparison can arrive keyless: the aggregate's
-            // slot is already in the group output. Resolving it would ask find_types for an empty key.
-            auto keyless = [&](const param_storage& param, auto&& self) -> bool {
-                if (std::holds_alternative<components::expressions::key_t>(param)) {
-                    return components::expressions::as_key(param).storage().empty();
-                }
-                if (!std::holds_alternative<expression_ptr>(param)) {
-                    return false;
-                }
-                auto& sub = components::expressions::as_expr(param);
-                if (!sub) {
-                    return false;
-                }
-                if (sub->group() == expression_group::scalar) {
-                    for (auto& child : static_cast<scalar_expression_t*>(sub.get())->params()) {
-                        if (self(child, self)) {
-                            return true;
-                        }
-                    }
-                } else if (sub->group() == expression_group::compare) {
-                    auto* cmp = static_cast<compare_expression_t*>(sub.get());
-                    if (cmp->is_union()) {
-                        for (auto& child : cmp->children()) {
-                            param_storage child_param{child};
-                            if (self(child_param, self)) {
-                                return true;
-                            }
-                        }
-                    } else {
-                        return self(cmp->left(), self) || self(cmp->right(), self);
-                    }
-                }
-                return false;
-            };
             expression_ptr expression{expr};
-            if (!keyless(expr->left(), keyless) && !keyless(expr->right(), keyless)) {
-                if (auto error = validation::resolve_expression(expression, expression_context);
-                    error.contains_error()) {
-                    return error;
-                }
-            }
             if (auto error = validation::resolve_expression(expression, expression_context); error.contains_error()) {
                 return error;
             }
@@ -2792,6 +2752,12 @@ namespace services::dispatcher {
                         if (!sub) {
                             return core::error_t::no_error();
                         }
+                        for (const auto& group_key : group_keys) {
+                            if (group_key.expression &&
+                                components::expressions::same_computation(sub, group_key.expression, parameters)) {
+                                return core::error_t::no_error();
+                            }
+                        }
                         switch (sub->group()) {
                             case expression_group::scalar: {
                                 auto* scalar = static_cast<scalar_expression_t*>(sub.get());
@@ -2981,22 +2947,28 @@ namespace services::dispatcher {
                                 }
                             }
                             if (context.parameter_types != nullptr) {
-                                auto stamp = [&](const param_storage& slot, const param_storage& other) {
+                                auto stamp = [&](const param_storage& slot,
+                                                 const param_storage& other) -> core::error_t {
                                     if (std::holds_alternative<expression_ptr>(other) &&
                                         components::expressions::is_parameter(slot)) {
                                         auto& sub = components::expressions::as_expr(other);
                                         if (sub) {
                                             auto type = sub->result_type();
                                             if (type.type() != logical_type::INVALID) {
-                                                (void) context.parameter_types->give(
+                                                return context.parameter_types->give(
                                                     components::expressions::as_parameter(slot),
                                                     type);
                                             }
                                         }
                                     }
+                                    return core::error_t::no_error();
                                 };
-                                stamp(cmp->left(), cmp->right());
-                                stamp(cmp->right(), cmp->left());
+                                if (auto error = stamp(cmp->left(), cmp->right()); error.contains_error()) {
+                                    return error;
+                                }
+                                if (auto error = stamp(cmp->right(), cmp->left()); error.contains_error()) {
+                                    return error;
+                                }
                             }
                             complex_logical_type type{logical_type::BOOLEAN};
                             if (!expr->key().is_null()) {
@@ -3013,9 +2985,12 @@ namespace services::dispatcher {
                             }
                             if (context.parameter_types != nullptr &&
                                 components::expressions::is_parameter(cast->child())) {
-                                (void) context.parameter_types->give(
-                                    components::expressions::as_parameter(cast->child()),
-                                    expr->result_type());
+                                if (auto refused = context.parameter_types->give(
+                                        components::expressions::as_parameter(cast->child()),
+                                        expr->result_type());
+                                    refused.contains_error()) {
+                                    return refused;
+                                }
                             }
                             auto type = expr->result_type();
                             if (!expr->key().is_null()) {

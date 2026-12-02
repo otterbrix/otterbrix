@@ -195,6 +195,12 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
               .find("must appear in the GROUP BY clause or be used in an aggregate function") != std::string::npos);
     CHECK_FALSE(refused("SELECT g, count(*) > 'abc' FROM m.t GROUP BY g;").empty());
     CHECK_FALSE(refused("SELECT g, count(*) > 'abc' FROM m.t GROUP BY g HAVING count(*) > 0;").empty());
+    {
+        auto c = exec(d, "SELECT (id + 1) > 1 FROM m.t GROUP BY id + 1;");
+        REQUIRE(c);
+        INFO("error: " << (c->is_error() ? c->get_error().what : "none"));
+        REQUIRE(c->is_success());
+    }
     CHECK(refused("SELECT g, CAST(id AS BIGINT) FROM m.t GROUP BY g;")
               .find("must appear in the GROUP BY clause or be used in an aggregate function") != std::string::npos);
 }
@@ -232,6 +238,7 @@ TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {
     CHECK(text("SELECT md5('abc');") == "900150983cd24fb0d6963f7d28e17f72");
     CHECK(text("SELECT md5('');") == "d41d8cd98f00b204e9800998ecf8427e");
     CHECK(text("SELECT concat(1);") == "1");
+    CHECK(text("SELECT concat('a');") == "a");
     CHECK(text("SELECT concat(1, 2);") == "12");
     CHECK(text("SELECT 1 || 2;") == "12");
     CHECK(text("SELECT concat(1.5, 'x');") == "1.5x");

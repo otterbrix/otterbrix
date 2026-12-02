@@ -2917,6 +2917,30 @@ TEST_CASE("default casts: casting to an ENUM refuses a label the enum does not h
     CHECK_FALSE(registry.resolve(plain(logical_type::INTEGER), mood, cast_type::explicit_only).has_value());
 }
 
+TEST_CASE("default casts: an ENUM becomes its label") {
+    core::pmr::otterbrix_resource arena;
+    cast_registry_t registry{&arena};
+    register_default_casts(registry);
+    const auto mood = complex_logical_type::create_enum("mood", {{"happy", 0}, {"sad", 7}});
+
+    // 7, not 1: the label is found by its value, not by its position
+    vector::vector_t sad{&arena, mood, 1};
+    sad.set_value(0, int32_t{7});
+    vector::vector_t label{&arena, plain(logical_type::TEXT), 1};
+    REQUIRE_FALSE(cast_cell(registry, sad, label, cast_type::assignment).contains_error());
+    REQUIRE_FALSE(label.is_null(0));
+    CHECK(label.get_value<std::string_view>(0) == "sad");
+
+    vector::vector_t null_mood{&arena, mood, 1};
+    null_mood.set_null(0, true);
+    vector::vector_t null_label{&arena, plain(logical_type::TEXT), 1};
+    REQUIRE_FALSE(cast_cell(registry, null_mood, null_label, cast_type::assignment).contains_error());
+    CHECK(null_label.is_null(0));
+
+    // a label is text where a column or a cast asks for it, never on its own
+    CHECK_FALSE(registry.resolve(mood, plain(logical_type::TEXT), cast_type::implicit).has_value());
+}
+
 TEST_CASE("default casts: a STRUCT cast keeps NULL fields and refuses a shape change") {
     core::pmr::otterbrix_resource arena;
     cast_registry_t registry{&arena};

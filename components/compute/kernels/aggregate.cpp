@@ -1382,6 +1382,7 @@ namespace components::compute {
         register_formatting_functions(r);
         register_array_functions(r);
         register_comparison_functions(r);
+        register_enum_functions(r);
     }
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries any_value (126) .. regr_r2 (152).

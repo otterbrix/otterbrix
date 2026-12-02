@@ -17,6 +17,7 @@ set(${PROJECT_NAME}_SOURCES
         kernels/formatting_functions.cpp
         kernels/array_functions.cpp
         kernels/comparison_functions.cpp
+        kernels/enum_functions.cpp
 )
 
 add_library(otterbrix_${PROJECT_NAME}

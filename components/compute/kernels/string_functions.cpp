@@ -2308,6 +2308,89 @@ namespace {
         return fn;
     }
 
+    core::error_t vector_current_user(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            output.set_value(row, std::string_view{"otterstax"});
+        }
+        return core::error_t::no_error();
+    }
+
+    core::error_t vector_privilege(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        const bool all_valid = all_inputs_valid(inputs);
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            if (!all_valid && row_contains_null(inputs, row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            output.set_value(row, true);
+        }
+        return core::error_t::no_error();
+    }
+
+    core::error_t vector_null_text(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        for (uint64_t row = 0; row < inputs.size(); ++row) {
+            output.set_null(row, true);
+        }
+        return core::error_t::no_error();
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function>
+    make_current_user_func(std::pmr::memory_resource* resource) {
+        function_doc doc{resource, "Current user", "current_user -> text", {}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      "current_user",
+                                                                      arity::var_args(0),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::stable);
+        kernel_signature_t sig(function_type_t::vector, {}, {output_type::fixed(logical_type::TEXT)});
+        vector_kernel k(std::move(sig), vector_current_user);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "current_user kernel must fit the declared slots and arity");
+        return fn;
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function>
+    make_privilege_func(std::pmr::memory_resource* resource, const std::string& name) {
+        function_doc doc{resource, "Privilege check", "has_*_privilege(...) -> bool; no roles, always true", {"arg"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      name,
+                                                                      arity::var_args(2),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{2},
+                                                                      volatility_t::stable);
+        for (std::size_t n = 2; n <= 3; ++n) {
+            std::pmr::vector<parameter_type> inputs(resource);
+            for (std::size_t i = 0; i < n; ++i) {
+                inputs.push_back(parameter_type::variable(static_cast<parameter_type::variable_id>(i + 1)));
+            }
+            kernel_signature_t sig(function_type_t::vector,
+                                   std::move(inputs),
+                                   {output_type::fixed(logical_type::BOOLEAN)});
+            vector_kernel k(std::move(sig), vector_privilege);
+            [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+            assert(!added.contains_error() && "privilege kernel must fit the declared slots and arity");
+        }
+        return fn;
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_pg_get_expr_func(std::pmr::memory_resource* resource) {
+        function_doc doc{resource, "pg_get_expr", "pg_get_expr(expr, relid) -> text; NULL in this engine", {"expr", "relid"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      "pg_get_expr",
+                                                                      arity::binary(),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::stable);
+        kernel_signature_t sig(function_type_t::vector,
+                               {parameter_type::variable(1), parameter_type::variable(2)},
+                               {output_type::fixed(logical_type::TEXT)});
+        vector_kernel k(std::move(sig), vector_null_text);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "pg_get_expr kernel must fit the declared slots and arity");
+        return fn;
+    }
+
 } // namespace
 
 namespace components::compute {
@@ -2718,6 +2801,16 @@ namespace components::compute {
                   "textcat(string, string) -> text; what || lowers to",
                   text,
                   vector_textcat);
+    }
+
+    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries current_user (211) .. pg_get_expr (215);
+    // this stage runs last, after register_array_construct.
+    void register_semantic_catalog_functions(function_registry_t& r) {
+        r.add_builtin(make_current_user_func(r.resource()));
+        r.add_builtin(make_privilege_func(r.resource(), "has_schema_privilege"));
+        r.add_builtin(make_privilege_func(r.resource(), "has_table_privilege"));
+        r.add_builtin(make_privilege_func(r.resource(), "has_any_column_privilege"));
+        r.add_builtin(make_pg_get_expr_func(r.resource()));
     }
 
 } // namespace components::compute

@@ -1374,7 +1374,10 @@ namespace {
         const auto& zone = settings->timezone_offset;
         const auto instant = settings->transaction_time;
         const auto local = zone.to_local(instant).value;
-        const auto [day, time] = core::date::split_timestamp(local);
+        // plain variables, not a structured binding: clang 15 cannot capture a binding in a lambda
+        const auto parts = core::date::split_timestamp(local);
+        const auto day = parts.first;
+        const auto time = parts.second;
         const int64_t* digits = inputs.column_count() > 0 ? inputs.data[0].data<int64_t>() : nullptr;
         return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
             const int64_t precision = digits == nullptr ? 6 : digits[row];

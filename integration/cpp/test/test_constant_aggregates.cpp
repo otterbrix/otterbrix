@@ -259,6 +259,10 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
     CHECK(boolean("SELECT has_any_column_privilege('otterstax', 'local.public.t', 'update');"));
     CHECK(boolean("SELECT lower('ABC') LIKE 'a%';"));
     CHECK(boolean("SELECT concat('a', 'b') LIKE 'ab%';"));
+    REQUIRE(ok(d, "CREATE SCHEMA m;"));
+    REQUIRE(ok(d, "CREATE TABLE m.names (name TEXT);"));
+    REQUIRE(ok(d, "INSERT INTO m.names (name) VALUES ('Alice'), ('Bob'), ('anna');"));
+    CHECK(col(d, "SELECT count(*) FROM m.names WHERE lower(name) LIKE 'a%';") == L{"2"});
     CHECK(boolean("SELECT (pg_get_expr(1, 1) LIKE '%nextval(%') IS NULL;"));
     auto null = exec(d, "SELECT pg_get_expr(1, 1) IS NULL;");
     REQUIRE(null);

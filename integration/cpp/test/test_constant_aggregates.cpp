@@ -264,6 +264,12 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
     REQUIRE(ok(d, "INSERT INTO m.names (name) VALUES ('Alice'), ('Bob'), ('anna');"));
     CHECK(col(d, "SELECT count(*) FROM m.names WHERE lower(name) LIKE 'a%';") == L{"2"});
     CHECK(boolean("SELECT (pg_get_expr(1, 1) LIKE '%nextval(%') IS NULL;"));
+    {
+        auto tables = col(d, "SELECT count(*) FROM pg_catalog.pg_tables;");
+        REQUIRE(tables.size() == 1);
+        CHECK(std::stoll(tables.front()) >= 0);
+    }
+    CHECK(col(d, "SELECT count(*) FROM pg_catalog.pg_matviews;") == L{"0"});
     auto null = exec(d, "SELECT pg_get_expr(1, 1) IS NULL;");
     REQUIRE(null);
     REQUIRE(null->is_success());

@@ -576,9 +576,10 @@ TEST_CASE("name_resolution::type_name::builtin_pg_type_rows") {
         CHECK(array_row.get_value<std::uint32_t>(7, 0) == builtin.oid);
         CHECK(array_row.get_value<std::uint32_t>(8, 0) == 0);
     }
-    // Each built-in type and its array type, and each system table's row type and its array type.
+    // Each built-in type and its array type, each system table's row type and its array type, and the
+    // pg_catalog compatibility views (pg_tables / pg_views / pg_matviews, two types each).
     CHECK(run_ok(db, "SELECT oid FROM pg_catalog.pg_type WHERE typnamespace = 11;")->size() ==
-          2 * builtins.size() + 2 * components::catalog::all_system_tables().size());
+          2 * builtins.size() + 2 * components::catalog::all_system_tables().size() + 6);
     auto pg_class_row = run_ok(db,
                                "SELECT t.oid, t.typtype FROM pg_catalog.pg_class c JOIN pg_catalog.pg_type t "
                                "ON c.reltype = t.oid AND t.typrelid = c.oid WHERE c.relname = 'pg_class';");

@@ -735,6 +735,52 @@ namespace services::disk {
             }
         }
 
+        // pg_catalog compatibility views Metabase reads (pg_tables / pg_views / pg_matviews). Built like the
+        // information_schema views, and the same startup path adds them to older catalogs.
+        {
+            const auto views = catalog::pg_catalog_views();
+            std::vector<bool> missing;
+            missing.reserve(views.size());
+            bool any_missing = false;
+            for (const auto& view : views) {
+                const catalog::oid_t view_oid{static_cast<unsigned>(catalog::FIRST_PG_CATALOG_VIEW_OID) +
+                                              static_cast<std::uint32_t>(view.oid_offset)};
+                auto rk = relkind_for_oid_sync(boot, view_oid);
+                const bool absent = !rk.has_error() && rk.value() == '\0';
+                missing.push_back(absent);
+                any_missing = any_missing || absent;
+            }
+            if (any_missing) {
+                const auto demand = catalog::pg_catalog_view_oid_demand();
+                std::vector<catalog::oid_t> view_oids;
+                view_oids.reserve(demand);
+                for (std::size_t index = 0; index < demand; ++index) {
+                    view_oids.push_back(catalog::oid_t{static_cast<unsigned>(catalog::FIRST_PG_CATALOG_VIEW_OID) +
+                                                       static_cast<std::uint32_t>(index)});
+                }
+                VALUE_OR_RETURN(auto view_batch, catalog::oid_batch_t::make(resource(), std::move(view_oids), demand));
+                VALUE_OR_RETURN(auto writes,
+                                catalog::build_pg_catalog_views_writes(resource(),
+                                                                       catalog::well_known_oid::pg_catalog_namespace,
+                                                                       view_batch,
+                                                                       missing));
+                std::unordered_map<catalog::oid_t, std::uint64_t> expected;
+                for (auto& write : writes) {
+                    auto& rows = expected.try_emplace(write.table_oid, rows_in_sync(write.table_oid)).first->second;
+                    rows += write.row.size();
+                    seed_row(write.table_oid, catalog::find_system_table(write.table_oid)->name, write.row);
+                }
+                for (const auto& [table_oid, rows] : expected) {
+                    RETURN_IF_ERROR(require_seeded(table_oid, catalog::find_system_table(table_oid)->name, rows));
+                    if (auto* entry = boot_entry(boot, table_oid); entry != nullptr) {
+                        if (auto cp_r = entry->table_storage.checkpoint(); cp_r.has_error()) {
+                            return cp_r.error();
+                        }
+                    }
+                }
+            }
+        }
+
         for (auto tbl_oid : freshly_created) {
             auto* entry = boot_entry(boot, tbl_oid);
             if (entry != nullptr) {

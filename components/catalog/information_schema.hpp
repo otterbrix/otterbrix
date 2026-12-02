@@ -47,4 +47,17 @@ namespace components::catalog {
                                     oid_batch_t& oid_batch,
                                     const std::vector<bool>& include);
 
+    // pg_catalog's compatibility views Metabase reads: pg_tables, pg_views, pg_matviews.
+    struct pg_catalog_view_t {
+        std::string name;
+        std::size_t oid_offset;
+    };
+    [[nodiscard]] std::size_t pg_catalog_view_oid_demand();
+    [[nodiscard]] std::vector<pg_catalog_view_t> pg_catalog_views();
+    [[nodiscard]] core::result_wrapper_t<std::vector<catalog_write_t>>
+    build_pg_catalog_views_writes(std::pmr::memory_resource* resource,
+                                  oid_t namespace_oid,
+                                  oid_batch_t& oid_batch,
+                                  const std::vector<bool>& include);
+
 } // namespace components::catalog

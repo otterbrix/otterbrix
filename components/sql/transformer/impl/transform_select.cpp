@@ -1092,6 +1092,20 @@ namespace components::sql::transform {
                             base = pg_ptr_cast<A_Indirection>(base)->arg;
                         }
                         if (nodeTag(base) == T_FuncCall) {
+                            auto* call = pg_ptr_cast<FuncCall>(base);
+                            const bool current_schemas =
+                                call->funcname && !call->funcname->lst.empty() &&
+                                nodeTag(call->funcname->lst.back().data) == T_String &&
+                                std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas";
+                            if (current_schemas) {
+                                VALUE_OR_RETURN(auto regex_expr, transform_a_indirection(indirection, names, plan));
+                                has_non_star = true;
+                                if (res->name) {
+                                    regex_expr->key() = expressions::key_t{resource_, res->name};
+                                }
+                                select_node->append_expression(std::move(regex_expr));
+                                break;
+                            }
                             // TODO: proper expression chaining support.
                             return core::error_t(
                                 core::error_code_t::unimplemented_yet,

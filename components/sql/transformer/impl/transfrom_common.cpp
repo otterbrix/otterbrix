@@ -402,7 +402,32 @@ namespace components::sql::transform {
                 return key.field;
             }
             case T_A_Indirection: {
-                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(node), names));
+                auto* indirection = pg_ptr_cast<A_Indirection>(node);
+                if (nodeTag(indirection->arg) == T_FuncCall) {
+                    auto* call = pg_ptr_cast<FuncCall>(indirection->arg);
+                    if (call->funcname && !call->funcname->lst.empty() &&
+                        nodeTag(call->funcname->lst.back().data) == T_String &&
+                        std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas" &&
+                        call->args && call->args->lst.size() == 1 && indirection->indirection &&
+                        indirection->indirection->lst.size() == 1) {
+                        auto* index = pg_ptr_cast<A_Indices>(indirection->indirection->lst.front().data);
+                        VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
+                        if (index_text == "1") {
+                            VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
+                            if (include.get_value<bool>(0)) {
+                                // PostgreSQL's current_schemas(true) always starts with the implicit pg_catalog.
+                                return param_storage{context.plan->parameters->add_parameter(
+                                    vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
+                                    vector::parameter_kind::literal)};
+                            }
+                            // current_schemas(false)[1] is the first schema of search_path, as current_schema().
+                            return param_storage{expression_ptr{make_function_expression(
+                                resource_,
+                                function_qualified_name_t{core::function_name_t{"current_schema"}})}};
+                        }
+                    }
+                }
+                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
                 return key.field;
             }
             case T_A_ArrayExpr: {
@@ -1278,6 +1303,27 @@ namespace components::sql::transform {
     core::result_wrapper_t<expression_ptr> transformer::transform_a_indirection(A_Indirection* node,
                                                                                 const name_collection_t& names,
                                                                                 logical_plan::execution_plan_t* plan) {
+        if (nodeTag(node->arg) == T_FuncCall) {
+            auto* call = pg_ptr_cast<FuncCall>(node->arg);
+            if (call->funcname && !call->funcname->lst.empty() &&
+                nodeTag(call->funcname->lst.back().data) == T_String &&
+                std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas" &&
+                call->args && call->args->lst.size() == 1 && node->indirection && node->indirection->lst.size() == 1) {
+                auto* index = pg_ptr_cast<A_Indices>(node->indirection->lst.front().data);
+                VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
+                if (index_text == "1") {
+                    VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
+                    if (include.get_value<bool>(0)) {
+                        return as_expression(param_storage{plan->parameters->add_parameter(
+                            vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
+                            vector::parameter_kind::literal)});
+                    }
+                    return expression_ptr{make_function_expression(
+                        resource_,
+                        function_qualified_name_t{core::function_name_t{"current_schema"}})};
+                }
+            }
+        }
         if (node->arg->type == T_A_Expr) {
             return transform_a_expr(pg_ptr_cast<A_Expr>(node->arg), names, plan);
         } else if (node->arg->type == T_A_Indirection) {

@@ -232,6 +232,23 @@ TEST_CASE("integration::cpp::constant_aggregates::posix_regex_operators") {
     CHECK(cell.value());
 }
 
+TEST_CASE("integration::cpp::constant_aggregates::current_schemas_first") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/current_schemas"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    auto text = [&](const std::string& sql) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        INFO(sql << ": " << (c->is_error() ? c->get_error().what : "ok"));
+        REQUIRE(c->is_success());
+        auto value = c->get<std::string_view>(0, 0);
+        REQUIRE_FALSE(value.has_error());
+        return std::string{value.value()};
+    };
+    CHECK(text("SELECT (current_schemas(true))[1];") == "pg_catalog");
+    CHECK(text("SELECT (current_schemas(false))[1];") == "public");
+}
+
 TEST_CASE("integration::cpp::constant_aggregates::insert_select_types_the_source_literal") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/insert_select"));
     test_spaces space(config);

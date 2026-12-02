@@ -152,6 +152,7 @@ namespace {
                                 oid,
                                 std::pmr::vector<catalog::oid_t>(3, catalog::INVALID_OID, &fx.resource),
                                 std::move(data),
+                                services::disk::insert_defaults_t{},
                                 false)
                           .has_error());
     }

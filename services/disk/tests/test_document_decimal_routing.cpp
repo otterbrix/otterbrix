@@ -139,6 +139,7 @@ TEST_CASE("services::disk::document_decimal::second_scale_refuses_instead_of_mer
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(&fx.resource),
                                   decimal_batch(&fx.resource, 10, 2, "x", 150),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(appended.has_error());
         REQUIRE(appended.value().count == 1);
@@ -150,6 +151,7 @@ TEST_CASE("services::disk::document_decimal::second_scale_refuses_instead_of_mer
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(&fx.resource),
                                   decimal_batch(&fx.resource, 12, 4, "x", 27182),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE(appended.has_error());
     }
@@ -161,6 +163,7 @@ TEST_CASE("services::disk::document_decimal::second_scale_refuses_instead_of_mer
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(&fx.resource),
                                   decimal_batch(&fx.resource, 10, 2, "x", 275),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(appended.has_error());
         REQUIRE(appended.value().start_row == 1);
@@ -195,6 +198,7 @@ TEST_CASE("services::disk::document_decimal::regular_table_refuses_parameterizat
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(cols.size(), catalog::INVALID_OID, &fx.resource),
                                   decimal_batch(&fx.resource, 10, 2, "x", 999),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(appended.has_error());
     }
@@ -205,6 +209,7 @@ TEST_CASE("services::disk::document_decimal::regular_table_refuses_parameterizat
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(cols.size(), catalog::INVALID_OID, &fx.resource),
                                   decimal_batch(&fx.resource, 12, 4, "x", 12345),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE(appended.has_error());
     }

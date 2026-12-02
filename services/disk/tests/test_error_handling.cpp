@@ -236,6 +236,7 @@ TEST_CASE("services::disk::error::delete_rows_refusal_is_not_a_zero_count") {
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fx.resource),
                                   std::move(batch),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(appended.has_error());
         REQUIRE(appended.value().count == 3);
@@ -342,6 +343,7 @@ namespace {
                                       table_oid,
                                       std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fx.resource),
                                       std::move(batch),
+                                      services::disk::insert_defaults_t{},
                                       false);
             REQUIRE_FALSE(appended.has_error());
             REQUIRE(appended.value().count == n);
@@ -453,6 +455,7 @@ TEST_CASE("services::disk::error::append_refusal_is_not_a_zero_range") {
                            table_oid,
                            std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fx.resource),
                            one_column_batch(&fx.resource, 2),
+                           services::disk::insert_defaults_t{},
                            false);
         REQUIRE_FALSE(r.has_error());
         REQUIRE(r.value().count == 2);
@@ -469,6 +472,7 @@ TEST_CASE("services::disk::error::append_refusal_is_not_a_zero_range") {
                            nowhere,
                            std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fx.resource),
                            one_column_batch(&fx.resource, 0),
+                           services::disk::insert_defaults_t{},
                            false);
         REQUIRE_FALSE(r.has_error());
         REQUIRE(r.value().count == 0);
@@ -485,6 +489,7 @@ TEST_CASE("services::disk::error::append_refusal_is_not_a_zero_range") {
                            nowhere,
                            std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &fx.resource),
                            one_column_batch(&fx.resource, 2),
+                           services::disk::insert_defaults_t{},
                            false);
         REQUIRE(r.has_error());
     }
@@ -744,6 +749,7 @@ TEST_CASE("services::disk::error::a_manager_with_no_agents_refuses_instead_of_an
                          oid,
                          std::pmr::vector<catalog::oid_t>(1, catalog::INVALID_OID, &resource),
                          one_column_batch(&resource, 2),
+                         services::disk::insert_defaults_t{},
                          false)
                         .has_error());
         }

@@ -169,6 +169,7 @@ namespace {
                                table_oid,
                                std::pmr::vector<catalog::oid_t>(2, catalog::INVALID_OID, &fx.resource),
                                std::move(batch),
+                               services::disk::insert_defaults_t{},
                                false);
             REQUIRE_FALSE(r.has_error());
             written += rows;
@@ -203,6 +204,7 @@ namespace {
                            table_oid,
                            std::pmr::vector<catalog::oid_t>(2, catalog::INVALID_OID, &fx.resource),
                            std::move(batch),
+                           services::disk::insert_defaults_t{},
                            false);
         REQUIRE_FALSE(r.has_error());
     }

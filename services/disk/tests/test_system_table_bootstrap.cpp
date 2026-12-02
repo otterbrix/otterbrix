@@ -153,6 +153,7 @@ namespace {
                       table_oid,
                       std::pmr::vector<components::catalog::oid_t>(1, components::catalog::INVALID_OID, &fx.resource),
                       std::move(batch),
+                      services::disk::insert_defaults_t{},
                       false);
         REQUIRE_FALSE(r.has_error());
     }

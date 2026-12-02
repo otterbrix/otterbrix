@@ -208,6 +208,7 @@ TEST_CASE("services::disk::resolve::read_chunks_by_keys_multi_key_parity") {
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(2, catalog::INVALID_OID, &fx.resource),
                                   to_batch(&fx.resource, std::move(chunk)),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(append_r.has_error());
         REQUIRE(append_r.value().count == nrows);
@@ -392,6 +393,7 @@ TEST_CASE("services::disk::resolve::projected_read_matches_full_read") {
                                   table_oid,
                                   std::pmr::vector<catalog::oid_t>(3, catalog::INVALID_OID, &fx.resource),
                                   to_batch(&fx.resource, std::move(chunk)),
+                                  services::disk::insert_defaults_t{},
                                   false);
         REQUIRE_FALSE(append_r.has_error());
     }

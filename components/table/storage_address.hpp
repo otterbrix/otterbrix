@@ -25,7 +25,6 @@ namespace components::table {
         const std::string& connection() const noexcept { return connection_; }
         // A table of a connection that is no longer in the host's map: only the catalog knows it.
         bool empty() const noexcept { return !actor_; }
-        bool is_remote() const noexcept { return !connection_.empty(); }
         // Who keeps the rows, as an error names it: otterbrix's disk, or the backend of connection "c".
         std::string owner() const {
             return connection_.empty() ? std::string{"the disk"} : "the backend of connection \"" + connection_ + "\"";

@@ -149,6 +149,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_streaming_cursor.cpp
         test_describe.cpp
         test_host_pushdown.cpp
+        test_host_multi_backend.cpp
         test_decorrelation.cpp
         test_long_string_literal.cpp
         test_tinyint_numeric_cast.cpp

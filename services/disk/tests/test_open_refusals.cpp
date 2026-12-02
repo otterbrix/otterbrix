@@ -162,6 +162,7 @@ namespace {
                            table_oid,
                            std::pmr::vector<catalog::oid_t>(1, attoid, &fx.resource),
                            std::move(batch),
+                           services::disk::insert_defaults_t{},
                            false);
         INFO((r.has_error() ? std::string{r.error().what} : std::string{}));
         REQUIRE_FALSE(r.has_error());

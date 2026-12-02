@@ -403,29 +403,9 @@ namespace components::sql::transform {
             }
             case T_A_Indirection: {
                 auto* indirection = pg_ptr_cast<A_Indirection>(node);
-                if (nodeTag(indirection->arg) == T_FuncCall) {
-                    auto* call = pg_ptr_cast<FuncCall>(indirection->arg);
-                    if (call->funcname && !call->funcname->lst.empty() &&
-                        nodeTag(call->funcname->lst.back().data) == T_String &&
-                        std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas" &&
-                        call->args && call->args->lst.size() == 1 && indirection->indirection &&
-                        indirection->indirection->lst.size() == 1) {
-                        auto* index = pg_ptr_cast<A_Indices>(indirection->indirection->lst.front().data);
-                        VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
-                        if (index_text == "1") {
-                            VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
-                            if (include.get_value<bool>(0)) {
-                                // PostgreSQL's current_schemas(true) always starts with the implicit pg_catalog.
-                                return param_storage{context.plan->parameters->add_parameter(
-                                    vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
-                                    vector::parameter_kind::literal)};
-                            }
-                            // current_schemas(false)[1] is the first schema of search_path, as current_schema().
-                            return param_storage{expression_ptr{make_function_expression(
-                                resource_,
-                                function_qualified_name_t{core::function_name_t{"current_schema"}})}};
-                        }
-                    }
+                VALUE_OR_RETURN(auto lowered, lower_current_schemas_first(indirection, context.plan));
+                if (lowered) {
+                    return param_storage{std::move(lowered)};
                 }
                 VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
                 return key.field;
@@ -1265,15 +1245,10 @@ namespace components::sql::transform {
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_A_Indirection) {
                 auto* indirection = pg_ptr_cast<A_Indirection>(arg.data);
-                if (nodeTag(indirection->arg) == T_FuncCall) {
-                    auto* call = pg_ptr_cast<FuncCall>(indirection->arg);
-                    if (call->funcname && !call->funcname->lst.empty() &&
-                        nodeTag(call->funcname->lst.back().data) == T_String &&
-                        std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas") {
-                        VALUE_OR_RETURN(auto expr, transform_a_indirection(indirection, names, plan));
-                        args.emplace_back(expression_ptr{std::move(expr)});
-                        continue;
-                    }
+                VALUE_OR_RETURN(auto lowered, lower_current_schemas_first(indirection, plan));
+                if (lowered) {
+                    args.emplace_back(std::move(lowered));
+                    continue;
                 }
                 VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
                 args.emplace_back(std::move(key.field));
@@ -1311,29 +1286,55 @@ namespace components::sql::transform {
         return expr;
     }
 
+    core::result_wrapper_t<expression_ptr>
+    transformer::lower_current_schemas_first(A_Indirection* node, logical_plan::execution_plan_t* plan) {
+        if (node == nullptr || nodeTag(node->arg) != T_FuncCall) {
+            return expression_ptr{};
+        }
+        auto* call = pg_ptr_cast<FuncCall>(node->arg);
+        if (!call->funcname || call->funcname->lst.empty() ||
+            nodeTag(call->funcname->lst.back().data) != T_String ||
+            std::string_view{strVal(call->funcname->lst.back().data)} != "current_schemas") {
+            return expression_ptr{};
+        }
+        if (!call->args || call->args->lst.size() != 1) {
+            return core::error_t{core::error_code_t::sql_parse_error,
+                                 std::pmr::string{"current_schemas expects one boolean argument", resource_}};
+        }
+        if (!node->indirection || node->indirection->lst.size() != 1 ||
+            nodeTag(node->indirection->lst.front().data) != T_A_Indices) {
+            return core::error_t{core::error_code_t::unimplemented_yet,
+                                 std::pmr::string{"only current_schemas(...)[1] is supported: the engine has no "
+                                                  "general array subscript",
+                                                  resource_}};
+        }
+        auto* index = pg_ptr_cast<A_Indices>(node->indirection->lst.front().data);
+        VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
+        if (index_text != "1") {
+            return core::error_t{core::error_code_t::unimplemented_yet,
+                                 std::pmr::string{"current_schemas(...)[" + std::string{index_text} +
+                                                      "] is not supported yet: only [1]",
+                                                  resource_}};
+        }
+        VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
+        if (include.get_value<bool>(0)) {
+            // PostgreSQL's current_schemas(true) always starts with the implicit pg_catalog.
+            return as_expression(param_storage{plan->parameters->add_parameter(
+                vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
+                vector::parameter_kind::literal)});
+        }
+        // current_schemas(false)[1] is the first schema of search_path, as current_schema().
+        return expression_ptr{make_function_expression(
+            resource_,
+            function_qualified_name_t{core::function_name_t{"current_schema"}})};
+    }
+
     core::result_wrapper_t<expression_ptr> transformer::transform_a_indirection(A_Indirection* node,
                                                                                 const name_collection_t& names,
                                                                                 logical_plan::execution_plan_t* plan) {
-        if (nodeTag(node->arg) == T_FuncCall) {
-            auto* call = pg_ptr_cast<FuncCall>(node->arg);
-            if (call->funcname && !call->funcname->lst.empty() &&
-                nodeTag(call->funcname->lst.back().data) == T_String &&
-                std::string_view{strVal(call->funcname->lst.back().data)} == "current_schemas" &&
-                call->args && call->args->lst.size() == 1 && node->indirection && node->indirection->lst.size() == 1) {
-                auto* index = pg_ptr_cast<A_Indices>(node->indirection->lst.front().data);
-                VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
-                if (index_text == "1") {
-                    VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
-                    if (include.get_value<bool>(0)) {
-                        return as_expression(param_storage{plan->parameters->add_parameter(
-                            vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
-                            vector::parameter_kind::literal)});
-                    }
-                    return expression_ptr{make_function_expression(
-                        resource_,
-                        function_qualified_name_t{core::function_name_t{"current_schema"}})};
-                }
-            }
+        VALUE_OR_RETURN(auto lowered, lower_current_schemas_first(node, plan));
+        if (lowered) {
+            return lowered;
         }
         if (node->arg->type == T_A_Expr) {
             return transform_a_expr(pg_ptr_cast<A_Expr>(node->arg), names, plan);

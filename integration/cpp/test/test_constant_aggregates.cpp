@@ -224,6 +224,14 @@ TEST_CASE("integration::cpp::constant_aggregates::posix_regex_operators") {
     CHECK(boolean("SELECT 'abc' !~ 'b';") == false);
     CHECK(boolean("SELECT 'abc' ~* 'B';"));
     CHECK(boolean("SELECT 'abc' !~* 'B';") == false);
+    {
+        auto c = exec(d, "SELECT 'abc' !~ NULL;");
+        REQUIRE(c);
+        REQUIRE(c->is_success());
+        auto cell = c->is_null(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value());
+    }
     auto null = exec(d, "SELECT 'abc' ~ NULL;");
     REQUIRE(null);
     REQUIRE(null->is_success());
@@ -257,6 +265,13 @@ TEST_CASE("integration::cpp::constant_aggregates::current_schemas_first") {
     REQUIRE(schemas);
     INFO("getSchemas: " << (schemas->is_error() ? schemas->get_error().what : "ok"));
     REQUIRE(schemas->is_success());
+    {
+        auto refused = exec(d, "SELECT (current_schemas(true))[2];");
+        REQUIRE(refused);
+        INFO("error: " << (refused->is_error() ? refused->get_error().what : "none"));
+        REQUIRE(refused->is_error());
+        CHECK(std::string{refused->get_error().what}.find("only [1]") != std::string::npos);
+    }
 }
 
 TEST_CASE("integration::cpp::constant_aggregates::insert_select_types_the_source_literal") {

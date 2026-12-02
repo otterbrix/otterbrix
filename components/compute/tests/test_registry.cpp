@@ -232,6 +232,11 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 1);
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "array_construct") {
+                // ARRAY[element, ...]
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "is_distinct_from") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
@@ -386,8 +391,10 @@ TEST_CASE("components::compute::registry::internal builtins") {
     REQUIRE(DEFAULT_FUNCTIONS[like_match_uid].first == "like_match");
     REQUIRE(DEFAULT_FUNCTIONS[boolean_test_uid].first == "boolean_test");
     REQUIRE(DEFAULT_FUNCTIONS[is_distinct_from_uid].first == "is_distinct_from");
+    REQUIRE(DEFAULT_FUNCTIONS[array_construct_uid].first == "array_construct");
     for (const auto& [name, uid] : DEFAULT_FUNCTIONS) {
         INFO(name);
-        CHECK(is_internal(uid) == (name == "like_match" || name == "boolean_test" || name == "is_distinct_from"));
+        CHECK(is_internal(uid) == (name == "like_match" || name == "boolean_test" || name == "is_distinct_from" ||
+                                   name == "array_construct"));
     }
 }

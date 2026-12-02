@@ -71,7 +71,7 @@ TEST_CASE("integration::cpp::enum_functions::first_and_last") {
     CHECK(text_of(session, "enum_first(NULL::rainbow) = 'red'::rainbow") == "true");
     CHECK(text_of(session, "enum_last(NULL::rainbow) = 'purple'::rainbow") == "true");
     CHECK(text_of(session, "enum_first('green'::rainbow) = 'red'::rainbow") == "true");
-    CHECK(text_of(session, "enum_last('green'::rainbow) = 'green'::rainbow") == "false");
+    CHECK(text_of(session, "enum_last('red'::rainbow) = 'purple'::rainbow") == "true");
     // the enum is not known from a NULL alone, nor is a number one
     CHECK(refused(session, "enum_first(NULL)"));
     CHECK(refused(session, "enum_last(1)"));
@@ -94,6 +94,7 @@ TEST_CASE("integration::cpp::enum_functions::range") {
     CHECK(text_of(session, "cardinality(enum_range('orange'::rainbow, NULL))") == "5");
     CHECK(text_of(session, "cardinality(enum_range('green'::rainbow, 'orange'::rainbow))") == "0");
     CHECK(refused(session, "enum_range('red'::rainbow, 'yes'::answer)"));
+    CHECK(refused(session, "enum_range(NULL, NULL)"));
 }
 
 TEST_CASE("integration::cpp::enum_functions::labels") {

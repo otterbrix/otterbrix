@@ -184,6 +184,34 @@ namespace components::sql::transform {
             }
             return {get_compare_type(op_str), 0};
         }
+
+        // The forms get_value takes as one constant: a literal, a cast of one, and an ARRAY or ROW of those.
+        bool holds_only_literals(Node* node) {
+            switch (nodeTag(node)) {
+                case T_A_Const:
+                    return true;
+                case T_TypeCast: {
+                    auto* arg = pg_ptr_cast<TypeCast>(node)->arg;
+                    return arg != nullptr && nodeTag(arg) == T_A_Const;
+                }
+                case T_A_ArrayExpr: {
+                    auto* elements = pg_ptr_cast<A_ArrayExpr>(node)->elements;
+                    return is_empty_list(elements) ||
+                           std::all_of(elements->lst.begin(), elements->lst.end(), [](const auto& element) {
+                               return holds_only_literals(pg_ptr_cast<Node>(element.data));
+                           });
+                }
+                case T_RowExpr: {
+                    auto* fields = pg_ptr_cast<RowExpr>(node)->args;
+                    return is_empty_list(fields) ||
+                           std::all_of(fields->lst.begin(), fields->lst.end(), [](const auto& field) {
+                               return holds_only_literals(pg_ptr_cast<Node>(field.data));
+                           });
+                }
+                default:
+                    return false;
+            }
+        }
     } // namespace
 
     core::result_wrapper_t<expression_ptr>
@@ -389,10 +417,28 @@ namespace components::sql::transform {
                 VALUE_OR_RETURN(auto key, indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(node), names));
                 return key.field;
             }
+            case T_A_ArrayExpr: {
+                if (holds_only_literals(node)) {
+                    VALUE_OR_RETURN(auto param, add_param_value(node, params));
+                    return param;
+                }
+                // An element computed per row: the array is built per row as well.
+                std::pmr::vector<param_storage> args{resource_};
+                for (const auto& element : pg_ptr_cast<A_ArrayExpr>(node)->elements->lst) {
+                    VALUE_OR_RETURN(auto arg, recurse(pg_ptr_cast<Node>(element.data)));
+                    args.emplace_back(std::move(arg));
+                }
+                auto call = make_function_expression(
+                    resource_,
+                    function_qualified_name_t{core::function_name_t{std::string{compute::array_construct_name}}},
+                    std::move(args));
+                call->set_pins(
+                    std::pmr::vector<compute::function_pin_t>({{compute::array_construct_uid, 0}}, resource_));
+                return param_storage{expression_ptr{call}};
+            }
             case T_ParamRef:
             case T_A_Const:
-            case T_RowExpr:
-            case T_A_ArrayExpr: {
+            case T_RowExpr: {
                 VALUE_OR_RETURN(auto param, add_param_value(node, params));
                 return param;
             }
@@ -1210,6 +1256,10 @@ namespace components::sql::transform {
             } else if (nodeTag(arg.data) == T_FuncCall) {
                 VALUE_OR_RETURN(auto call, transform_a_expr_func(pg_ptr_cast<FuncCall>(arg.data), names, plan));
                 args.emplace_back(std::move(call));
+            } else if (nodeTag(arg.data) == T_A_ArrayExpr) {
+                VALUE_OR_RETURN(auto array,
+                                transform_expression(pg_ptr_cast<Node>(arg.data), expression_context_t{names, plan}));
+                args.emplace_back(std::move(array));
             } else if (nodeTag(arg.data) == T_A_Expr) {
                 auto sub = pg_ptr_cast<A_Expr>(arg.data);
                 if (sub->kind == AEXPR_OP && is_arithmetic_operator(strVal(sub->name->lst.front().data))) {

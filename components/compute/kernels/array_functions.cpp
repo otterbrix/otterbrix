@@ -33,6 +33,9 @@ namespace {
 
     int64_t bigint_at(const vector_t& column, uint64_t row) { return column.data<int64_t>()[row]; }
 
+    // PostgreSQL's MaxArraySize: the most elements an array may be made with.
+    constexpr int64_t max_array_size = 134217727;
+
     // The elements of one result list.
     class list_builder_t {
     public:
@@ -82,9 +85,10 @@ namespace {
     };
 
     core::error_t out_of_range(std::pmr::memory_resource* resource, std::string_view what, uint64_t length) {
-        return core::error_t(
-            core::error_code_t::invalid_parameter,
-            std::pmr::string{std::string{what} + " must be between 0 and " + std::to_string(length), resource});
+        std::pmr::string message{what, resource};
+        message.append(" must be between 0 and ");
+        message.append(std::to_string(length));
+        return core::error_t(core::error_code_t::invalid_parameter, std::move(message));
     }
 
     // ---- shape ------------------------------------------------------------------------------
@@ -195,6 +199,18 @@ namespace {
         return core::error_t::no_error();
     }
 
+    // ARRAY[element, ...] of elements computed per row: an element per argument, a NULL one kept.
+    core::error_t vector_array_construct(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            list_builder_t builder(&output, row);
+            for (const auto& element : inputs.data) {
+                builder.append(element, row);
+            }
+            builder.finish();
+        }
+        return core::error_t::no_error();
+    }
+
     // array_fill(value, dimensions [, lower_bounds]): one dimension, lower bound 1.
     core::error_t vector_array_fill(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         auto* resource = ctx.exec_context().resource();
@@ -231,6 +247,12 @@ namespace {
             if (length < 0) {
                 return core::error_t(core::error_code_t::invalid_parameter,
                                      std::pmr::string{"array_fill: a dimension cannot be negative", resource});
+            }
+            if (length > max_array_size) {
+                std::pmr::string message{"array size exceeds the maximum allowed (", resource};
+                message.append(std::to_string(max_array_size));
+                message.push_back(')');
+                return core::error_t(core::error_code_t::program_limit_exceeded, std::move(message));
             }
             list_builder_t builder(&output, row);
             for (int64_t element = 0; element < length; element++) {
@@ -325,21 +347,22 @@ namespace {
     core::error_t vector_array_remove(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         auto* resource = ctx.exec_context().resource();
         const auto& arrays = inputs.data[0];
+        // one buffer for the call, grown only by a longer array
+        std::pmr::vector<uint64_t> kept(resource);
         for (uint64_t row = 0; row < inputs.size(); row++) {
             if (arrays.is_null(row)) {
                 output.set_null(row, true);
                 continue;
             }
             const auto cell = list_at(arrays, row);
-            indexing_vector_t kept(resource, cell.length);
-            uint64_t count = 0;
+            kept.clear();
             for (uint64_t element = 0; element < cell.length; element++) {
                 if (!cells_equal(*cell.elements, cell.offset + element, inputs.data[1], row)) {
-                    kept.set_index(count++, cell.offset + element);
+                    kept.push_back(cell.offset + element);
                 }
             }
             list_builder_t builder(&output, row);
-            builder.append_selected(*cell.elements, kept, count);
+            builder.append_selected(*cell.elements, indexing_vector_t(resource, kept.data()), kept.size());
             builder.finish();
         }
         return core::error_t::no_error();
@@ -369,47 +392,45 @@ namespace {
 
     // ---- order ------------------------------------------------------------------------------
 
-    // The subscripts of a cell's elements, rearranged by `arrange` and written to the row's result.
+    // The subscripts of a cell's elements, rearranged by `arrange` and written to the row's result; the first `kept`
+    // of them are kept. `order` is the caller's buffer for the whole call, grown only by a longer array.
     template<typename Arrange>
-    void rearrange(std::pmr::memory_resource* resource,
+    void rearrange(std::pmr::vector<uint64_t>& order,
                    const list_cell_t& cell,
                    vector_t& output,
                    uint64_t row,
                    uint64_t kept,
                    Arrange&& arrange) {
-        std::pmr::vector<uint64_t> order(resource);
-        order.reserve(cell.length);
+        order.clear();
         for (uint64_t element = 0; element < cell.length; element++) {
             order.push_back(cell.offset + element);
         }
         arrange(order);
-        indexing_vector_t rows(resource, kept);
-        for (uint64_t position = 0; position < kept; position++) {
-            rows.set_index(position, order[position]);
-        }
         list_builder_t builder(&output, row);
-        builder.append_selected(*cell.elements, rows, kept);
+        builder.append_selected(*cell.elements,
+                                indexing_vector_t(order.get_allocator().resource(), order.data()),
+                                kept);
         builder.finish();
     }
 
     // array_reverse(array)
     core::error_t vector_array_reverse(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
-        auto* resource = ctx.exec_context().resource();
+        std::pmr::vector<uint64_t> order(ctx.exec_context().resource());
         return for_each_strict(inputs, output, [&](uint64_t row) {
             const auto cell = list_at(inputs.data[0], row);
-            rearrange(resource, cell, output, row, cell.length, [](std::pmr::vector<uint64_t>& order) {
-                std::reverse(order.begin(), order.end());
+            rearrange(order, cell, output, row, cell.length, [](std::pmr::vector<uint64_t>& elements) {
+                std::reverse(elements.begin(), elements.end());
             });
         });
     }
 
     // array_shuffle(array)
     core::error_t vector_array_shuffle(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
-        auto* resource = ctx.exec_context().resource();
+        std::pmr::vector<uint64_t> order(ctx.exec_context().resource());
         return for_each_strict(inputs, output, [&](uint64_t row) {
             const auto cell = list_at(inputs.data[0], row);
-            rearrange(resource, cell, output, row, cell.length, [](std::pmr::vector<uint64_t>& order) {
-                std::shuffle(order.begin(), order.end(), random_engine());
+            rearrange(order, cell, output, row, cell.length, [](std::pmr::vector<uint64_t>& elements) {
+                std::shuffle(elements.begin(), elements.end(), random_engine());
             });
         });
     }
@@ -417,19 +438,21 @@ namespace {
     // array_sample(array, n): n elements chosen at random, in a random order.
     core::error_t vector_array_sample(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         auto* resource = ctx.exec_context().resource();
+        std::pmr::vector<uint64_t> order(resource);
         return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
             const auto cell = list_at(inputs.data[0], row);
             const auto wanted = bigint_at(inputs.data[1], row);
             if (wanted < 0 || static_cast<uint64_t>(wanted) > cell.length) {
                 return out_of_range(resource, "sample size", cell.length);
             }
-            rearrange(
-                resource,
-                cell,
-                output,
-                row,
-                static_cast<uint64_t>(wanted),
-                [](std::pmr::vector<uint64_t>& order) { std::shuffle(order.begin(), order.end(), random_engine()); });
+            rearrange(order,
+                      cell,
+                      output,
+                      row,
+                      static_cast<uint64_t>(wanted),
+                      [](std::pmr::vector<uint64_t>& elements) {
+                          std::shuffle(elements.begin(), elements.end(), random_engine());
+                      });
             return core::error_t::no_error();
         });
     }
@@ -437,14 +460,14 @@ namespace {
     // array_sort(array [, descending [, nulls_first]]): NULLs go first exactly when the order is descending, unless
     // nulls_first says otherwise.
     core::error_t vector_array_sort(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
-        auto* resource = ctx.exec_context().resource();
+        std::pmr::vector<uint64_t> order(ctx.exec_context().resource());
         return for_each_strict(inputs, output, [&](uint64_t row) {
             const auto cell = list_at(inputs.data[0], row);
             const bool descending = inputs.column_count() > 1 && inputs.data[1].data<bool>()[row];
             const bool nulls_first = inputs.column_count() > 2 ? inputs.data[2].data<bool>()[row] : descending;
             const auto& elements = *cell.elements;
-            rearrange(resource, cell, output, row, cell.length, [&](std::pmr::vector<uint64_t>& order) {
-                std::stable_sort(order.begin(), order.end(), [&](uint64_t left, uint64_t right) {
+            rearrange(order, cell, output, row, cell.length, [&](std::pmr::vector<uint64_t>& positions) {
+                std::stable_sort(positions.begin(), positions.end(), [&](uint64_t left, uint64_t right) {
                     const bool left_null = elements.is_null(left);
                     const bool right_null = elements.is_null(right);
                     if (left_null || right_null) {
@@ -537,6 +560,18 @@ namespace {
                                  std::pmr::string{"array_fill takes a value", resource});
         }
         return complex_logical_type::create_list(inputs.front());
+    }
+
+    // A list of the elements' type; an untyped NULL element gives none.
+    core::result_wrapper_t<fixed_t> list_of_elements(std::pmr::memory_resource* resource,
+                                                     const std::pmr::vector<fixed_t>& inputs) {
+        for (const auto& input : inputs) {
+            if (input.type() != logical_type::NA) {
+                return complex_logical_type::create_list(input);
+            }
+        }
+        return core::error_t(core::error_code_t::internal_error,
+                             std::pmr::string{"ARRAY[...] needs an element of a known type", resource});
     }
 
     struct array_function_t {
@@ -782,6 +817,28 @@ namespace components::compute {
             assert(!added.contains_error() && "unnest kernel must fit the declared slots and arity");
             r.add_builtin(std::move(fn));
         }
+    }
+
+    // WARNING: the uid must mirror the DEFAULT_FUNCTIONS entry array_construct (210). Internal: the transformer pins
+    // it for an ARRAY[...] with an element computed per row; the elements meet at one type, as PostgreSQL's do.
+    void register_array_construct(function_registry_t& r) {
+        auto* resource = r.resource();
+        function_doc doc{resource, "An array of its arguments", "ARRAY[element, ...] -> array", {"element"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      array_construct_name,
+                                                                      arity::var_args(1),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::immutable);
+        kernel_signature_t signature(
+            function_type_t::vector,
+            std::pmr::vector<parameter_type>({parameter_type::variable(0)}, resource),
+            std::pmr::vector<output_type>({output_type::computed(&list_of_elements)}, resource),
+            /*variadic=*/true);
+        [[maybe_unused]] const auto added =
+            fn->add_kernel(resource, vector_kernel{std::move(signature), vector_array_construct});
+        assert(!added.contains_error() && "array_construct kernel must fit its slot and arity");
+        r.add_builtin(std::move(fn));
     }
 
 } // namespace components::compute

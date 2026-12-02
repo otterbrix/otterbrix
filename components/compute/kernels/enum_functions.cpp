@@ -23,11 +23,8 @@ namespace {
     template<bool First>
     core::error_t vector_enum_end(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
         const auto& entries = entries_of(output.type());
+        assert(!entries.empty() && "CREATE TYPE refuses an enum without labels");
         for (uint64_t row = 0; row < inputs.size(); row++) {
-            if (entries.empty()) {
-                output.set_null(row, true);
-                continue;
-            }
             output.data<int32_t>()[row] = First ? entries.front().value : entries.back().value;
             output.set_null(row, false);
         }

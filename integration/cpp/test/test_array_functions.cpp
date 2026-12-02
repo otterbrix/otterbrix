@@ -170,4 +170,87 @@ TEST_CASE("integration::cpp::array_functions::columns") {
     CHECK(
         texts_of(session, "SELECT array_to_string(array_remove(v, CAST(id AS INTEGER)), ',') FROM db.t ORDER BY id;") ==
         std::vector<std::string>{"3,2", "<null>", "2,2"});
+    // each row's elements start where the previous row's end
+    CHECK(texts_of(session, "SELECT array_to_string(array_positions(v, 2), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"3", "<null>", "1,2"});
+    CHECK(texts_of(session, "SELECT array_to_string(array_reverse(v), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"2,1,3", "<null>", "2,2"});
+    CHECK(texts_of(session, "SELECT array_to_string(array_replace(v, 2, 9), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"3,1,9", "<null>", "9,9"});
+    CHECK(texts_of(session, "SELECT array_to_string(array_sort(array_shuffle(v)), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"1,2,3", "<null>", "2,2"});
+    CHECK(texts_of(session,
+                   "SELECT array_to_string(array_sort(array_sample(v, cardinality(v))), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"1,2,3", "<null>", "2,2"});
+    CHECK(texts_of(session, "SELECT array_to_string(trim_array(v, 1), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"3,1", "<null>", "2"});
+    CHECK(texts_of(session, "SELECT array_dims(v) FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"[1:3]", "<null>", "[1:2]"});
+    CHECK(texts_of(session, "SELECT array_to_string(array_fill(id, ARRAY[id]), ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"1", "2,2", "3,3,3"});
+}
+
+// ARRAY[...] with elements computed per row.
+TEST_CASE("integration::cpp::array_functions::constructor") {
+    auto instance = test_make_otterbrix(fresh_config("constructor"));
+    connection_t session(instance);
+    require_ok(session, "CREATE SCHEMA db;");
+    require_ok(session, "CREATE TABLE db.t (id BIGINT, n INTEGER);");
+    require_ok(session, "INSERT INTO db.t (id, n) VALUES (1, 10), (2, NULL), (3, 30);");
+
+    CHECK(texts_of(session, "SELECT array_to_string(ARRAY[id, id * 10], ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"1,10", "2,20", "3,30"});
+    CHECK(texts_of(session, "SELECT array_to_string(ARRAY[0, id], ',') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"0,1", "0,2", "0,3"});
+    // a NULL element is kept
+    CHECK(texts_of(session, "SELECT array_to_string(ARRAY[id, n], ',', 'NULL') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"1,10", "2,NULL", "3,30"});
+    CHECK(texts_of(session, "SELECT array_to_string(ARRAY[id, NULL], ',', 'NULL') FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"1,NULL", "2,NULL", "3,NULL"});
+    // INTEGER and BIGINT elements meet at BIGINT
+    CHECK(texts_of(session, "SELECT CAST(array_position(ARRAY[n, id], 3) AS TEXT) FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"<null>", "<null>", "2"});
+    CHECK(texts_of(session, "SELECT CAST(id AS TEXT) FROM db.t WHERE array_position(ARRAY[id, 5], 3) = 1;") ==
+          std::vector<std::string>{"3"});
+    CHECK(texts_of(session, "SELECT CAST(cardinality(ARRAY[ARRAY[id], ARRAY[id]]) AS TEXT) FROM db.t ORDER BY id;") ==
+          std::vector<std::string>{"2", "2", "2"});
+    CHECK(session.execute("SELECT array_construct(1, 2);")->is_error());
+
+    require_ok(session, "CREATE VIEW db.v AS SELECT id, ARRAY[id, n] AS pair FROM db.t;");
+    CHECK(texts_of(session, "SELECT array_to_string(pair, ',', 'NULL') FROM db.v ORDER BY id;") ==
+          std::vector<std::string>{"1,10", "2,NULL", "3,30"});
+}
+
+// Past one chunk: 2500 elements, 2500 rows.
+TEST_CASE("integration::cpp::array_functions::sizes") {
+    auto instance = test_make_otterbrix(fresh_config("sizes"));
+    connection_t session(instance);
+
+    CHECK(number_of(session, "cardinality(array_fill(7, ARRAY[2500]))") == "2500");
+    // array_positions over 2500 equal elements is 1 .. 2500
+    CHECK(number_of(session, "array_position(array_positions(array_fill(7, ARRAY[2500]), 7), 2500)") == "2500");
+    // unnest in FROM takes a literal only
+    std::string literal = "ARRAY[1";
+    for (int element = 2; element <= 2500; element++) {
+        literal += "," + std::to_string(element);
+    }
+    literal += "]";
+    const auto elements = texts_of(session, "SELECT CAST(x AS TEXT) FROM unnest(" + literal + ") AS u(x);");
+    REQUIRE(elements.size() == 2500);
+    for (size_t row = 0; row < elements.size(); row++) {
+        REQUIRE(elements[row] == std::to_string(row + 1));
+    }
+    CHECK(refused(session, "array_fill(1, ARRAY[134217728])"));
+
+    // three rows of 1501 elements: every row's own last element is found at 1501
+    require_ok(session, "CREATE SCHEMA db;");
+    require_ok(session, "CREATE TABLE db.t (id BIGINT);");
+    require_ok(session, "INSERT INTO db.t (id) VALUES (1), (2), (3);");
+    CHECK(texts_of(session,
+                   "SELECT CAST(array_position(array_append(array_fill(0, ARRAY[1500]), id), id) AS TEXT) "
+                   "FROM db.t ORDER BY id;") == std::vector<std::string>{"1501", "1501", "1501"});
+    CHECK(
+        texts_of(session,
+                 "SELECT CAST(array_position(array_reverse(array_append(array_fill(0, ARRAY[1500]), id)), id) AS TEXT) "
+                 "FROM db.t ORDER BY id;") == std::vector<std::string>{"1", "1", "1"});
 }

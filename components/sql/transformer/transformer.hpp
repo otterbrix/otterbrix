@@ -226,6 +226,9 @@ namespace components::sql::transform {
         core::result_wrapper_t<expressions::expression_ptr>
         lower_like(A_Expr* node, std::string_view op, const expression_context_t& context);
 
+        // [NOT] IN (list): any expression compared with every element
+        core::result_wrapper_t<expressions::expression_ptr> lower_in(A_Expr* node, const expression_context_t& context);
+
         // Handle T_A_Expr in SELECT target list (may contain aggregates)
         core::error_t transform_select_a_expr(A_Expr* node,
                                               const char* alias,

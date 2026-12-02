@@ -20,6 +20,9 @@ namespace components::logical_plan {
 
         const std::string& name() const noexcept;
         const function_qualified_name_t& full_name() const noexcept;
+        // The column the call answers in FROM: named by the alias's column list, else by the alias, else by the function
+        const std::string& column_name() const noexcept;
+        void set_column_name(std::string column_name) { column_name_ = std::move(column_name); }
         const std::pmr::vector<expressions::param_storage>& args() const noexcept;
         void add_function_uid(compute::function_uid uid);
         compute::function_uid function_uid() const;
@@ -34,6 +37,7 @@ namespace components::logical_plan {
         std::string to_string_impl() const override;
 
         function_qualified_name_t name_;
+        std::string column_name_;
         std::pmr::vector<expressions::param_storage> args_;
         std::pmr::vector<argument_cast_t> argument_casts_;
         compute::function_uid function_uid_{compute::invalid_function_uid};

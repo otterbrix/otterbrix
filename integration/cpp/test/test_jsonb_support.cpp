@@ -481,6 +481,16 @@ TEST_CASE("integration::cpp::test_jsonb_support::compare_two_navigations") {
         CHECK(ids(cur) == std::set<int64_t>{2, 3});
     }
 
+    SECTION("a navigation in an IN list compares with every element") {
+        auto cur = exec(d, "SELECT id FROM jp.t WHERE t #>> 'a.b' IN (10, 30);");
+        REQUIRE(cur->is_success());
+        CHECK(ids(cur) == std::set<int64_t>{1, 2});
+        auto others = exec(d, "SELECT id FROM jp.t WHERE t #>> 'a.b' NOT IN (10, 30);");
+        REQUIRE(others->is_success());
+        CHECK(ids(others) == std::set<int64_t>{3});
+        CHECK_FALSE(exec(d, "SELECT id FROM jp.t WHERE t #>> 'nokey' IN (10, 30);")->is_success());
+    }
+
     SECTION("a navigation naming no column is still a clean error, not a wrong answer") {
         CHECK_FALSE(exec(d, "SELECT id FROM jp.t WHERE t #>> 'a.b' = t #>> 'nokey';")->is_success());
     }
@@ -494,8 +504,7 @@ TEST_CASE("integration::cpp::test_jsonb_support::clean_rejections") {
 
     const char* rejected[] = {
         "CREATE INDEX ix ON jp.t (t #>> 'a.b');",
-        "SELECT id FROM jp.t WHERE t #>> 'a.b' IN (10, 30);",
-        "SELECT id FROM jp.t WHERE t #- 'a.b' = 1;",
+        "SELECT id FROM jp.t WHERE t #-'a.b' = 1;",
         "DELETE FROM jp.t WHERE id = 3 RETURNING t - 'x';",
         "SELECT t -> 'a' FROM jp.t UNION SELECT t -> 'nokey' FROM jp.t;",
         "SELECT t ->> $1 AS v FROM jp.t;",

@@ -112,93 +112,31 @@ namespace components::sql::transform {
             return chain;
         }
 
-        // Matches qualifier and DISTINCT flag too: ignoring either would bind `HAVING d.count(x)` or
-        // `HAVING count(DISTINCT x)` to a plain count(x).
-        const expressions::expression_i* find_call(const expressions::expression_i* expr,
-                                                   const function_qualified_name_t& name,
-                                                   const std::pmr::vector<expressions::param_storage>& args,
-                                                   bool args_comparable,
-                                                   bool distinct);
-
-        const expressions::expression_i* find_call_in(const expressions::param_storage& param,
-                                                      const function_qualified_name_t& name,
-                                                      const std::pmr::vector<expressions::param_storage>& args,
-                                                      bool args_comparable,
-                                                      bool distinct) {
-            if (!std::holds_alternative<expressions::expression_ptr>(param)) {
+        // The output column of `group` that answers `aggregate`, null when there is none. A column whose name another
+        // one shares does not count: HAVING reads it by that name.
+        const expressions::key_t* find_aggregate(const logical_plan::node_ptr& group,
+                                                 const expressions::aggregate_expression_ptr& aggregate,
+                                                 const vector::storage_parameters& parameters) {
+            const auto& call = aggregate->child();
+            const auto answers = [&](const expression_ptr& output) {
+                if (output->group() == expression_group::aggregate) {
+                    return expressions::same_computation(output, aggregate, parameters);
+                }
+                return output->group() == expression_group::function &&
+                       static_cast<const function_expression_t*>(output.get())->is_distinct() ==
+                           aggregate->is_distinct() &&
+                       expressions::same_computation(output, call, parameters);
+            };
+            const auto& outputs = group->expressions();
+            const auto found = std::find_if(outputs.begin(), outputs.end(), answers);
+            if (found == outputs.end() || (*found)->key().storage().empty()) {
                 return nullptr;
             }
-            const auto& nested = std::get<expressions::expression_ptr>(param);
-            return nested ? find_call(nested.get(), name, args, args_comparable, distinct) : nullptr;
-        }
-
-        const expressions::expression_i* find_call(const expressions::expression_i* expr,
-                                                   const function_qualified_name_t& name,
-                                                   const std::pmr::vector<expressions::param_storage>& args,
-                                                   bool args_comparable,
-                                                   bool distinct) {
-            if (expr == nullptr) {
-                return nullptr;
-            }
-            switch (expr->group()) {
-                case expression_group::aggregate: {
-                    const auto* agg = static_cast<const aggregate_expression_t*>(expr);
-                    if (agg->full_name() == name && agg->is_distinct() == distinct &&
-                        (!args_comparable || agg->params() == args)) {
-                        return expr;
-                    }
-                    for (const auto& param : agg->params()) {
-                        if (const auto* found = find_call_in(param, name, args, args_comparable, distinct)) {
-                            return found;
-                        }
-                    }
-                    return nullptr;
-                }
-                case expression_group::function: {
-                    const auto* call = static_cast<const function_expression_t*>(expr);
-                    if (call->full_name() == name && call->is_distinct() == distinct &&
-                        (!args_comparable || call->args() == args)) {
-                        return expr;
-                    }
-                    for (const auto& param : call->args()) {
-                        if (const auto* found = find_call_in(param, name, args, args_comparable, distinct)) {
-                            return found;
-                        }
-                    }
-                    return nullptr;
-                }
-                case expression_group::cast:
-                    return find_call_in(static_cast<const expressions::cast_expression_t*>(expr)->child(),
-                                        name,
-                                        args,
-                                        args_comparable,
-                                        distinct);
-                case expression_group::scalar: {
-                    for (const auto& param : static_cast<const scalar_expression_t*>(expr)->params()) {
-                        if (const auto* found = find_call_in(param, name, args, args_comparable, distinct)) {
-                            return found;
-                        }
-                    }
-                    return nullptr;
-                }
-                case expression_group::compare: {
-                    const auto* cmp = static_cast<const compare_expression_t*>(expr);
-                    if (const auto* found = find_call_in(cmp->left(), name, args, args_comparable, distinct)) {
-                        return found;
-                    }
-                    if (const auto* found = find_call_in(cmp->right(), name, args, args_comparable, distinct)) {
-                        return found;
-                    }
-                    for (const auto& child : cmp->children()) {
-                        if (const auto* found = find_call(child.get(), name, args, args_comparable, distinct)) {
-                            return found;
-                        }
-                    }
-                    return nullptr;
-                }
-                default:
-                    return nullptr;
-            }
+            const auto& key = (*found)->key();
+            const auto namesakes = std::count_if(outputs.begin(), outputs.end(), [&key](const expression_ptr& output) {
+                return output->key().storage() == key.storage();
+            });
+            return namesakes == 1 ? &key : nullptr;
         }
     } // namespace
 
@@ -347,6 +285,22 @@ namespace components::sql::transform {
             std::move(args));
         call->set_pins(std::pmr::vector<compute::function_pin_t>({{compute::like_match_uid, 0}}, resource_));
         return expression_ptr{call};
+    }
+
+    core::result_wrapper_t<expression_ptr> transformer::lower_in(A_Expr* node, const expression_context_t& context) {
+        const bool is_not_in = std::string_view(strVal(node->name->lst.front().data)) == "<>";
+        auto membership =
+            make_compare_union_expression(resource_, is_not_in ? compare_type::union_and : compare_type::union_or);
+        for (const auto& element : pg_ptr_cast<List>(node->rexpr)->lst) {
+            // Every comparison has a left side of its own: resolution rewrites an expression in place.
+            VALUE_OR_RETURN(auto left, transform_expression(node->lexpr, context));
+            VALUE_OR_RETURN(auto right, transform_expression(pg_ptr_cast<Node>(element.data), context));
+            membership->append_child(make_compare_expression(resource_,
+                                                             is_not_in ? compare_type::ne : compare_type::eq,
+                                                             std::move(left),
+                                                             std::move(right)));
+        }
+        return expression_ptr{membership};
     }
 
     core::result_wrapper_t<param_storage> transformer::transform_expression(Node* node,
@@ -557,6 +511,10 @@ namespace components::sql::transform {
                         return param_storage{expression_ptr{compare}};
                     }
                 }
+                if (sub->kind == AEXPR_IN) {
+                    VALUE_OR_RETURN(auto membership, lower_in(sub, context));
+                    return param_storage{std::move(membership)};
+                }
                 VALUE_OR_RETURN(auto predicate, transform_a_expr(sub, names, context.plan));
                 return param_storage{std::move(predicate)};
             }
@@ -586,14 +544,6 @@ namespace components::sql::transform {
                     call->set_distinct(func->agg_distinct);
                     return param_storage{expression_ptr{call}};
                 }
-                const bool args_comparable = std::none_of(args.begin(), args.end(), [](const param_storage& arg) {
-                    return std::holds_alternative<expressions::expression_ptr>(arg);
-                });
-                for (const auto& expr : context.group->expressions()) {
-                    if (const auto* found = find_call(expr.get(), called, args, args_comparable, func->agg_distinct)) {
-                        return found->key();
-                    }
-                }
                 std::string alias = "__having_" + called.function.t + "_" + std::to_string(aggregate_counter_++);
                 auto agg_expr = make_aggregate_over(make_function_expression(resource_, std::move(called)),
                                                     expressions::key_t{resource_, alias});
@@ -601,6 +551,10 @@ namespace components::sql::transform {
                     agg_expr->append_param(arg);
                 }
                 agg_expr->set_distinct(func->agg_distinct);
+                if (const auto* found =
+                        find_aggregate(context.group, agg_expr, context.plan->parameters->parameters())) {
+                    return *found;
+                }
                 context.group->append_expression(agg_expr);
                 return expressions::key_t{resource_, alias};
             }
@@ -1020,25 +974,7 @@ namespace components::sql::transform {
                 return expr;
             }
             case AEXPR_IN: {
-                if (nodeTag(node->lexpr) != T_ColumnRef && nodeTag(node->lexpr) != T_A_Indirection) {
-                    return core::error_t(
-                        core::error_code_t::sql_parse_error,
-                        std::pmr::string{"IN expression: left side must be a column reference", resource_});
-                }
-                VALUE_OR_RETURN(auto key_in, node_to_field(resource_, node->lexpr, names));
-
-                auto op_str = std::string(strVal(node->name->lst.front().data));
-                bool is_not_in = (op_str == "<>");
-                auto union_type = is_not_in ? compare_type::union_and : compare_type::union_or;
-                auto cmp_type = is_not_in ? compare_type::ne : compare_type::eq;
-
-                auto list_node = pg_ptr_cast<List>(node->rexpr);
-                auto union_expr = make_compare_union_expression(resource_, union_type);
-                for (const auto& elem : list_node->lst) {
-                    VALUE_OR_RETURN(auto param, add_param_value(pg_ptr_cast<Node>(elem.data), plan->parameters.get()));
-                    union_expr->append_child(make_compare_expression(resource_, cmp_type, key_in.field, param));
-                }
-                return union_expr;
+                return lower_in(node, expression_context_t{names, plan});
             }
             default:
                 return core::error_t(
@@ -1167,12 +1103,12 @@ namespace components::sql::transform {
                 break;
             case ALL_SUBLINK:
             case ANY_SUBLINK: {
-                if (nodeTag(node->testexpr) != T_ColumnRef && nodeTag(node->testexpr) != T_A_Indirection) {
+                if (nodeTag(node->testexpr) == T_RowExpr) {
                     return core::error_t(
-                        core::error_code_t::sql_parse_error,
-                        std::pmr::string{"IN expression: left side must be a column reference", resource_});
+                        core::error_code_t::unimplemented_yet,
+                        std::pmr::string{"a row compared with the rows of a sub-query is not supported", resource_});
                 }
-                VALUE_OR_RETURN(auto key, node_to_field(resource_, node->testexpr, names));
+                VALUE_OR_RETURN(auto probe, transform_expression(node->testexpr, expression_context_t{names, plan}));
                 auto op_str = std::string_view(strVal(node->operName->lst.back().data));
                 // An unmapped operator is rejected here, never silently treated as `=`.
                 auto inner = quantified_op(op_str);
@@ -1194,7 +1130,7 @@ namespace components::sql::transform {
                 plan->sub_query_results.push_back({&vector::compact_to_list_value, param_id});
                 plan->sub_queries.emplace_back(std::move(sub_node.value()));
                 auto ctype = node->subLinkType == ANY_SUBLINK ? compare_type::any : compare_type::all;
-                auto expr = make_compare_expression(resource_, ctype, key.field, param_id);
+                auto expr = make_compare_expression(resource_, ctype, std::move(probe), param_id);
                 expr->set_inner_op(inner.op);
                 if (inner.op == compare_type::regex) {
                     expr->set_regex_flags(plan->parameters->add_parameter(vector::make_scalar(resource_, inner.mode),
@@ -1570,15 +1506,11 @@ namespace components::sql::transform {
             auto when = pg_ptr_cast<CaseWhen>(arg.data);
 
             if (node->arg) {
-                // A blind pg_ptr_cast<ColumnRef> on any other node (e.g. SubLink) crashes; guard the tag first.
-                if (nodeTag(node->arg) != T_ColumnRef && nodeTag(node->arg) != T_A_Indirection) {
-                    return core::error_t(core::error_code_t::sql_parse_error,
-                                         std::pmr::string{"CASE operand must be a column reference", resource_});
-                }
-                VALUE_OR_RETURN(auto col_key, node_to_field(resource_, pg_ptr_cast<Node>(node->arg), names));
-                VALUE_OR_RETURN(auto param, add_param_value(pg_ptr_cast<Node>(when->expr), plan->parameters.get()));
-                auto cond = make_compare_expression(resource_, compare_type::eq, col_key.field, param);
-                expr->append_param(expression_ptr(cond));
+                // Every comparison has an operand of its own: resolution rewrites an expression in place.
+                VALUE_OR_RETURN(auto operand, resolve_select_operand(pg_ptr_cast<Node>(node->arg), names, plan, group));
+                VALUE_OR_RETURN(auto value, resolve_select_operand(pg_ptr_cast<Node>(when->expr), names, plan, group));
+                expr->append_param(expression_ptr{
+                    make_compare_expression(resource_, compare_type::eq, std::move(operand), std::move(value))});
             } else {
                 VALUE_OR_RETURN(auto condition, transform_predicate(pg_ptr_cast<Node>(when->expr), names, plan));
                 expr->append_param(std::move(condition));
@@ -1691,6 +1623,11 @@ namespace components::sql::transform {
                 expr->append_child(std::move(lhs));
                 VALUE_OR_RETURN(auto rhs, transform_having_expr(a_expr->rexpr, names, plan, group, group_keys));
                 expr->append_child(std::move(rhs));
+                return expr;
+            } else if (a_expr->kind == AEXPR_NOT && nodeTag(a_expr->rexpr) != T_SubLink) {
+                auto expr = make_compare_union_expression(resource_, compare_type::union_not);
+                VALUE_OR_RETURN(auto operand, transform_having_expr(a_expr->rexpr, names, plan, group, group_keys));
+                expr->append_child(std::move(operand));
                 return expr;
             }
         }

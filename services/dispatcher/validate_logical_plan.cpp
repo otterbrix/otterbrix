@@ -2713,6 +2713,15 @@ namespace services::dispatcher {
                             impl::group_output_t{reads_input ? column_path{*source, resource} : column_path{resource},
                                                  expr});
                     };
+                    auto shows_resolved = [&](const expression_ptr& expr) {
+                        auto type = expr->result_type();
+                        if (!expr->key().is_null()) {
+                            type.set_alias(expr->key().as_string());
+                        }
+                        result.emplace_back(type_from_t{node->result_alias(), std::move(type)});
+                        shows(expr, nullptr);
+                        key_schema.emplace_back(result.back());
+                    };
                     std::vector<size_t> post_agg_indices;
                     std::vector<size_t> agg_result_positions;
 
@@ -2799,6 +2808,8 @@ namespace services::dispatcher {
                                     shows(expr, nullptr);
                                     key_schema.emplace_back(entry);
                                 }
+                            } else if (scalar_expr->type() == scalar_type::coalesce) {
+                                shows_resolved(expr);
                             }
                         } else if (expr->group() == expression_group::aggregate) {
                             auto* agg_expr = reinterpret_cast<aggregate_expression_t*>(expr.get());
@@ -2826,14 +2837,10 @@ namespace services::dispatcher {
                                 shows(expr, nullptr);
                                 agg_result_positions.push_back(result.size() - 1);
                             }
-                        } else if (expr->group() == expression_group::function) {
-                            auto type = expr->result_type();
-                            if (!expr->key().is_null()) {
-                                type.set_alias(expr->key().as_string());
-                            }
-                            result.emplace_back(type_from_t{node->result_alias(), std::move(type)});
-                            shows(expr, nullptr);
-                            key_schema.emplace_back(result.back());
+                        } else if (expr->group() == expression_group::function ||
+                                   expr->group() == expression_group::compare ||
+                                   expr->group() == expression_group::cast) {
+                            shows_resolved(expr);
                         } else {
                             return core::error_t(core::error_code_t::unimplemented_yet,
                                                  std::pmr::string{"unrecognized state in validate_schema", resource});
@@ -3051,7 +3058,7 @@ namespace services::dispatcher {
                 }
                 function_node->set_argument_casts(std::move(argument_casts));
                 complex_logical_type out_type = fn_resolved.value().result;
-                out_type.set_alias(alias);
+                out_type.set_alias(function_node->column_name());
                 result.emplace_back(type_from_t{alias, std::move(out_type)});
                 break;
             }

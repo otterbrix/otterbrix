@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -29,56 +30,11 @@ using namespace components::vector;
 
 namespace {
 
-    // SQL semantics: start <= 0 is clamped to 1 (begin); start > length => empty.
-    inline std::string_view substring_from(std::string_view s, int64_t start_1based) {
-        const int64_t start_idx = start_1based <= 0 ? 0 : start_1based - 1;
-        if (static_cast<size_t>(start_idx) >= s.size()) {
-            return std::string_view{};
-        }
-        return s.substr(static_cast<size_t>(start_idx));
-    }
+    int64_t character_count(std::string_view text) noexcept;
 
-    // SUBSTRING(s, start[, len]): both 1-based; start out-of-range or len <= 0 => empty; clipped to bounds.
-    core::error_t vector_substring_2(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
-        const auto& strings = inputs.data[0];
-        const auto* source = strings.data<std::string_view>();
-        const auto* starts = inputs.data[1].data<int64_t>();
-        const bool all_valid = all_inputs_valid(inputs);
-        for (uint64_t row = 0; row < inputs.size(); row++) {
-            if (!all_valid && row_contains_null(inputs, row)) {
-                output.set_null(row, true);
-                continue;
-            }
-            output.set_value(row, substring_from(source[row], starts[row]));
-        }
-        return core::error_t::no_error();
-    }
+    core::error_t vector_substr(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output);
 
-    core::error_t vector_substring_3(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
-        const auto& strings = inputs.data[0];
-        const auto* source = strings.data<std::string_view>();
-        const auto* starts = inputs.data[1].data<int64_t>();
-        const auto* lengths = inputs.data[2].data<int64_t>();
-        const bool all_valid = all_inputs_valid(inputs);
-        for (uint64_t row = 0; row < inputs.size(); row++) {
-            if (!all_valid && row_contains_null(inputs, row)) {
-                output.set_null(row, true);
-                continue;
-            }
-            const auto requested = lengths[row];
-            if (requested <= 0) {
-                output.set_value(row, std::string_view{});
-                continue;
-            }
-            const auto tail = substring_from(source[row], starts[row]);
-            const auto take =
-                static_cast<size_t>(requested) < tail.size() ? static_cast<size_t>(requested) : tail.size();
-            output.set_value(row, tail.substr(0, take));
-        }
-        return core::error_t::no_error();
-    }
-
-    // LENGTH(s) returns byte length (BIGINT), not codepoint length.
+    // Characters, as char_length(), but a BIGINT.
     core::error_t vector_length(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
         const auto& strings = inputs.data.front();
         const auto* source = strings.data<std::string_view>();
@@ -89,7 +45,7 @@ namespace {
                 output.set_null(row, true);
                 continue;
             }
-            destination[row] = static_cast<int64_t>(source[row].size());
+            destination[row] = character_count(source[row]);
         }
         return core::error_t::no_error();
     }
@@ -521,7 +477,7 @@ namespace {
             function_type_t::vector,
             {parameter_type::exact(logical_type::TEXT), parameter_type::exact(logical_type::BIGINT)},
             {output_type::fixed(logical_type::TEXT)});
-        vector_kernel k2(std::move(sig2), vector_substring_2);
+        vector_kernel k2(std::move(sig2), vector_substr);
         // Bound, not (void)-cast, which is banned: add_kernel only refuses on a full slot
         // table or an arity mismatch, both compile-time constants at these registration sites, so
         // the assert states a file invariant rather than screening runtime input.
@@ -533,7 +489,7 @@ namespace {
                                  parameter_type::exact(logical_type::BIGINT),
                                  parameter_type::exact(logical_type::BIGINT)},
                                 {output_type::fixed(logical_type::TEXT)});
-        vector_kernel k3(std::move(sig3), vector_substring_3);
+        vector_kernel k3(std::move(sig3), vector_substr);
         [[maybe_unused]] const auto added_k3 = fn->add_kernel(resource, std::move(k3));
         assert(!added_k3.contains_error() && "string kernel must fit the declared slots and arity");
 
@@ -805,7 +761,18 @@ namespace {
 
     int64_t character_count(std::string_view text) noexcept {
         int64_t count = 0;
-        for (size_t at = 0; at < text.size(); at += character_length_at(text, at)) {
+        for (size_t at = 0; at < text.size();) {
+            uint64_t word = 0;
+            if (text.size() - at >= sizeof(word)) {
+                std::memcpy(&word, text.data() + at, sizeof(word));
+                // eight ASCII characters
+                if ((word & 0x8080808080808080U) == 0) {
+                    at += sizeof(word);
+                    count += static_cast<int64_t>(sizeof(word));
+                    continue;
+                }
+            }
+            at += character_length_at(text, at);
             ++count;
         }
         return count;

@@ -208,6 +208,16 @@ TEST_CASE("integration::cpp::string_functions::slice") {
     CHECK(text_of(session, "substr('abc', 2, 9000000000000000000)") == "bc");
     CHECK(refused(session, "substr('abc', 1, -1)"));
 
+    CHECK(text_of(session, "substring('aébc', 2, 2)") == "éb");
+    CHECK(text_of(session, "substring('éa', 2)") == "a");
+    CHECK(text_of(session, "substring('éa' FROM 1 FOR 1)") == "é");
+    CHECK(text_of(session, "substring('abc', -1, 3)") == "a");
+    CHECK(text_of(session, "substring('abc', 0)") == "abc");
+    CHECK(refused(session, "substring('abc', 1, -1)"));
+    CHECK(text_of(session, "CAST(length('éa') AS TEXT)") == "2");
+    // whole words of ASCII on either side of a multi-byte character
+    CHECK(text_of(session, "CAST(length('abcdefghéabcdefghijk') AS TEXT)") == "20");
+
     CHECK(text_of(session, "left('abcde', 2)") == "ab");
     CHECK(text_of(session, "left('abcde', -2)") == "abc");
     CHECK(text_of(session, "left('abcde', -9)") == "");

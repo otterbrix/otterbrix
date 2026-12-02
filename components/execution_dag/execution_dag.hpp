@@ -5,6 +5,7 @@
 #include <components/compute/kernel_executor.hpp>
 #include <components/execution_context/graph_execution_context.hpp>
 #include <components/operators/operator_code.hpp>
+#include <components/types/tri_bool.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <components/vector/operations/apply_quantified.hpp>
 #include <components/vector/storage_parameters.hpp>
@@ -49,6 +50,8 @@ namespace components::execution_dag {
         [[nodiscard]] virtual bool reduces() const noexcept { return false; }
         // Answers anew for every row, whatever its arguments
         [[nodiscard]] virtual bool is_volatile() const noexcept { return false; }
+        // Answers a value per row of its constraint, even over constant inputs
+        [[nodiscard]] virtual bool follows_constraint() const noexcept { return false; }
 
         const slot_list_t& input_indices() const noexcept { return input_indices_; }
         const slot_list_t& output_indices() const noexcept { return output_indices_; }
@@ -62,8 +65,11 @@ namespace components::execution_dag {
         const vector::vector_t& input(size_t n) const;
         vector::vector_t& output(size_t n) const;
 
-        // One bool per row. Null when unconstrained.
-        [[nodiscard]] const bool* active_rows() const;
+        // One bool per row of the run in progress, at least one of them set. Null when every row is active.
+        [[nodiscard]] const bool* active_rows() const noexcept { return active_rows_; }
+
+        // Stands in for process() when the constraint marks no row at all.
+        virtual void process_inactive(uint64_t) {}
 
         uint64_t input_size(size_t input_index) const;
         void set_output_size(size_t output_index, uint64_t rows) const;
@@ -77,6 +83,7 @@ namespace components::execution_dag {
         slot_list_t input_indices_;
         slot_list_t output_indices_;
         slot_id_t constraint_slot_{invalid_slot};
+        const bool* active_rows_{nullptr};
 
     private:
         void set_storage(execution_storage_t* storage, uint64_t* sizes) noexcept {
@@ -86,6 +93,7 @@ namespace components::execution_dag {
         // repoint input slot
         void set_input(size_t position, slot_id_t slot);
         void set_constraint(slot_id_t mask) noexcept { constraint_slot_ = mask; }
+        void set_active_rows(const bool* active_rows) noexcept { active_rows_ = active_rows; }
 
         // only parameter_node_t actually needs it, but it is convenient to have
         virtual void set_parameters(const storage_parameters*) noexcept {}
@@ -221,8 +229,12 @@ namespace components::execution_dag {
 
         core::error_t process(const graph_execution_context& context, uint64_t count) override;
 
+        // The masks of a nested CASE are narrower than the mask it stands under.
+        [[nodiscard]] bool follows_constraint() const noexcept override { return true; }
+
     private:
         [[nodiscard]] core::error_t validate() const override;
+        void process_inactive(uint64_t count) override;
     };
 
     // [N] values + [N] masks -> [1] output. Takes each row from the arm whose mask is set; a row no
@@ -278,6 +290,18 @@ namespace components::execution_dag {
         core::parameter_id_t id_;
         const storage_parameters* parameters_{nullptr};
         bool placed_{false};
+    };
+
+    // [0] inputs, [1] BOOLEAN output
+    // TRUE, FALSE or UNKNOWN for every row
+    class constant_node_t final : public execution_node_t {
+    public:
+        constant_node_t(std::pmr::memory_resource* resource, types::tri_bool_t value, slot_id_t output);
+
+        core::error_t process(const graph_execution_context& context, uint64_t count) override;
+
+    private:
+        types::tri_bool_t value_;
     };
 
     // [2] inputs (probe, set), or [3] (probe, set, mode) for a match, [1] BOOLEAN output
@@ -339,6 +363,7 @@ namespace components::execution_dag {
         node_id_t add_operator(operators::operator_code op, slot_id_t operand);
         node_id_t add_function(compute::function_ptr function, const slot_list_t& inputs, size_t output_count);
         node_id_t add_parameter(core::parameter_id_t id);
+        node_id_t add_constant(types::tri_bool_t value);
         // `probe <op> ANY|ALL (set)`; op is a comparison, and the set's element type is the probe's.
         node_id_t add_membership(operators::operator_code op,
                                  vector::operations::quantifier kind,

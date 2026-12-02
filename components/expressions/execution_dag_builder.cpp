@@ -1,5 +1,7 @@
 #include "execution_dag_builder.hpp"
 
+#include <algorithm>
+
 namespace components::expressions {
 
     namespace {
@@ -19,7 +21,8 @@ namespace components::expressions {
                       const std::pmr::vector<complex_logical_type>& input_types)
                 : graph_(graph)
                 , parameters_(parameters)
-                , input_types_(input_types) {}
+                , input_types_(input_types)
+                , aggregated_(graph->resource()) {}
 
             core::result_wrapper_t<slot_id_t> slot_of(const scalar_expression_t* expression);
             core::result_wrapper_t<slot_id_t> slot_of_expression(const expression_i* expression);
@@ -38,10 +41,23 @@ namespace components::expressions {
             core::result_wrapper_t<slot_id_t>
             match_slot(const compare_expression_t* expression, slot_id_t subject, slot_id_t pattern);
             std::pmr::memory_resource* resource() const noexcept { return graph_->resource(); }
+            bool is_aggregated(node_id_t node) const noexcept {
+                return std::any_of(aggregated_.begin(), aggregated_.end(), [node](const node_range_t& range) {
+                    return node >= range.begin && node < range.end;
+                });
+            }
+
+            // [begin, end)
+            struct node_range_t {
+                size_t begin;
+                size_t end;
+            };
 
             execution_dag_t* graph_;
             const vector::storage_parameters& parameters_;
             const std::pmr::vector<complex_logical_type>& input_types_;
+            // The nodes of every aggregate, its arguments' included.
+            std::pmr::vector<node_range_t> aggregated_;
         };
 
         core::result_wrapper_t<slot_id_t> builder_t::slot_of_expression(const expression_i* expression) {
@@ -208,7 +224,11 @@ namespace components::expressions {
                     return slot;
                 }
                 for (size_t node = first; node < graph_->node_count(); node++) {
-                    graph_->set_constraint(execution_dag::node_id_t{node}, mask);
+                    const execution_dag::node_id_t id{node};
+                    // A nested CASE has its own masks, and an aggregate folds its rows whatever arm it stands in.
+                    if (graph_->node_at(id).constraint_slot() == execution_dag::invalid_slot && !is_aggregated(id)) {
+                        graph_->set_constraint(id, mask);
+                    }
                 }
                 return slot;
             };
@@ -320,6 +340,15 @@ namespace components::expressions {
                 }
                 return match_slot(expression, subject.value(), pattern.value());
             }
+            if (expression->type() == compare_type::all_true) {
+                return graph_->output_slot(graph_->add_constant(types::tri_bool_t::yes));
+            }
+            if (expression->type() == compare_type::all_false) {
+                return graph_->output_slot(graph_->add_constant(types::tri_bool_t::no));
+            }
+            if (expression->type() == compare_type::all_unknown) {
+                return graph_->output_slot(graph_->add_constant(types::tri_bool_t::unknown));
+            }
             const auto code = to_operator_code(expression->type());
             if (code == operators::operator_code::invalid) {
                 return core::error_t(
@@ -396,6 +425,7 @@ namespace components::expressions {
                     core::error_code_t::internal_error,
                     std::pmr::string{"execution graph builder: aggregate was not stamped by validation", resource()});
             }
+            const size_t first = graph_->node_count();
             execution_dag::slot_list_t inputs(resource());
             inputs.reserve(expression->params().size());
             for (const auto& argument : expression->params()) {
@@ -406,6 +436,7 @@ namespace components::expressions {
                 inputs.push_back(slot.value());
             }
             auto node = graph_->add_aggregate(function->get_copy(resource()), inputs, expression->is_distinct());
+            aggregated_.push_back(node_range_t{first, graph_->node_count()});
             graph_->set_slot_type(graph_->output_slot(node), expression->result_type());
             return graph_->output_slot(node);
         }

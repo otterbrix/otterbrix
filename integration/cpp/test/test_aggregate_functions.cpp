@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -146,6 +147,23 @@ TEST_CASE("integration::cpp::aggregate_functions::general") {
             CHECK(session.execute(sql)->is_error());
         }
     }
+}
+
+TEST_CASE("integration::cpp::aggregate_functions::intervals") {
+    auto instance = test_make_otterbrix(fresh_config("intervals"));
+    connection_t session(instance);
+    run(session, "CREATE SCHEMA d;");
+    run(session, "CREATE TABLE d.t (g TEXT, v INTERVAL);");
+    run(session,
+        "INSERT INTO d.t VALUES ('a', '2 days'), ('a', '30 hours'), ('a', NULL), ('b', '1 month'), ('c', NULL);");
+
+    auto cursor = run(session, "SELECT g, min(v), max(v) FROM d.t GROUP BY g ORDER BY g;");
+    REQUIRE(cursor->size() == 3);
+    CHECK(cell<core::date::interval_t>(cursor, 1, 0).time == std::chrono::hours{30});
+    CHECK(cell<core::date::interval_t>(cursor, 2, 0).day.count() == 2);
+    CHECK(cell<core::date::interval_t>(cursor, 1, 1).month.count() == 1);
+    CHECK(null_cell(cursor, 1, 2));
+    CHECK(null_cell(cursor, 2, 2));
 }
 
 TEST_CASE("integration::cpp::aggregate_functions::collecting") {

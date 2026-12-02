@@ -10,6 +10,7 @@
 #include <components/expressions/sort_expression.hpp>
 #include <components/logical_plan/node_aggregate.hpp>
 #include <components/logical_plan/node_cte_scan.hpp>
+#include <components/logical_plan/node_function.hpp>
 #include <components/logical_plan/node_group.hpp>
 #include <components/logical_plan/node_having.hpp>
 #include <components/logical_plan/node_join.hpp>
@@ -237,6 +238,16 @@ namespace components::sql::transform {
                                           : transform_function(*func, names, plan->parameters.get()));
                 if (element && !slot_alias.empty()) {
                     element->set_result_alias(slot_alias);
+                }
+                if (element && func->alias && func->alias->colnames) {
+                    const auto& column_names = func->alias->colnames->lst;
+                    if (column_names.size() != 1) {
+                        return core::error_t(
+                            core::error_code_t::sql_parse_error,
+                            std::pmr::string{"column names count has to equal actual column count", resource_});
+                    }
+                    static_cast<logical_plan::node_function_t*>(element.get())
+                        ->set_column_name(strVal(column_names.front().data));
                 }
                 return element;
             }

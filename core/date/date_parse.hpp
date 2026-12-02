@@ -89,7 +89,7 @@ namespace core::date {
             return seconds_i32{sign_ch == '+' ? secs : -secs};
         }
 
-        // Parse 'HH:MM:SS[.ffffff]' into microseconds from midnight.
+        // Parse 'HH:MM[:SS[.ffffff]]' into microseconds from midnight; only a blank or a zone may follow 'HH:MM'.
         inline std::optional<microseconds> parse_time_us(std::string_view s, size_t& pos) {
             int hh = 0, mm = 0, ss = 0;
             if (!parse_1or2(s, pos, hh))
@@ -98,6 +98,9 @@ namespace core::date {
                 return std::nullopt;
             if (!parse_1or2(s, pos, mm))
                 return std::nullopt;
+            if (pos == s.size() || s[pos] == '+' || s[pos] == '-' || s[pos] == 'Z' || s[pos] == ' ') {
+                return microseconds{(int64_t(hh) * 60 + int64_t(mm)) * 60'000'000};
+            }
             if (!expect(s, pos, ':'))
                 return std::nullopt;
             if (!parse_1or2(s, pos, ss))

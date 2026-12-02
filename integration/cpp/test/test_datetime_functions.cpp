@@ -354,6 +354,11 @@ TEST_CASE("integration::cpp::datetime_functions::construction") {
     CHECK(holds(session, "make_date(2024, 2, 29) = '2024-02-29'::date"));
     CHECK(value_of<core::date::date_t>(session, "make_date(-1, 1, 1)").value.count() ==
           value_of<core::date::date_t>(session, "make_date(1, 1, 1)").value.count() - 366);
+    CHECK(holds(session, "make_time(8, 15, 0) = '08:15'::time"));
+    CHECK(holds(session, "make_timestamp(2013, 7, 15, 8, 15, 0) = '2013-07-15 08:15'::timestamp"));
+    CHECK(holds(session, "'2013-07-15 08:15+02'::timestamptz = '2013-07-15 06:15:00+00'::timestamptz"));
+    CHECK(session.execute("SELECT '08:15x'::time;")->is_error());
+    CHECK(session.execute("SELECT '08:'::time;")->is_error());
     CHECK(holds(session, "make_time(8, 15, 23.5) = '08:15:23.5'::time"));
     CHECK(value_of<core::date::time_t>(session, "make_time(24, 0, 0)").value.count() == 24 * hour_us);
     CHECK(holds(session, "make_timestamp(2013, 7, 15, 8, 15, 23.5) = '2013-07-15 08:15:23.5'::timestamp"));

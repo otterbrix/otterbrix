@@ -20,6 +20,13 @@ namespace components::logical_plan {
 
     const function_qualified_name_t& node_function_t::full_name() const noexcept { return name_; }
 
+    const std::string& node_function_t::column_name() const noexcept {
+        if (!column_name_.empty()) {
+            return column_name_;
+        }
+        return result_alias().empty() ? name() : result_alias();
+    }
+
     const std::pmr::vector<expressions::param_storage>& node_function_t::args() const noexcept { return args_; }
 
     void node_function_t::add_function_uid(compute::function_uid uid) { function_uid_ = uid; }

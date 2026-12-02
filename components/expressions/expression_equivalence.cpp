@@ -24,7 +24,10 @@ namespace components::expressions {
             if (lhs == rhs) {
                 return true;
             }
-            return parameters.type(lhs) == parameters.type(rhs) &&
+            // Only a literal has its value already: two others may look alike now and differ when they run.
+            return parameters.kind(lhs) == vector::parameter_kind::literal &&
+                   parameters.kind(rhs) == vector::parameter_kind::literal &&
+                   parameters.type(lhs) == parameters.type(rhs) &&
                    vector::cells_equal(parameters.at(lhs), 0, parameters.at(rhs), 0);
         }
 

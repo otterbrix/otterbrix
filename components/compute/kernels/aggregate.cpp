@@ -1106,7 +1106,8 @@ namespace {
             if (accumulator.last_size == accumulator.last_capacity) {
                 accumulator.last_capacity = accumulator.parts.empty()
                                                 ? list_state_t::first_capacity
-                                                : std::min(accumulator.last_capacity * 2, DEFAULT_VECTOR_CAPACITY);
+                                                : std::min<uint64_t>(accumulator.last_capacity * 2,
+                                                                     DEFAULT_VECTOR_CAPACITY);
                 accumulator.parts.emplace_back(accumulator.parts.get_allocator().resource(),
                                                column.type(),
                                                accumulator.last_capacity);
@@ -1133,7 +1134,7 @@ namespace {
             for (size_t part = 0; part < accumulator.parts.size(); part++) {
                 const bool last = part + 1 == accumulator.parts.size();
                 elements->append(accumulator.parts[part], last ? accumulator.last_size : capacity);
-                capacity = std::min(capacity * 2, DEFAULT_VECTOR_CAPACITY);
+                capacity = std::min<uint64_t>(capacity * 2, DEFAULT_VECTOR_CAPACITY);
             }
             lists[row] = list_entry_t{offset, elements->size() - offset};
             output.set_null(row, false);

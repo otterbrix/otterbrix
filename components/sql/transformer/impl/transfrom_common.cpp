@@ -901,6 +901,21 @@ namespace components::sql::transform {
                 RETURN_IF_ERROR(append(node->rexpr));
                 return expr;
             }
+            case AEXPR_NULLIF: {
+                VALUE_OR_RETURN(auto left, transform_expression(node->lexpr, expression_context_t{names, plan}));
+                VALUE_OR_RETURN(auto right, transform_expression(node->rexpr, expression_context_t{names, plan}));
+                auto condition = make_compare_expression(resource_, compare_type::eq, left, right);
+                auto null_id = plan->parameters->add_parameter(
+                    vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA}),
+                    vector::parameter_kind::literal);
+                auto expr = make_scalar_expression(resource_,
+                                                   scalar_type::case_expr,
+                                                   expressions::key_t{resource_, "__nullif"});
+                expr->append_param(expression_ptr(condition));
+                expr->append_param(null_id);
+                expr->append_param(left);
+                return expr;
+            }
             case AEXPR_OP: {
                 if (nodeTag(node) == T_A_Indirection) {
                     return transform_a_indirection(pg_ptr_cast<A_Indirection>(node), names, plan);

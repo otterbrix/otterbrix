@@ -1,0 +1,137 @@
+#include "integration_fixture_path.hpp"
+#include "test_config.hpp"
+#include <catch2/catch_test_macros.hpp>
+#include <string>
+#include <vector>
+
+namespace {
+    using test_helpers::exec;
+    using test_helpers::ok;
+    using L = std::vector<std::string>;
+
+    template<typename D>
+    L col(D* d, const std::string& sql, uint64_t column = 0) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        INFO(sql);
+        REQUIRE(c->is_success());
+        L out;
+        for (uint64_t r = 0; r < c->size(); ++r) {
+            auto is_null = c->is_null(column, r);
+            REQUIRE_FALSE(is_null.has_error());
+            if (is_null.value()) {
+                out.push_back("NULL");
+            } else {
+                auto value = c->template get<int64_t>(column, r);
+                REQUIRE_FALSE(value.has_error());
+                out.push_back(std::to_string(value.value()));
+            }
+        }
+        return out;
+    }
+
+    template<typename D>
+    L text_col(D* d, const std::string& sql, uint64_t column = 0) {
+        auto c = exec(d, sql);
+        REQUIRE(c);
+        INFO(sql);
+        REQUIRE(c->is_success());
+        L out;
+        for (uint64_t r = 0; r < c->size(); ++r) {
+            auto is_null = c->is_null(column, r);
+            REQUIRE_FALSE(is_null.has_error());
+            if (is_null.value()) {
+                out.push_back("NULL");
+            } else {
+                auto value = c->template get<std::string_view>(column, r);
+                REQUIRE_FALSE(value.has_error());
+                out.push_back(std::string{value.value()});
+            }
+        }
+        return out;
+    }
+
+    template<typename D>
+    void seed(D* d) {
+        REQUIRE(ok(d, "CREATE SCHEMA m;"));
+        REQUIRE(ok(d, "CREATE TABLE m.t (id BIGINT, g BIGINT);"));
+        REQUIRE(ok(d, "INSERT INTO m.t (id, g) VALUES (1,1),(2,1),(3,2);"));
+    }
+} // namespace
+
+TEST_CASE("integration::cpp::window::row_number_partition") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/row_number_partition"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    CHECK(col(d, "SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM m.t ORDER BY id;", 2) ==
+          L{"1", "2", "1"});
+    CHECK(col(d, "SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t ORDER BY id;", 1) == L{"1", "2", "3"});
+    CHECK(col(d, "SELECT id, row_number() OVER () AS rn FROM m.t ORDER BY id;", 1) == L{"1", "2", "3"});
+}
+
+TEST_CASE("integration::cpp::window::filters_above_the_window") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/filters_above"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    CHECK(col(d, "SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+                 "WHERE rn <= 2 ORDER BY id;", 0) == L{"1", "2"});
+    CHECK(col(d, "SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+                 "WHERE id > 1 ORDER BY id;", 1) == L{"2", "3"});
+    CHECK(col(d, "SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY id) AS rn FROM m.t) s;") == L{"3"});
+    CHECK(col(d, "SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+                 "ORDER BY id LIMIT 2;") == L{"1", "2"});
+}
+
+TEST_CASE("integration::cpp::window::alias_and_duplicate_columns") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/alias_duplicate"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    REQUIRE(ok(d, "CREATE TABLE m.u (id BIGINT);"));
+    REQUIRE(ok(d, "INSERT INTO m.u (id) VALUES (1),(2);"));
+    CHECK(col(d, "SELECT * FROM (SELECT g, row_number() OVER (ORDER BY id DESC) AS id FROM m.t) s "
+                 "WHERE id = 1;", 0) == L{"2"});
+    auto duplicate = exec(d, "SELECT a.id, b.id, row_number() OVER (ORDER BY a.id) AS rn "
+                             "FROM m.t a JOIN m.u b ON a.id = b.id ORDER BY a.id;");
+    REQUIRE(duplicate);
+    REQUIRE(duplicate->is_success());
+    CHECK(duplicate->size() == 2);
+}
+
+TEST_CASE("integration::cpp::window::empty_and_order_keys") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/empty_order"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    REQUIRE(ok(d, "CREATE TABLE m.e (id BIGINT);"));
+    CHECK(col(d, "SELECT row_number() OVER (ORDER BY id) AS rn FROM m.e;").empty());
+    REQUIRE(ok(d, "CREATE TABLE m.n (id BIGINT, g BIGINT, x BIGINT);"));
+    REQUIRE(ok(d, "INSERT INTO m.n VALUES (1,1,2),(2,1,2),(3,2,NULL),(4,2,1);"));
+    CHECK(col(d, "SELECT id, row_number() OVER (PARTITION BY g ORDER BY x) AS rn FROM m.n ORDER BY id;", 1) ==
+          L{"1", "2", "2", "1"});
+}
+
+TEST_CASE("integration::cpp::window::nullif_used_by_the_metabase_shape") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/nullif"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    CHECK(col(d, "SELECT nullif(id, 1) FROM m.t ORDER BY id;") == L{"NULL", "2", "3"});
+    CHECK(text_col(d, "SELECT nullif('', '') FROM m.t LIMIT 1;") == L{"NULL"});
+}
+
+TEST_CASE("integration::cpp::window::refusals") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/refusals"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    auto group = exec(d, "SELECT g, row_number() OVER (ORDER BY g) FROM m.t GROUP BY g;");
+    REQUIRE(group);
+    CHECK_FALSE(group->is_success());
+    auto rank = exec(d, "SELECT rank() OVER (ORDER BY id) FROM m.t;");
+    REQUIRE(rank);
+    CHECK_FALSE(rank->is_success());
+    CHECK(rank->get_error().what.find("window function OVER is not supported yet") != std::string::npos);
+}

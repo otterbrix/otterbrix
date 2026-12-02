@@ -24,6 +24,8 @@ namespace components::operators {
                     return "Aggregate";
                 case operator_type::sort:
                     return "Sort";
+                case operator_type::window:
+                    return "WindowAgg";
                 case operator_type::match:
                     return "Filter";
                 case operator_type::having:

@@ -20,6 +20,7 @@
 #include <components/logical_plan/node_select.hpp>
 #include <components/logical_plan/node_sort.hpp>
 #include <components/logical_plan/node_union.hpp>
+#include <components/logical_plan/node_window.hpp>
 #include <components/sql/parser/pg_functions.h>
 #include <components/sql/transformer/transformer.hpp>
 #include <components/sql/transformer/utils.hpp>
@@ -810,6 +811,9 @@ namespace components::sql::transform {
 
         // Star expressions are skipped; an empty select_node means passthrough (SELECT *).
         bool has_non_star = false;
+        logical_plan::node_window_ptr window_node;
+        std::string window_output;
+        std::string window_alias;
         {
             for (auto target : node.targetList->lst) {
                 auto res = pg_ptr_cast<ResTarget>(target.data);
@@ -821,6 +825,70 @@ namespace components::sql::transform {
                 switch (nodeTag(res->val)) {
                     case T_FuncCall: {
                         auto func = pg_ptr_cast<FuncCall>(res->val);
+                        if (func->over) {
+                            auto* over = func->over;
+                            std::string function_name;
+                            if (func->funcname && !func->funcname->lst.empty() &&
+                                nodeTag(func->funcname->lst.back().data) == T_String) {
+                                function_name = strVal(func->funcname->lst.back().data);
+                            }
+                            if (over->refname) {
+                                return core::error_t(
+                                    core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"named windows are not supported yet", resource_});
+                            }
+                            if (function_name != "row_number" || (func->args && !func->args->lst.empty())) {
+                                return core::error_t(
+                                    core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"window function OVER is not supported yet: " + function_name +
+                                                         "(...) would have been computed as a plain aggregate",
+                                                     resource_});
+                            }
+                            if (window_node) {
+                                return core::error_t(
+                                    core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"more than one window function is not supported yet", resource_});
+                            }
+                            window_node = logical_plan::make_node_window(resource_);
+                            window_output = "__otx_row_number";
+                            window_node->set_result_alias(window_output);
+                            if (over->partitionClause) {
+                                for (auto item : over->partitionClause->lst) {
+                                    auto* sortby = pg_ptr_cast<SortBy>(item.data);
+                                    logical_plan::node_ptr key_scope = select_node;
+                                    VALUE_OR_RETURN(auto key,
+                                                    resolve_select_operand(pg_ptr_cast<Node>(sortby->node),
+                                                                           names,
+                                                                           plan,
+                                                                           key_scope));
+                                    window_node->append_partition(as_expression(std::move(key)));
+                                }
+                            }
+                            if (over->orderClause) {
+                                for (auto item : over->orderClause->lst) {
+                                    auto* sortby = pg_ptr_cast<SortBy>(item.data);
+                                    auto order = sortby->sortby_dir == SORTBY_DESC ? sort_order::desc : sort_order::asc;
+                                    logical_plan::node_ptr key_scope = select_node;
+                                    VALUE_OR_RETURN(auto key,
+                                                    resolve_select_operand(pg_ptr_cast<Node>(sortby->node),
+                                                                           names,
+                                                                           plan,
+                                                                           key_scope));
+                                    window_node->append_order(
+                                        make_sort_expression(resource_,
+                                                             key,
+                                                             order,
+                                                             map_sortby_nulls(sortby->sortby_nulls)));
+                                }
+                            }
+                            window_alias = res->name ? res->name : "row_number";
+                            auto output_key = expressions::key_t{resource_, window_alias};
+                            auto input_key = expressions::key_t{resource_, window_output};
+                            select_node->append_expression(
+                                make_scalar_expression(resource_, scalar_type::get_field, output_key, input_key));
+                            has_non_star = true;
+                            break;
+                        }
                         RETURN_IF_ERROR(refuse_dropped_call_decorations(resource_, *func));
 
                         VALUE_OR_RETURN(auto called, called_function(resource_, func->funcname));
@@ -1269,6 +1337,65 @@ namespace components::sql::transform {
             if (expr) {
                 agg->append_child(logical_plan::make_node_match(resource_, agg->target(), expr));
             }
+        }
+
+        if (window_node) {
+            if ((node.groupClause && !node.groupClause->lst.empty()) || node.havingClause ||
+                (node.distinctClause && !node.distinctClause->lst.empty())) {
+                return core::error_t(
+                    core::error_code_t::unimplemented_yet,
+                    std::pmr::string{"window functions with GROUP BY, HAVING or DISTINCT are not supported yet",
+                                     resource_});
+            }
+            auto outer = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
+            window_node->append_child(agg);
+            outer->append_child(window_node);
+            outer->append_child(select_node);
+            if (node.sortClause && !node.sortClause->lst.empty()) {
+                std::vector<expression_ptr> sort_exprs;
+                sort_exprs.reserve(node.sortClause->lst.size());
+                for (auto sort_it : node.sortClause->lst) {
+                    auto sortby = pg_ptr_cast<SortBy>(sort_it.data);
+                    const bool is_desc = sortby->sortby_dir == SORTBY_DESC;
+                    const auto order = is_desc ? sort_order::desc : sort_order::asc;
+                    const auto nulls = map_sortby_nulls(sortby->sortby_nulls);
+                    Node* sort_node = strip_unary_plus(sortby->node);
+                    if (!sort_node) {
+                        return core::error_t(core::error_code_t::sql_parse_error,
+                                             std::pmr::string{"ORDER BY operator is missing its operand", resource_});
+                    }
+                    if (nodeTag(sort_node) == T_A_Const && pg_ptr_cast<A_Const>(sort_node)->val.type == T_Integer) {
+                        VALUE_OR_RETURN(auto positional,
+                                        positional_sort_key(intVal(&pg_ptr_cast<A_Const>(sort_node)->val), order, nulls));
+                        sort_exprs.emplace_back(std::move(positional));
+                        continue;
+                    }
+                    if (nodeTag(sort_node) == T_ColumnRef) {
+                        auto* col_ref = pg_ptr_cast<ColumnRef>(sort_node);
+                        if (col_ref->fields->lst.size() == 1 &&
+                            nodeTag(col_ref->fields->lst.back().data) == T_String &&
+                            window_alias == strVal(col_ref->fields->lst.back().data)) {
+                            sort_exprs.emplace_back(make_sort_expression(resource_,
+                                                                         expressions::key_t{resource_, window_output},
+                                                                         order,
+                                                                         nulls));
+                            continue;
+                        }
+                    }
+                    logical_plan::node_ptr sort_scope = select_node;
+                    VALUE_OR_RETURN(auto operand, resolve_select_operand(sort_node, names, plan, sort_scope));
+                    if (!std::holds_alternative<expressions::key_t>(operand)) {
+                        operand = param_storage{as_expression(std::move(operand))};
+                    }
+                    sort_exprs.emplace_back(make_sort_expression(resource_, operand, order, nulls));
+                }
+                outer->append_child(logical_plan::make_node_sort(resource_, sort_exprs));
+            }
+            VALUE_OR_RETURN(auto limit_node, build_limit_node(node.limitCount, node.limitOffset, plan));
+            if (limit_node) {
+                outer->append_child(std::move(limit_node));
+            }
+            return outer;
         }
 
         bool has_group_by = node.groupClause && !node.groupClause->lst.empty();

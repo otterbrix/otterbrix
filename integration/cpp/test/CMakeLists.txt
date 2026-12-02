@@ -161,6 +161,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_computed_drop_complex_type.cpp
         test_multiple_primary_keys.cpp
         test_sql_features.cpp
+        test_window.cpp
         test_unique_constraint_operator.cpp
         test_lateral_join_type_mismatch.cpp
         test_index_scan_runtime_key.cpp

@@ -3407,14 +3407,19 @@ namespace services::dispatcher {
                     }
                     insert_node->set_column_bindings(std::move(bindings));
                     if (source_values == nullptr) {
-                        // INSERT ... SELECT: the source's declared output follows the target column, so an untyped
-                        // literal never reaches a backend as STRING_LITERAL. The insert still casts the row.
+                        // INSERT ... SELECT: only an untyped literal (or NULL) takes the target column's declared
+                        // type — otherwise a backend's type would be converted by conformance instead of the
+                        // insert's own cast. Every other source type stays as planned.
                         auto* source_child = node->children().front().get();
                         if (source_child->has_output_types()) {
                             auto source_types = source_child->output_types();
                             const auto& bound = insert_node->column_bindings();
                             const size_t width = std::min(source_types.size(), bound.size());
                             for (size_t i = 0; i < width; ++i) {
+                                const auto kind = source_types[i].type();
+                                if (kind != logical_type::STRING_LITERAL && kind != logical_type::NA) {
+                                    continue;
+                                }
                                 auto type = bound[i].target_type;
                                 type.set_alias(std::string(bound[i].target_name));
                                 source_types[i] = std::move(type);

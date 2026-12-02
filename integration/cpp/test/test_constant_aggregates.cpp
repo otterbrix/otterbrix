@@ -257,6 +257,9 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
     CHECK(boolean("SELECT has_schema_privilege('otterstax', 'public', 'usage');"));
     CHECK(boolean("SELECT has_table_privilege('otterstax', 'local.public.t', 'select');"));
     CHECK(boolean("SELECT has_any_column_privilege('otterstax', 'local.public.t', 'update');"));
+    CHECK(boolean("SELECT lower('ABC') LIKE 'a%';"));
+    CHECK(boolean("SELECT concat('a', 'b') LIKE 'ab%';"));
+    CHECK(boolean("SELECT (pg_get_expr(1, 1) LIKE '%nextval(%') IS NULL;"));
     auto null = exec(d, "SELECT pg_get_expr(1, 1) IS NULL;");
     REQUIRE(null);
     REQUIRE(null->is_success());

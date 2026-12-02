@@ -943,19 +943,8 @@ namespace components::sql::transform {
                             core::error_code_t::sql_parse_error,
                             std::pmr::string{"operator " + std::string(op_str) + " is missing its operand", resource_});
                     }
-                    column_ref_t key_left(resource_);
-                    if (nodeTag(node->lexpr) == T_ColumnRef) {
-                        VALUE_OR_RETURN(auto resolved,
-                                        columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(node->lexpr), names));
-                        key_left = std::move(resolved);
-                    } else if (nodeTag(node->lexpr) == T_A_Indirection) {
-                        VALUE_OR_RETURN(
-                            key_left,
-                            indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(node->lexpr), names));
-                    } else {
-                        return core::error_t(core::error_code_t::sql_parse_error,
-                                             std::pmr::string{"LIKE: left side must be a column reference", resource_});
-                    }
+                    VALUE_OR_RETURN(auto key_left,
+                                    transform_expression(node->lexpr, expression_context_t{names, plan}));
                     VALUE_OR_RETURN(auto raw_val, get_value(resource_, node->rexpr));
                     if (raw_val.is_null(0)) {
                         // Must not be wrapped in union_not, or match-nothing becomes match-everything.
@@ -970,7 +959,7 @@ namespace components::sql::transform {
 
                     // NOT [I]LIKE is the mode's negate bit rather than a union_not, so a NULL subject stays UNKNOWN.
                     std::pmr::vector<expressions::param_storage> args{resource_};
-                    args.emplace_back(key_left.field);
+                    args.emplace_back(std::move(key_left));
                     args.emplace_back(param_id);
                     args.emplace_back(
                         plan->parameters->add_parameter(vector::make_scalar(resource_, like_mode_of(op_str)),

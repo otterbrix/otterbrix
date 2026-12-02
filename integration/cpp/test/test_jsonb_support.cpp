@@ -488,7 +488,6 @@ TEST_CASE("integration::cpp::test_jsonb_support::clean_rejections") {
     const char* rejected[] = {
         "CREATE INDEX ix ON jp.t (t #>> 'a.b');",
         "SELECT id FROM jp.t WHERE t #>> 'a.b' IN (10, 30);",
-        "SELECT id FROM jp.t WHERE t ->> 'x' LIKE 'p%';",
         "SELECT id FROM jp.t WHERE t #- 'a.b' = 1;",
         "DELETE FROM jp.t WHERE id = 3 RETURNING t - 'x';",
         "SELECT t -> 'a' FROM jp.t UNION SELECT t -> 'nokey' FROM jp.t;",
@@ -507,6 +506,13 @@ TEST_CASE("integration::cpp::test_jsonb_support::clean_rejections") {
         auto cur = exec(d, sql);
         REQUIRE(cur);
         CHECK_FALSE(cur->is_success());
+    }
+
+    SECTION("LIKE on a JSON scalar answers PostgreSQL's exact rows") {
+        auto cur = exec(d, "SELECT id FROM jp.t WHERE t ->> 'x' LIKE 'p%';");
+        REQUIRE(cur);
+        REQUIRE(cur->is_success());
+        CHECK(ids(cur) == std::set<int64_t>{1});
     }
 
     REQUIRE(exec(d, "UPDATE jp.t SET x = t ->> 'x' WHERE id = 1;")->is_success());

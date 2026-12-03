@@ -21,13 +21,11 @@ namespace components::operators {
         push(pipeline::context_t* ctx, vector::data_chunk_t&& input, chunks_vector_t& out) override;
         [[nodiscard]] core::error_t finalize(pipeline::context_t* ctx, chunks_vector_t& out) override;
 
-        void reset_pipeline_state() noexcept override {
-            buffered_.clear();
-        }
+        void reset_pipeline_state() noexcept override { buffered_.clear(); }
 
     private:
         std::pmr::vector<std::pmr::vector<size_t>> partitions_;
-        components::operators::operator_sort_t orders_;
+        std::pmr::vector<sort_key_spec_t> orders_;
         std::pmr::vector<types::complex_logical_type> output_types_;
         chunks_vector_t buffered_;
     };

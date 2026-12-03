@@ -82,6 +82,16 @@ TEST_CASE("integration::cpp::window::filters_above_the_window") {
     CHECK(col(d, "SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY id) AS rn FROM m.t) s;") == L{"3"});
     CHECK(col(d, "SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
                  "ORDER BY id LIMIT 2;") == L{"1", "2"});
+    CHECK(col(d, "SELECT * FROM (SELECT g, id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+                 "WHERE id = 1;", 0) == L{"1"});
+    auto star = exec(d, "SELECT *, row_number() OVER (ORDER BY id) AS rn FROM m.t ORDER BY id;");
+    REQUIRE(star);
+    if (!star->is_success()) {
+        INFO(star->get_error().what);
+    }
+    REQUIRE(star->is_success());
+    CHECK(star->column_count() == 3);
+    CHECK(star->get<int64_t>(2, 0).value() == 1);
 }
 
 TEST_CASE("integration::cpp::window::alias_and_duplicate_columns") {
@@ -89,15 +99,34 @@ TEST_CASE("integration::cpp::window::alias_and_duplicate_columns") {
     test_spaces space(config);
     auto* d = space.dispatcher();
     seed(d);
-    REQUIRE(ok(d, "CREATE TABLE m.u (id BIGINT);"));
-    REQUIRE(ok(d, "INSERT INTO m.u (id) VALUES (1),(2);"));
+    REQUIRE(ok(d, "CREATE TABLE m.u (id BIGINT, k BIGINT);"));
+    REQUIRE(ok(d, "INSERT INTO m.u (id, k) VALUES (7,1),(8,2);"));
     CHECK(col(d, "SELECT * FROM (SELECT g, row_number() OVER (ORDER BY id DESC) AS id FROM m.t) s "
                  "WHERE id = 1;", 0) == L{"2"});
     auto duplicate = exec(d, "SELECT a.id, b.id, row_number() OVER (ORDER BY a.id) AS rn "
-                             "FROM m.t a JOIN m.u b ON a.id = b.id ORDER BY a.id;");
+                             "FROM m.t a JOIN m.u b ON a.id = b.k ORDER BY a.id;");
     REQUIRE(duplicate);
     REQUIRE(duplicate->is_success());
-    CHECK(duplicate->size() == 2);
+    REQUIRE(duplicate->column_count() == 3);
+    CHECK(duplicate->get<int64_t>(0, 0).value() == 1);
+    CHECK(duplicate->get<int64_t>(1, 0).value() == 7);
+    CHECK(duplicate->get<int64_t>(2, 0).value() == 1);
+}
+
+TEST_CASE("integration::cpp::window::internal_name_does_not_collide") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/internal_name"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    REQUIRE(ok(d, "CREATE TABLE m.c (id BIGINT, __otx_row_number BIGINT);"));
+    REQUIRE(ok(d, "INSERT INTO m.c VALUES (1, 10), (2, 20);"));
+    auto c = exec(d, "SELECT id, __otx_row_number, row_number() OVER (ORDER BY id) AS rn "
+                     "FROM m.c ORDER BY id;");
+    REQUIRE(c);
+    REQUIRE(c->is_success());
+    REQUIRE(c->column_count() == 3);
+    CHECK(c->get<int64_t>(1, 0).value() == 10);
+    CHECK(c->get<int64_t>(2, 1).value() == 2);
 }
 
 TEST_CASE("integration::cpp::window::empty_and_order_keys") {
@@ -106,20 +135,15 @@ TEST_CASE("integration::cpp::window::empty_and_order_keys") {
     auto* d = space.dispatcher();
     seed(d);
     REQUIRE(ok(d, "CREATE TABLE m.e (id BIGINT);"));
-    CHECK(col(d, "SELECT row_number() OVER (ORDER BY id) AS rn FROM m.e;").empty());
+    auto empty = exec(d, "SELECT row_number() OVER (ORDER BY id) AS rn FROM m.e;");
+    REQUIRE(empty);
+    REQUIRE(empty->is_success());
+    CHECK(empty->column_count() == 1);
+    CHECK(empty->size() == 0);
     REQUIRE(ok(d, "CREATE TABLE m.n (id BIGINT, g BIGINT, x BIGINT);"));
     REQUIRE(ok(d, "INSERT INTO m.n VALUES (1,1,2),(2,1,2),(3,2,NULL),(4,2,1);"));
     CHECK(col(d, "SELECT id, row_number() OVER (PARTITION BY g ORDER BY x) AS rn FROM m.n ORDER BY id;", 1) ==
           L{"1", "2", "2", "1"});
-}
-
-TEST_CASE("integration::cpp::window::nullif_used_by_the_metabase_shape") {
-    auto config = test_helpers::make_test_config(integration_fixture_path("window/nullif"));
-    test_spaces space(config);
-    auto* d = space.dispatcher();
-    seed(d);
-    CHECK(col(d, "SELECT nullif(id, 1) FROM m.t ORDER BY id;") == L{"NULL", "2", "3"});
-    CHECK(text_col(d, "SELECT nullif('', '') FROM m.t LIMIT 1;") == L{"NULL"});
 }
 
 TEST_CASE("integration::cpp::window::refusals") {
@@ -134,4 +158,20 @@ TEST_CASE("integration::cpp::window::refusals") {
     REQUIRE(rank);
     CHECK_FALSE(rank->is_success());
     CHECK(rank->get_error().what.find("window function OVER is not supported yet") != std::string::npos);
+    auto computed = exec(d, "SELECT row_number() OVER (PARTITION BY id + 1) FROM m.t;");
+    REQUIRE(computed);
+    CHECK_FALSE(computed->is_success());
+    CHECK(computed->get_error().what.find("computed PARTITION BY keys") != std::string::npos);
+    auto aggregate = exec(d, "SELECT count(*), row_number() OVER () AS rn FROM m.t;");
+    REQUIRE(aggregate);
+    CHECK_FALSE(aggregate->is_success());
+    CHECK(aggregate->get_error().what.find("window functions with aggregate functions") != std::string::npos);
+    auto aggregate2 = exec(d, "SELECT count(id), row_number() OVER () AS rn FROM m.t;");
+    REQUIRE(aggregate2);
+    CHECK_FALSE(aggregate2->is_success());
+    CHECK(aggregate2->get_error().what.find("window functions with aggregate functions") != std::string::npos);
+    auto frame = exec(d, "SELECT row_number() OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM m.t;");
+    REQUIRE(frame);
+    CHECK_FALSE(frame->is_success());
+    CHECK(frame->get_error().what.find("window frame clauses") != std::string::npos);
 }

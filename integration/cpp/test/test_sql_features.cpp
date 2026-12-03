@@ -818,6 +818,129 @@ TEST_CASE("integration::cpp::test_sql_features::regexp_like_n_flag_is_not_negati
     CHECK(cell.value());
 }
 
+// ~ ~* !~ !~* match as PostgreSQL's regular expressions: '.' takes a newline and case folds by character, which a
+// LIKE's byte-wise options would not.
+TEST_CASE("integration::cpp::test_sql_features::regex_match_operators") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("test_sql_features/regex_match_operators"));
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    REQUIRE(test_helpers::ok(dispatcher, "CREATE SCHEMA rdb;"));
+    REQUIRE(test_helpers::ok(dispatcher, "CREATE TABLE rdb.t (id bigint, s text);"));
+    REQUIRE(test_helpers::ok(dispatcher,
+                             "INSERT INTO rdb.t (id, s) VALUES (1, 'abc'), (2, 'ABC'), (3, E'a\\nc'), (4, NULL), "
+                             "(5, 'é'), (6, 'É');"));
+
+    auto ids_of = [&](const std::string& sql) {
+        INFO(sql);
+        auto cur = test_helpers::exec(dispatcher, sql);
+        INFO("error: " << (cur->is_error() ? cur->get_error().what : "none"));
+        REQUIRE(cur->is_success());
+        std::set<int64_t> ids;
+        for (uint64_t row = 0; row < cur->size(); ++row) {
+            auto cell = cur->get<int64_t>(0, row);
+            REQUIRE_FALSE(cell.has_error());
+            ids.insert(cell.value());
+        }
+        return ids;
+    };
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~ 'b';") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~ '^a.c$';") == std::set<int64_t>{1, 3});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~* 'b';") == std::set<int64_t>{1, 2});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~* 'é';") == std::set<int64_t>{5, 6});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s !~ 'b';") == std::set<int64_t>{2, 3, 5, 6});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s !~* 'b';") == std::set<int64_t>{3, 5, 6});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~ ANY (ARRAY['^A', 'é']);") == std::set<int64_t>{2, 5});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s !~ ALL (ARRAY['b', 'B']);") == std::set<int64_t>{3, 5, 6});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE coalesce(s ~ 'b', false);") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id, s FROM rdb.t GROUP BY id, s HAVING s ~ 'b';") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE ~id = -2;") == std::set<int64_t>{1});
+
+    auto cur = test_helpers::exec(dispatcher, "SELECT s ~ 'b' FROM rdb.t WHERE id = 1;");
+    INFO("error: " << (cur->is_error() ? cur->get_error().what : "none"));
+    REQUIRE(cur->is_success());
+    REQUIRE(cur->size() == 1);
+    auto cell = cur->get<bool>(0, 0);
+    REQUIRE_FALSE(cell.has_error());
+    CHECK(cell.value());
+
+    CHECK(test_helpers::exec(dispatcher, "SELECT id FROM rdb.t WHERE s ~ '(';")->is_error());
+}
+
+// A match's pattern is any text expression: a column, an operator over a literal, a bound $n.
+TEST_CASE("integration::cpp::test_sql_features::match_pattern_is_an_expression") {
+    auto config =
+        test_helpers::make_test_config(integration_fixture_path("test_sql_features/match_pattern_expression"));
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    REQUIRE(test_helpers::ok(dispatcher, "CREATE SCHEMA rdb;"));
+    REQUIRE(test_helpers::ok(dispatcher, "CREATE TABLE rdb.t (id bigint, s text, p text);"));
+    REQUIRE(
+        test_helpers::ok(dispatcher,
+                         "INSERT INTO rdb.t (id, s, p) VALUES (1, 'abc', 'a%'), (2, 'xyz', 'a%'), (3, 'xyz', 'x.z'), "
+                         "(4, 'abc', NULL);"));
+
+    using params_t = std::vector<std::pair<size_t, components::vector::vector_t>>;
+    auto ids_of = [&](const std::string& sql, const params_t& params) {
+        INFO(sql);
+        auto cur = dispatcher->execute_sql_with_params(otterbrix::session_id_t(), sql, params);
+        INFO("error: " << (cur->is_error() ? cur->get_error().what : "none"));
+        REQUIRE(cur->is_success());
+        std::set<int64_t> ids;
+        for (uint64_t row = 0; row < cur->size(); ++row) {
+            auto cell = cur->get<int64_t>(0, row);
+            REQUIRE_FALSE(cell.has_error());
+            ids.insert(cell.value());
+        }
+        return ids;
+    };
+    auto pattern = [&](std::string_view text) {
+        params_t params;
+        params.emplace_back(1, components::vector::make_scalar(dispatcher->resource(), text));
+        return params;
+    };
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE p;", {}) == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~ p;", {}) == std::set<int64_t>{3});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE 'a' || '%';", {}) == std::set<int64_t>{1, 4});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE (s LIKE NULL) IS NULL;", {}) == std::set<int64_t>{1, 2, 3, 4});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s NOT LIKE NULL;", {}).empty());
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE $1;", pattern("a%")) == std::set<int64_t>{1, 4});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s NOT LIKE $1;", pattern("a%")) == std::set<int64_t>{2, 3});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ILIKE $1;", pattern("A%")) == std::set<int64_t>{1, 4});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ~ $1;", pattern("^x")) == std::set<int64_t>{2, 3});
+}
+
+// LIKE's % and _ take a newline, as in PostgreSQL 18.
+TEST_CASE("integration::cpp::test_sql_features::like_across_a_newline") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("test_sql_features/like_newline"));
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    REQUIRE(test_helpers::ok(dispatcher, "CREATE SCHEMA rdb;"));
+    REQUIRE(test_helpers::ok(dispatcher, "CREATE TABLE rdb.t (id bigint, s text);"));
+    REQUIRE(test_helpers::ok(dispatcher, "INSERT INTO rdb.t (id, s) VALUES (1, E'a\\nb'), (2, 'xyz');"));
+
+    auto ids_of = [&](const std::string& sql) {
+        INFO(sql);
+        auto cur = test_helpers::exec(dispatcher, sql);
+        INFO("error: " << (cur->is_error() ? cur->get_error().what : "none"));
+        REQUIRE(cur->is_success());
+        std::set<int64_t> ids;
+        for (uint64_t row = 0; row < cur->size(); ++row) {
+            auto cell = cur->get<int64_t>(0, row);
+            REQUIRE_FALSE(cell.has_error());
+            ids.insert(cell.value());
+        }
+        return ids;
+    };
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE 'a%';") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE 'a_b';") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE '%b';") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE '%';") == std::set<int64_t>{1, 2});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s ILIKE 'A_B';") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s NOT LIKE 'a_b';") == std::set<int64_t>{2});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s LIKE ANY (ARRAY['a_b', 'q%']);") == std::set<int64_t>{1});
+    CHECK(ids_of("SELECT id FROM rdb.t WHERE s NOT LIKE ALL (ARRAY['%b', 'q%']);") == std::set<int64_t>{2});
+}
+
 // LIKE's match mode is an internal argument of an internal function: SQL reaches neither.
 TEST_CASE("integration::cpp::test_sql_features::like_match_mode_is_not_callable_from_sql") {
     auto config = test_helpers::make_test_config(integration_fixture_path("test_sql_features/like_match_internal"));

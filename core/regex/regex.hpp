@@ -29,6 +29,8 @@ namespace core {
         bool operator==(const regex_options_t&) const = default;
     };
 
+    inline constexpr regex_options_t postgres_regex_options{.dot_matches_newline = true, .postgres_escapes = true};
+
     // Compile-once wrapper over Google RE2. RE2 never throws: an invalid pattern is reported by
     // RE2::ok() at construction, which compile() surfaces as a core::error_t — so a bad user
     // pattern (`col regexp '('`) becomes a clean error instead of an uncaught exception.

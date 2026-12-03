@@ -161,15 +161,11 @@ namespace components::sql::transform {
             }
         }
 
-        // [NOT] [I]LIKE
-        bool is_like_operator(std::string_view op_str) {
-            return op_str == "~~" || op_str == "~~*" || op_str == "!~~" || op_str == "!~~*";
-        }
-
-        uint8_t like_mode_of(std::string_view op_str) {
-            return vector::operations::match_mode_of({.glob = true,
-                                                      .case_insensitive = op_str == "~~*" || op_str == "!~~*",
-                                                      .negate = op_str == "!~~" || op_str == "!~~*"});
+        // A match operator's spelling: `~~` is LIKE, a trailing `*` ignores case, a leading `!` negates
+        uint8_t match_mode_of_operator(std::string_view op_str) {
+            return vector::operations::match_mode_of({.glob = op_str.find("~~") != std::string_view::npos,
+                                                      .case_insensitive = op_str.back() == '*',
+                                                      .negate = op_str.front() == '!'});
         }
 
         // The comparison an ANY / ALL quantifies; a match carries its mode as well
@@ -179,8 +175,8 @@ namespace components::sql::transform {
         };
 
         quantified_op_t quantified_op(std::string_view op_str) {
-            if (is_like_operator(op_str)) {
-                return {compare_type::regex, like_mode_of(op_str)};
+            if (is_match_operator(op_str)) {
+                return {compare_type::regex, match_mode_of_operator(op_str)};
             }
             return {get_compare_type(op_str), 0};
         }
@@ -282,31 +278,23 @@ namespace components::sql::transform {
     }
 
     core::result_wrapper_t<expression_ptr>
-    transformer::lower_like(A_Expr* node, std::string_view op, const expression_context_t& context) {
+    transformer::lower_match(A_Expr* node, std::string_view op, const expression_context_t& context) {
         if (!node->lexpr || !node->rexpr) {
             return core::error_t(
                 core::error_code_t::sql_parse_error,
                 std::pmr::string{"operator " + std::string(op) + " is missing its operand", resource_});
         }
+        // Both sides resolve against like_match's TEXT parameters: a literal converts, an untyped $n becomes text.
         VALUE_OR_RETURN(auto subject, transform_expression(node->lexpr, context));
-        VALUE_OR_RETURN(auto raw_val, get_value(resource_, node->rexpr));
-        if (raw_val.is_null(0)) {
-            // Must not be wrapped in union_not, or match-nothing becomes match-everything.
-            return make_compare_expression(resource_, compare_type::all_false);
-        }
-        if (!types::is_string(raw_val.type().type())) {
-            return core::error_t(core::error_code_t::sql_parse_error,
-                                 std::pmr::string{"LIKE: right side must be a string", resource_});
-        }
-        auto* params = context.plan->parameters.get();
-        auto param_id = params->add_parameter(std::move(raw_val), vector::parameter_kind::literal);
+        VALUE_OR_RETURN(auto pattern, transform_expression(node->rexpr, context));
 
-        // NOT [I]LIKE is the mode's negate bit rather than a union_not, so a NULL subject stays UNKNOWN.
+        // A negated match is the mode's negate bit rather than a union_not, so a NULL subject stays UNKNOWN.
         std::pmr::vector<expressions::param_storage> args{resource_};
         args.emplace_back(std::move(subject));
-        args.emplace_back(param_id);
+        args.emplace_back(std::move(pattern));
         args.emplace_back(
-            params->add_parameter(vector::make_scalar(resource_, like_mode_of(op)), vector::parameter_kind::literal));
+            context.plan->parameters->add_parameter(vector::make_scalar(resource_, match_mode_of_operator(op)),
+                                                    vector::parameter_kind::literal));
         auto call = make_function_expression(
             resource_,
             function_qualified_name_t{core::function_name_t{std::string{compute::like_match_name}}},
@@ -511,6 +499,10 @@ namespace components::sql::transform {
                         VALUE_OR_RETURN(auto key, resolve_jsonb_scalar_key(sub, names));
                         return key;
                     }
+                    if (is_match_expression(sub, sub_op)) {
+                        VALUE_OR_RETURN(auto call, lower_match(sub, sub_op, context));
+                        return param_storage{std::move(call)};
+                    }
                     if (is_arithmetic_operator(sub_op)) {
                         auto stype = get_arithmetic_scalar_type(sub_op);
                         if (stype == scalar_type::invalid) {
@@ -536,10 +528,6 @@ namespace components::sql::transform {
                     }
                     if (auto function = operator_function(sub_op); !function.name.empty()) {
                         VALUE_OR_RETURN(auto call, lower_operator_function(sub, sub_op, function, context));
-                        return param_storage{std::move(call)};
-                    }
-                    if (is_like_operator(sub_op)) {
-                        VALUE_OR_RETURN(auto call, lower_like(sub, sub_op, context));
                         return param_storage{std::move(call)};
                     }
                     if (auto compare_op = get_compare_type(sub_op);
@@ -919,14 +907,14 @@ namespace components::sql::transform {
                 }
                 auto op_str = std::string_view(strVal(node->name->lst.back().data));
 
-                if (is_arithmetic_operator(op_str)) {
-                    return transform_a_expr_arithmetic(node, names, plan);
+                if (is_match_expression(node, op_str)) {
+                    expression_context_t operand_context{names, plan};
+                    operand_context.cast_annotates_key = true;
+                    return lower_match(node, op_str, operand_context);
                 }
 
-                if (is_like_operator(op_str)) {
-                    expression_context_t subject_context{names, plan};
-                    subject_context.cast_annotates_key = true;
-                    return lower_like(node, op_str, subject_context);
+                if (is_arithmetic_operator(op_str)) {
+                    return transform_a_expr_arithmetic(node, names, plan);
                 }
 
                 if (op_str == "?" || op_str == "?|" || op_str == "?&") {
@@ -1262,11 +1250,13 @@ namespace components::sql::transform {
                 args.emplace_back(std::move(array));
             } else if (nodeTag(arg.data) == T_A_Expr) {
                 auto sub = pg_ptr_cast<A_Expr>(arg.data);
-                if (sub->kind == AEXPR_OP && is_arithmetic_operator(strVal(sub->name->lst.front().data))) {
+                const auto sub_op =
+                    sub->kind == AEXPR_OP ? std::string_view(strVal(sub->name->lst.front().data)) : std::string_view{};
+                if (sub->kind == AEXPR_OP && !is_match_expression(sub, sub_op) && is_arithmetic_operator(sub_op)) {
                     VALUE_OR_RETURN(auto arith, transform_a_expr_arithmetic(sub, names, plan));
                     args.emplace_back(std::move(arith));
                 } else if (sub->kind == AEXPR_OP &&
-                           !operator_function(strVal(sub->name->lst.front().data)).name.empty()) {
+                           (is_match_expression(sub, sub_op) || !operator_function(sub_op).name.empty())) {
                     VALUE_OR_RETURN(auto call,
                                     transform_expression(pg_ptr_cast<Node>(sub), expression_context_t{names, plan}));
                     args.emplace_back(std::move(call));
@@ -1665,8 +1655,8 @@ namespace components::sql::transform {
             auto a_expr = pg_ptr_cast<A_Expr>(node);
             if (a_expr->kind == AEXPR_OP) {
                 auto op_str = std::string_view(strVal(a_expr->name->lst.back().data));
-                if (is_like_operator(op_str)) {
-                    return lower_like(
+                if (is_match_expression(a_expr, op_str)) {
+                    return lower_match(
                         a_expr,
                         op_str,
                         expression_context_t{names, plan, expression_placement_t::bind, group, group_keys});

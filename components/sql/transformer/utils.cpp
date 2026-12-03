@@ -388,6 +388,15 @@ namespace components::sql::transform {
 
     bool jsonb_op_takes_path(std::string_view op) { return op == "#>" || op == "#>>" || op == "#-"; }
 
+    bool is_match_operator(std::string_view op) {
+        return op == "~~" || op == "~~*" || op == "!~~" || op == "!~~*" || op == "~" || op == "~*" || op == "!~" ||
+               op == "!~*";
+    }
+
+    bool is_match_expression(const A_Expr* node, std::string_view op) {
+        return is_match_operator(op) && (node->lexpr != nullptr || op != "~");
+    }
+
     operator_function_t operator_function(std::string_view op) {
         if (op == "^") {
             return {"pow", operator_fixity_t::infix};

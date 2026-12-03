@@ -65,7 +65,7 @@ namespace components::vector::operations {
         compile_pattern(std::pmr::memory_resource* resource, const match_flags_t& flags, std::string_view pattern) {
             const std::pmr::string source =
                 flags.glob ? core::like_to_regex(resource, pattern) : std::pmr::string{pattern, resource};
-            return core::regex_t::compile(resource, source, {.case_insensitive = flags.case_insensitive});
+            return core::regex_t::compile(resource, source, regex_options_of(flags));
         }
 
         // The patterns one call has compiled, by their text: a set that varies by row often repeats its patterns
@@ -170,6 +170,13 @@ namespace components::vector::operations {
 
     match_flags_t match_flags_of(uint8_t mode) noexcept {
         return {(mode & glob_bit) != 0, (mode & case_insensitive_bit) != 0, (mode & negate_bit) != 0};
+    }
+
+    core::regex_options_t regex_options_of(const match_flags_t& flags) noexcept {
+        core::regex_options_t options =
+            flags.glob ? core::regex_options_t{.dot_matches_newline = true} : core::postgres_regex_options;
+        options.case_insensitive = flags.case_insensitive;
+        return options;
     }
 
     element_test_t element_test_t::negated() const noexcept {

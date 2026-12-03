@@ -24,10 +24,11 @@ namespace components::vector::operations {
         bool negate{false};
     };
 
-    // The mode a LIKE / ILIKE / NOT LIKE hands like_match and a quantified match: an internal bit set,
+    // The mode a [NOT] [I]LIKE or a [!]~[*] hands like_match and a quantified match: an internal bit set,
     // so no flag letter of PostgreSQL's regexp_like is taken
     [[nodiscard]] uint8_t match_mode_of(match_flags_t flags) noexcept;
     [[nodiscard]] match_flags_t match_flags_of(uint8_t mode) noexcept;
+    [[nodiscard]] core::regex_options_t regex_options_of(const match_flags_t& flags) noexcept;
 
     class element_test_t {
     public:

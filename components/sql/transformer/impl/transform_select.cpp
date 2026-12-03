@@ -1033,7 +1033,8 @@ namespace components::sql::transform {
                                     make_scalar_expression(resource_, scalar_type::jsonb_delete, prefix_key));
                                 break;
                             }
-                            if (is_arithmetic_operator(op_str) || !operator_function(op_str).name.empty()) {
+                            if (!is_match_expression(a_expr, op_str) &&
+                                (is_arithmetic_operator(op_str) || !operator_function(op_str).name.empty())) {
                                 has_non_star = true;
                                 logical_plan::node_ptr sel_node = select_node;
                                 RETURN_IF_ERROR(transform_select_a_expr(a_expr, res->name, names, plan, sel_node));

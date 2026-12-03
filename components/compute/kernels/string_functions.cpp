@@ -79,7 +79,7 @@ namespace {
     }
 
     struct pg_regex_flags_t {
-        core::regex_options_t options{.dot_matches_newline = true, .postgres_escapes = true};
+        core::regex_options_t options{core::postgres_regex_options};
         bool global{false};
     };
 
@@ -381,12 +381,12 @@ namespace {
     }
 
     // regexp_like(subject, pattern [, flags]) -> BOOL, PostgreSQL's, and like_match(subject, pattern, mode), what
-    // SQL LIKE / ILIKE / NOT LIKE lower to: a match is a function over two strings, not a comparison operator, so it
+    // SQL [NOT] [I]LIKE and [!]~[*] lower to: a match is a function over two strings, not a comparison operator, so it
     // builds a function node the execution graph can run like any other.
     //
     // Uses core::regex_t (RE2): it reports a bad pattern as an error, and takes case-insensitivity
     // as a compile option, which is exactly what ILIKE needs. regexp_like parses `flags` as PostgreSQL does and
-    // matches characters; like_match takes a mode (match_mode_of) and matches bytes.
+    // matches characters; like_match takes a mode (match_mode_of), compiled as regex_options_of says.
     template<bool like_mode>
     core::error_t vector_regexp_like(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         auto* resource = ctx.exec_context().resource();
@@ -417,7 +417,7 @@ namespace {
                 const auto match = operations::match_flags_of(modes[row]);
                 glob = match.glob;
                 negate = match.negate;
-                options.case_insensitive = match.case_insensitive;
+                options = operations::regex_options_of(match);
             } else {
                 pg_regex_flags_t flags;
                 if (flag_values != nullptr) {

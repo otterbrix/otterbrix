@@ -57,6 +57,21 @@ TEST_CASE("integration::cpp::constant_aggregates::scalar") {
     CHECK(col(d, "SELECT sum(1);") == L{"1"});
 }
 
+TEST_CASE("integration::cpp::constant_aggregates::mixed_case_branches_refuse") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/mixed_case"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    auto result = exec(d, "SELECT CASE WHEN id > 1 THEN 'big' ELSE 1 END FROM m.t;");
+    REQUIRE(result);
+    CHECK_FALSE(result->is_success());
+    CHECK(result->get_error().what.find("CASE branches have different type families") != std::string::npos);
+    auto boolean = exec(d, "SELECT CASE WHEN id > 1 THEN true ELSE 1 END FROM m.t;");
+    REQUIRE(boolean);
+    CHECK_FALSE(boolean->is_success());
+    CHECK(boolean->get_error().what.find("CASE branches have different type families") != std::string::npos);
+}
+
 TEST_CASE("integration::cpp::constant_aggregates::group_by") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/group_by"));
     test_spaces space(config);

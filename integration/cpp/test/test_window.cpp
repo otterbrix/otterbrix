@@ -86,12 +86,8 @@ TEST_CASE("integration::cpp::window::filters_above_the_window") {
                  "WHERE id = 1;", 0) == L{"1"});
     auto star = exec(d, "SELECT *, row_number() OVER (ORDER BY id) AS rn FROM m.t ORDER BY id;");
     REQUIRE(star);
-    if (!star->is_success()) {
-        INFO(star->get_error().what);
-    }
-    REQUIRE(star->is_success());
-    CHECK(star->column_count() == 3);
-    CHECK(star->get<int64_t>(2, 0).value() == 1);
+    CHECK_FALSE(star->is_success());
+    CHECK(star->get_error().what.find("SELECT * with a window function") != std::string::npos);
 }
 
 TEST_CASE("integration::cpp::window::alias_and_duplicate_columns") {
@@ -180,6 +176,10 @@ TEST_CASE("integration::cpp::window::refusals") {
     REQUIRE(aggregate2);
     CHECK_FALSE(aggregate2->is_success());
     CHECK(aggregate2->get_error().what.find("window functions with aggregate functions") != std::string::npos);
+    auto order_expr = exec(d, "SELECT row_number() OVER (ORDER BY id + 1) FROM m.t;");
+    REQUIRE(order_expr);
+    CHECK_FALSE(order_expr->is_success());
+    CHECK(order_expr->get_error().what.find("ORDER BY key must be a plain column") != std::string::npos);
     auto frame = exec(d, "SELECT row_number() OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM m.t;");
     REQUIRE(frame);
     CHECK_FALSE(frame->is_success());

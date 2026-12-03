@@ -146,6 +146,16 @@ TEST_CASE("integration::cpp::window::empty_and_order_keys") {
           L{"1", "2", "2", "1"});
 }
 
+TEST_CASE("integration::cpp::window::nullif_used_by_the_metabase_shape") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/nullif"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    CHECK(col(d, "SELECT nullif(id, 1) FROM m.t ORDER BY id;") == L{"NULL", "2", "3"});
+    CHECK(text_col(d, "SELECT nullif('', '') FROM m.t LIMIT 1;") == L{"NULL"});
+    CHECK(col(d, "SELECT g FROM m.t GROUP BY g HAVING nullif(sum(id), 0) > 0 ORDER BY g;") == L{"1", "2"});
+}
+
 TEST_CASE("integration::cpp::window::refusals") {
     auto config = test_helpers::make_test_config(integration_fixture_path("window/refusals"));
     test_spaces space(config);

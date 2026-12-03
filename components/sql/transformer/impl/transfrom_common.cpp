@@ -559,6 +559,21 @@ namespace components::sql::transform {
                         return param_storage{expression_ptr{compare}};
                     }
                 }
+                if (sub->kind == AEXPR_NULLIF) {
+                    VALUE_OR_RETURN(auto left, recurse(sub->lexpr));
+                    VALUE_OR_RETURN(auto right, recurse(sub->rexpr));
+                    auto condition = make_compare_expression(resource_, compare_type::eq, left, right);
+                    auto null_id = params->add_parameter(
+                        vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA}),
+                        vector::parameter_kind::literal);
+                    auto expr = make_scalar_expression(resource_,
+                                                       scalar_type::case_expr,
+                                                       expressions::key_t{resource_, "nullif"});
+                    expr->append_param(expression_ptr(condition));
+                    expr->append_param(null_id);
+                    expr->append_param(left);
+                    return param_storage{expression_ptr{expr}};
+                }
                 VALUE_OR_RETURN(auto predicate, transform_a_expr(sub, names, context.plan));
                 return param_storage{std::move(predicate)};
             }
@@ -923,7 +938,7 @@ namespace components::sql::transform {
                     vector::parameter_kind::literal);
                 auto expr = make_scalar_expression(resource_,
                                                    scalar_type::case_expr,
-                                                   expressions::key_t{resource_, "__nullif"});
+                                                   expressions::key_t{resource_, "nullif"});
                 expr->append_param(expression_ptr(condition));
                 expr->append_param(null_id);
                 expr->append_param(left);

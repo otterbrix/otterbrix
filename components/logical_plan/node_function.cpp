@@ -5,20 +5,17 @@
 namespace components::logical_plan {
     node_function_t::node_function_t(std::pmr::memory_resource* resource, function_qualified_name_t&& name)
         : node_t(resource, node_type::function_t)
-        , name_(std::move(name))
-        , argument_casts_(resource) {}
+        , call_(expressions::make_function_expression(resource, std::move(name))) {}
 
     node_function_t::node_function_t(std::pmr::memory_resource* resource,
                                      function_qualified_name_t&& name,
                                      std::pmr::vector<expressions::param_storage>&& args)
         : node_t(resource, node_type::function_t)
-        , name_(std::move(name))
-        , args_(std::move(args))
-        , argument_casts_(resource) {}
+        , call_(expressions::make_function_expression(resource, std::move(name), std::move(args))) {}
 
-    const std::string& node_function_t::name() const noexcept { return name_.function.t; }
+    const std::string& node_function_t::name() const noexcept { return call_->name(); }
 
-    const function_qualified_name_t& node_function_t::full_name() const noexcept { return name_; }
+    const function_qualified_name_t& node_function_t::full_name() const noexcept { return call_->full_name(); }
 
     const std::string& node_function_t::column_name() const noexcept {
         if (!column_name_.empty()) {
@@ -27,25 +24,23 @@ namespace components::logical_plan {
         return result_alias().empty() ? name() : result_alias();
     }
 
-    const std::pmr::vector<expressions::param_storage>& node_function_t::args() const noexcept { return args_; }
+    const std::pmr::vector<expressions::param_storage>& node_function_t::args() const noexcept { return call_->args(); }
 
-    void node_function_t::add_function_uid(compute::function_uid uid) { function_uid_ = uid; }
+    compute::function_uid node_function_t::function_uid() const { return call_->function_uid(); }
 
-    compute::function_uid node_function_t::function_uid() const { return function_uid_; }
+    void node_function_t::set_scope(const compute::function_scope_t& scope) noexcept { call_->set_scope(scope); }
 
-    void node_function_t::set_argument_casts(std::pmr::vector<argument_cast_t> argument_casts) {
-        argument_casts_ = std::move(argument_casts);
-    }
+    const compute::function_scope_t& node_function_t::scope() const noexcept { return call_->scope(); }
 
     hash_t node_function_t::hash_impl() const { return 0; }
 
     std::string node_function_t::to_string_impl() const {
         std::stringstream stream;
         stream << "$function: {";
-        stream << "name: {\"" << name_.to_string() << "\"}, ";
+        stream << "name: {\"" << full_name().to_string() << "\"}, ";
         stream << "args: {";
         bool is_first = true;
-        for (const auto& arg : args_) {
+        for (const auto& arg : args()) {
             if (is_first) {
                 is_first = false;
             } else {

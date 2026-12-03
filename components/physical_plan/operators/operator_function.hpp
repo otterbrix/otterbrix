@@ -2,9 +2,10 @@
 
 #include "operator.hpp"
 
-#include <components/compute/function.hpp>
-#include <components/expressions/expression.hpp>
-#include <components/logical_plan/node_function.hpp>
+#include <components/execution_dag/execution_dag.hpp>
+#include <components/expressions/function_expression.hpp>
+
+#include <memory>
 
 namespace components::operators {
 
@@ -13,7 +14,7 @@ namespace components::operators {
     //
     // A SOURCE that materializes its relation lazily on the first source_next (it
     // needs the pipeline context for the parameter map, which is absent at
-    // construction). It resolves the argument values, invokes the
+    // construction). It evaluates the call's arguments, invokes the
     // expand_kernel, and hands the produced chunks out one at a time by a cursor —
     // exactly like operator_raw_data_t, but generated rather than literal.
     //
@@ -23,9 +24,7 @@ namespace components::operators {
     public:
         operator_function_t(std::pmr::memory_resource* resource,
                             log_t log,
-                            compute::function_ptr function,
-                            std::pmr::vector<expressions::param_storage> args,
-                            std::pmr::vector<logical_plan::argument_cast_t> argument_casts,
+                            expressions::function_expression_ptr call,
                             std::string result_alias);
 
         [[nodiscard]] pipeline_role role() const noexcept override { return pipeline_role::source; }
@@ -37,14 +36,15 @@ namespace components::operators {
         void reset_pipeline_state() noexcept override;
 
     private:
-        // Resolve args, run the expand kernel, and materialize the produced chunks
+        // Evaluate the args, run the expand kernel, and materialize the produced chunks
         // into output_. Sets error state on failure.
         core::error_t materialize_(pipeline::context_t* ctx);
 
-        compute::function_ptr function_;
-        std::pmr::vector<expressions::param_storage> args_;
-        std::pmr::vector<logical_plan::argument_cast_t> argument_casts_;
+        // Resolved by validation: its arguments carry their conversions as cast expressions.
+        expressions::function_expression_ptr call_;
         std::string result_alias_;
+        // Built on the first materialize; a rescan reruns it against the rebound parameters.
+        std::unique_ptr<execution_dag::execution_dag_t> arguments_graph_;
 
         bool materialized_{false};
         std::size_t cursor_{0};

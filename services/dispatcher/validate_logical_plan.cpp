@@ -3022,8 +3022,6 @@ namespace services::dispatcher {
             }
             case node_type::function_t: {
                 auto* function_node = reinterpret_cast<node_function_t*>(node);
-                std::pmr::vector<complex_logical_type> function_input(resource);
-                function_input.reserve(function_node->args().size());
                 for (const auto& arg : function_node->args()) {
                     if (!std::holds_alternative<core::parameter_id_t>(arg)) {
                         return core::error_t(
@@ -3032,32 +3030,27 @@ namespace services::dispatcher {
                                              "(not yet supported)",
                                              resource});
                     }
-                    function_input.emplace_back(parameters.type(components::expressions::as_parameter(arg)));
                 }
 
-                auto fn_resolved =
-                    resolve_function(resource,
-                                     *cast_registry,
-                                     context.function_registry,
-                                     function_node->full_name(),
-                                     function_input,
-                                     components::compute::create_mask(components::compute::function_type_t::vector,
-                                                                      components::compute::function_type_t::expand),
-                                     function_node->scope(),
-                                     {});
-                if (fn_resolved.has_error()) {
-                    return fn_resolved.convert_error<named_schema>();
+                const named_schema no_input(resource);
+                const validation::expression_context_t call_context{
+                    resource,
+                    no_input,
+                    parameters,
+                    context.cast_registry,
+                    context.function_registry,
+                    context.execution_context,
+                    components::compute::create_mask(components::compute::function_type_t::vector,
+                                                     components::compute::function_type_t::expand),
+                    context.column_uses,
+                    context.parameter_types};
+                expression_ptr call{function_node->call()};
+                if (auto error = validation::resolve_expression(call, call_context); error.contains_error()) {
+                    return error;
                 }
                 const std::string& alias =
                     function_node->result_alias().empty() ? function_node->name() : function_node->result_alias();
-                function_node->add_function_uid(fn_resolved.value().pin.uid);
-                std::pmr::vector<components::logical_plan::argument_cast_t> argument_casts(node->resource());
-                argument_casts.reserve(fn_resolved.value().arguments.size());
-                for (auto& argument : fn_resolved.value().arguments) {
-                    argument_casts.push_back({std::move(argument.cast), std::move(argument.target)});
-                }
-                function_node->set_argument_casts(std::move(argument_casts));
-                complex_logical_type out_type = fn_resolved.value().result;
+                complex_logical_type out_type = function_node->call()->result_type();
                 out_type.set_alias(function_node->column_name());
                 result.emplace_back(type_from_t{alias, std::move(out_type)});
                 break;

@@ -1963,6 +1963,7 @@ namespace services::dispatcher {
                 node_select_t* node_select = nullptr;
                 node_having_t* node_having = nullptr;
                 node_t* node_data = nullptr;
+                std::string window_output_name;
 
                 named_schema table_schema(resource);
                 named_schema incoming_schema(resource);
@@ -1990,6 +1991,9 @@ namespace services::dispatcher {
                             break;
                         default:
                             node_data = child.get();
+                            if (child->type() == node_type::window_t) {
+                                window_output_name = child->result_alias();
+                            }
                             break;
                     }
                 }
@@ -2170,6 +2174,40 @@ namespace services::dispatcher {
                     };
                     if (node_select) {
                         auto& exprs = node_select->expressions();
+                        if (window_output_name.size() > 0) {
+                            validation::expression_context_t aggregate_probe{
+                                resource,
+                                incoming_schema,
+                                parameters,
+                                context.cast_registry,
+                                context.function_registry,
+                                context.execution_context,
+                                components::compute::create_mask(
+                                    components::compute::function_type_t::vector,
+                                    components::compute::function_type_t::aggregate),
+                                context.column_uses,
+                                context.parameter_types};
+                            aggregate_probe.literals = literals;
+                            for (auto& expression : exprs) {
+                                if (expression->group() == expression_group::scalar &&
+                                    static_cast<const scalar_expression_t*>(expression.get())->type() ==
+                                        scalar_type::star_expand) {
+                                    continue;
+                                }
+                                bool reduces = false;
+                                if (auto error = validation::resolve_expression(expression, aggregate_probe, &reduces);
+                                    error.contains_error()) {
+                                    return error;
+                                }
+                                if (reduces) {
+                                    return core::error_t(
+                                        core::error_code_t::unimplemented_yet,
+                                        std::pmr::string{"window functions with aggregate functions are not "
+                                                         "supported yet",
+                                                         resource});
+                                }
+                            }
+                        }
                         for (size_t expr_index = 0; expr_index < exprs.size();) {
                             if (exprs[expr_index]->group() != expression_group::scalar) {
                                 expr_index++;
@@ -2182,6 +2220,11 @@ namespace services::dispatcher {
                                 const auto star_element = scalar_expr->key().source_element();
                                 std::pmr::vector<size_t> matched(resource);
                                 for (size_t i = 0; i < incoming_schema.size(); i++) {
+                                    if (!window_output_name.empty() &&
+                                        incoming_schema[i].type.has_alias() &&
+                                        incoming_schema[i].type.alias() == window_output_name) {
+                                        continue;
+                                    }
                                     if (star_element != components::expressions::NO_SOURCE_ELEMENT &&
                                         incoming_schema[i].source_element == star_element) {
                                         matched.push_back(i);
@@ -2211,6 +2254,30 @@ namespace services::dispatcher {
                             }
                             if (scalar_expr->type() == scalar_type::star_expand &&
                                 scalar_expr->key().storage().empty()) {
+                                if (!window_output_name.empty()) {
+                                    exprs.erase(exprs.begin() + static_cast<std::ptrdiff_t>(expr_index));
+                                    size_t inserted = 0;
+                                    for (size_t i = 0; i < incoming_schema.size(); ++i) {
+                                        if (incoming_schema[i].type.has_alias() &&
+                                            incoming_schema[i].type.alias() == window_output_name) {
+                                            continue;
+                                        }
+                                        components::expressions::key_t key(resource);
+                                        if (incoming_schema[i].type.has_alias()) {
+                                            key.storage().push_back(
+                                                std::pmr::string(incoming_schema[i].type.alias(), resource));
+                                        }
+                                        key.set_path(column_path{{i}, resource});
+                                        exprs.insert(exprs.begin() +
+                                                         static_cast<std::ptrdiff_t>(expr_index + inserted),
+                                                     make_scalar_expression(resource,
+                                                                            scalar_type::get_field,
+                                                                            key));
+                                        ++inserted;
+                                    }
+                                    expr_index += inserted;
+                                    continue;
+                                }
                                 components::expressions::key_t star_key(resource);
                                 star_key.storage().push_back(std::pmr::string("*", resource));
                                 exprs[expr_index] = make_scalar_expression(resource, scalar_type::get_field, star_key);
@@ -4090,6 +4157,12 @@ namespace services::dispatcher {
                     if (expression->group() != expression_group::scalar) {
                         return core::error_t(core::error_code_t::unimplemented_yet,
                                              std::pmr::string{"a window PARTITION BY key must be a column", resource});
+                    }
+                    const auto* scalar = static_cast<const scalar_expression_t*>(expression.get());
+                    if (scalar->params().size() != 1 || !is_key(scalar->params().front())) {
+                        return core::error_t(
+                            core::error_code_t::unimplemented_yet,
+                            std::pmr::string{"computed PARTITION BY keys are not supported yet: use a column", resource});
                     }
                 }
                 for (auto& expression : window->order_by()) {

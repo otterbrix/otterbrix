@@ -14,11 +14,17 @@ namespace components::logical_plan {
 
         const std::pmr::vector<expression_ptr>& partition_by() const noexcept { return partition_by_; }
         std::pmr::vector<expression_ptr>& partition_by() noexcept { return partition_by_; }
-        void append_partition(expression_ptr expression) { partition_by_.push_back(std::move(expression)); }
+        void append_partition(expression_ptr expression) {
+            expressions_.push_back(expression);
+            partition_by_.push_back(std::move(expression));
+        }
 
         const std::pmr::vector<expression_ptr>& order_by() const noexcept { return order_by_; }
         std::pmr::vector<expression_ptr>& order_by() noexcept { return order_by_; }
-        void append_order(expression_ptr expression) { order_by_.push_back(std::move(expression)); }
+        void append_order(expression_ptr expression) {
+            expressions_.push_back(expression);
+            order_by_.push_back(std::move(expression));
+        }
 
     private:
         std::pmr::vector<expression_ptr> partition_by_;

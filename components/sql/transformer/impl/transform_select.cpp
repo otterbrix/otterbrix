@@ -770,6 +770,7 @@ namespace components::sql::transform {
         logical_plan::node_window_ptr window_node;
         std::string window_output;
         std::string window_alias;
+        bool window_with_aggregate = false;
         {
             for (auto target : node.targetList->lst) {
                 auto res = pg_ptr_cast<ResTarget>(target.data);
@@ -793,6 +794,16 @@ namespace components::sql::transform {
                                     core::error_code_t::unimplemented_yet,
                                     std::pmr::string{"named windows are not supported yet", resource_});
                             }
+                            if (over->frameOptions & FRAMEOPTION_NONDEFAULT) {
+                                return core::error_t(
+                                    core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"window frame clauses are not supported yet", resource_});
+                            }
+                            if (func->agg_filter) {
+                                return core::error_t(
+                                    core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"FILTER on a window function is not supported yet", resource_});
+                            }
                             if (function_name != "row_number" || (func->args && !func->args->lst.empty())) {
                                 return core::error_t(
                                     core::error_code_t::unimplemented_yet,
@@ -806,7 +817,7 @@ namespace components::sql::transform {
                                     std::pmr::string{"more than one window function is not supported yet", resource_});
                             }
                             window_node = logical_plan::make_node_window(resource_);
-                            window_output = "__otx_row_number";
+                            window_output = "__otx_row_number_" + std::to_string(select_node->expressions().size());
                             window_node->set_result_alias(window_output);
                             if (over->partitionClause) {
                                 for (auto item : over->partitionClause->lst) {
@@ -823,6 +834,12 @@ namespace components::sql::transform {
                             if (over->orderClause) {
                                 for (auto item : over->orderClause->lst) {
                                     auto* sortby = pg_ptr_cast<SortBy>(item.data);
+                                    if (sortby->sortby_dir == SORTBY_USING) {
+                                        return core::error_t(
+                                            core::error_code_t::unimplemented_yet,
+                                            std::pmr::string{"ORDER BY ... USING in a window is not supported yet",
+                                                             resource_});
+                                    }
                                     auto order = sortby->sortby_dir == SORTBY_DESC ? sort_order::desc : sort_order::asc;
                                     logical_plan::node_ptr key_scope = select_node;
                                     VALUE_OR_RETURN(auto key,
@@ -846,6 +863,9 @@ namespace components::sql::transform {
                             break;
                         }
                         RETURN_IF_ERROR(refuse_dropped_call_decorations(resource_, *func));
+                        if (func->agg_star || func->agg_distinct || func->agg_filter || func->agg_order) {
+                            window_with_aggregate = true;
+                        }
 
                         VALUE_OR_RETURN(auto called, called_function(resource_, func->funcname));
                         std::pmr::vector<param_storage> args{resource_};
@@ -1305,6 +1325,11 @@ namespace components::sql::transform {
         }
 
         if (window_node) {
+            if (window_with_aggregate) {
+                return core::error_t(
+                    core::error_code_t::unimplemented_yet,
+                    std::pmr::string{"window functions with aggregate functions are not supported yet", resource_});
+            }
             if ((node.groupClause && !node.groupClause->lst.empty()) || node.havingClause ||
                 (node.distinctClause && !node.distinctClause->lst.empty())) {
                 return core::error_t(

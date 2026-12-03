@@ -2188,10 +2188,19 @@ namespace services::dispatcher {
                                 context.column_uses,
                                 context.parameter_types};
                             aggregate_probe.literals = literals;
+                            static const std::set<std::string_view> aggregate_names{
+                                "count", "sum", "avg", "min", "max", "every", "bool_and", "bool_or",
+                                "string_agg", "array_agg", "stddev", "stddev_pop", "stddev_samp",
+                                "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
+                                "percentile_cont", "percentile_disc", "mode"};
                             for (auto& expression : exprs) {
-                                if (expression->group() == expression_group::scalar &&
-                                    static_cast<const scalar_expression_t*>(expression.get())->type() ==
-                                        scalar_type::star_expand) {
+                                if (expression->group() == expression_group::function) {
+                                    const auto* function =
+                                        static_cast<const function_expression_t*>(expression.get());
+                                    if (aggregate_names.find(function->name()) == aggregate_names.end()) {
+                                        continue;
+                                    }
+                                } else if (expression->group() != expression_group::aggregate) {
                                     continue;
                                 }
                                 bool reduces = false;

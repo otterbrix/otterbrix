@@ -719,9 +719,11 @@ namespace components::planner::optimizer {
             }
 
             auto source = agg->children()[0];
+            if (contains_window(*source)) {
+                return node;
+            }
 
-            if (source->type() == node_type::aggregate_t && !group_child && !sort_child &&
-                !contains_window(*source)) {
+            if (source->type() == node_type::aggregate_t && !group_child && !sort_child) {
                 auto* source_agg = static_cast<node_aggregate_t*>(source.get());
                 bool source_has_sort = false;
                 bool source_has_group = false;

@@ -2177,49 +2177,6 @@ namespace services::dispatcher {
                     };
                     if (node_select) {
                         auto& exprs = node_select->expressions();
-                        if (window_output_name.size() > 0) {
-                            validation::expression_context_t aggregate_probe{
-                                resource,
-                                incoming_schema,
-                                parameters,
-                                context.cast_registry,
-                                context.function_registry,
-                                context.execution_context,
-                                components::compute::create_mask(
-                                    components::compute::function_type_t::vector,
-                                    components::compute::function_type_t::aggregate),
-                                context.column_uses,
-                                context.parameter_types};
-                            aggregate_probe.literals = literals;
-                            static const std::set<std::string_view> aggregate_names{
-                                "count", "sum", "avg", "min", "max", "every", "bool_and", "bool_or",
-                                "string_agg", "array_agg", "stddev", "stddev_pop", "stddev_samp",
-                                "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
-                                "percentile_cont", "percentile_disc", "mode"};
-                            for (auto& expression : exprs) {
-                                if (expression->group() == expression_group::function) {
-                                    const auto* function =
-                                        static_cast<const function_expression_t*>(expression.get());
-                                    if (aggregate_names.find(function->name()) == aggregate_names.end()) {
-                                        continue;
-                                    }
-                                } else if (expression->group() != expression_group::aggregate) {
-                                    continue;
-                                }
-                                bool reduces = false;
-                                if (auto error = validation::resolve_expression(expression, aggregate_probe, &reduces);
-                                    error.contains_error()) {
-                                    return error;
-                                }
-                                if (reduces) {
-                                    return core::error_t(
-                                        core::error_code_t::unimplemented_yet,
-                                        std::pmr::string{"window functions with aggregate functions are not "
-                                                         "supported yet",
-                                                         resource});
-                                }
-                            }
-                        }
                         for (size_t expr_index = 0; expr_index < exprs.size();) {
                             if (exprs[expr_index]->group() != expression_group::scalar) {
                                 expr_index++;
@@ -4026,20 +3983,15 @@ namespace services::dispatcher {
                     }
                     auto* sort = static_cast<sort_expression_t*>(expression.get());
                     auto& operand = sort->operand();
-                    if (is_key(operand)) {
-                        auto& key = as_key(operand);
-                        if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
-                            paths.has_error()) {
-                            return paths.convert_error<named_schema>();
-                        }
-                    } else if (is_expr(operand)) {
-                        if (auto error = validation::resolve_expression(as_expr(operand), expression_context);
-                            error.contains_error()) {
-                            return error;
-                        }
-                    } else {
-                        return core::error_t(core::error_code_t::unimplemented_yet,
-                                             std::pmr::string{"a window ORDER BY key must be a column", resource});
+                    if (!is_key(operand)) {
+                        return core::error_t(
+                            core::error_code_t::unimplemented_yet,
+                            std::pmr::string{"a window ORDER BY key must be a plain column", resource});
+                    }
+                    auto& key = as_key(operand);
+                    if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
+                        paths.has_error()) {
+                        return paths.convert_error<named_schema>();
                     }
                 }
                 result.assign(input_schema.begin(), input_schema.end());

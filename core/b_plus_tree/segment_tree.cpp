@@ -208,6 +208,10 @@ namespace core::b_plus_tree {
             return false;
         }
         begin_operation_();
+        return append_(index, item);
+    }
+
+    bool segment_tree_t::append_(const index_t& index, item_data item) {
         mark_dirty_();
         if (segments_.empty()) {
             segments_.reserve(2);
@@ -396,6 +400,10 @@ namespace core::b_plus_tree {
 
     bool segment_tree_t::remove(const index_t& index, item_data item) {
         begin_operation_();
+        return remove_(index, item);
+    }
+
+    bool segment_tree_t::remove_(const index_t& index, item_data item) {
         mark_dirty_();
         if (segments_.empty()) {
             return false;
@@ -504,6 +512,57 @@ namespace core::b_plus_tree {
             }
         }
         header_->item_count_--;
+        return true;
+    }
+
+    update_result_t segment_tree_t::update(const index_t& index, item_data old_item, item_data new_item) {
+        if (key_func_(new_item) != index) {
+            return update_result_t::key_changed;
+        }
+        if (abandoned()) {
+            return update_result_t::absent;
+        }
+        begin_operation_();
+        metadata_range range = find_range_(index);
+        for (block_metadata* metadata = range.begin; metadata != range.end; metadata++) {
+            it node = segments_.begin() + (metadata - metadata_begin_);
+            if (!try_load_(metadata)) {
+                return update_result_t::absent;
+            }
+            if (!node->block->contains(index, old_item)) {
+                continue;
+            }
+            if (!node->block->update(index, old_item, new_item)) {
+                return update_result_t::no_room;
+            }
+            mark_dirty_();
+            node->modified = true;
+            node->last_used = std::chrono::system_clock::now();
+            return update_result_t::updated;
+        }
+        return update_result_t::absent;
+    }
+
+    bool segment_tree_t::relocate(const index_t& index, item_data old_item, item_data new_item) {
+        if (key_func_(new_item) != index || abandoned()) {
+            return false;
+        }
+        begin_operation_();
+        // every block of the key is loaded and held by this operation, so remove_() below never loads
+        metadata_range range = find_range_(index);
+        bool found = false;
+        for (block_metadata* metadata = range.begin; metadata != range.end; metadata++) {
+            it node = segments_.begin() + (metadata - metadata_begin_);
+            if (!try_load_(metadata) || node->unreadable) {
+                return false;
+            }
+            found = found || node->block->contains(index, old_item);
+        }
+        if (!found || !append_(index, new_item)) {
+            return false;
+        }
+        [[maybe_unused]] const bool removed = remove_(index, old_item);
+        assert(removed && "the key's blocks are held by this operation, so the removal cannot refuse");
         return true;
     }
 

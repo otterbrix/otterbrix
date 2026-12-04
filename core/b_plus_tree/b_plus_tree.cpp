@@ -244,6 +244,12 @@ namespace core::b_plus_tree {
         return segment_tree_->remove(index, item);
     }
     bool btree_t::leaf_node_t::remove_index(const index_t& index) { return segment_tree_->remove_index(index); }
+    update_result_t btree_t::leaf_node_t::update(const index_t& index, item_data old_item, item_data new_item) {
+        return segment_tree_->update(index, old_item, new_item);
+    }
+    bool btree_t::leaf_node_t::relocate(const index_t& index, item_data old_item, item_data new_item) {
+        return segment_tree_->relocate(index, old_item, new_item);
+    }
 
     btree_t::leaf_node_t* btree_t::leaf_node_t::split(filesystem::path_t file_path, uint64_t segment_tree_id) {
         auto* node = new leaf_node_t(resource_,
@@ -637,6 +643,35 @@ namespace core::b_plus_tree {
         if (result) {
             item_count_--;
         }
+        return result;
+    }
+
+    bool btree_t::update(item_data old_item, item_data new_item) {
+        index_t index = key_func_(old_item);
+        // exclusive: scans read the leaf chain under the shared tree lock alone
+        tree_mutex_.lock();
+        if (root_ == nullptr || load_refused_) {
+            tree_mutex_.unlock();
+            return false;
+        }
+        // the key stays, so the record stays in this leaf and its count of keys does not change: no split or merge
+        leaf_node_t* leaf = find_leaf_node_exclusive_(index);
+        bool result = false;
+        switch (leaf->update(index, old_item, new_item)) {
+            case update_result_t::updated:
+                result = true;
+                break;
+            case update_result_t::absent:
+            case update_result_t::key_changed:
+                break;
+            case update_result_t::no_room: {
+                auto reservation = reserve_(append_estimate_(leaf, index, new_item), leaf);
+                result = reservation && leaf->relocate(index, old_item, new_item);
+                break;
+            }
+        }
+        leaf->unlock_exclusive();
+        tree_mutex_.unlock();
         return result;
     }
 

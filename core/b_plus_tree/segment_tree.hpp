@@ -90,6 +90,14 @@ namespace core::b_plus_tree {
 
     [[nodiscard]] std::string_view to_string(load_failure_t failure) noexcept;
 
+    enum class update_result_t : uint8_t
+    {
+        updated,
+        absent,      // no record with these bytes, or a block of the key would not load (see the failure channel)
+        no_room,     // the record is there, but its block cannot hold the new bytes
+        key_changed, // the new bytes have another key; storing them would break the order
+    };
+
 #ifdef DEV_MODE
     void dev_set_max_segments(size_t limit) noexcept;
     [[nodiscard]] size_t max_segments_limit() noexcept;
@@ -355,6 +363,11 @@ namespace core::b_plus_tree {
         bool remove(item_data item);
         bool remove(const index_t& index, item_data item);
         bool remove_index(const index_t& index);
+        // In place, within the record's block; no allocation beyond loading the key's blocks.
+        [[nodiscard]] update_result_t update(const index_t& index, item_data old_item, item_data new_item);
+        // Moves the record to wherever new_item fits: appends new_item, then removes old_item.
+        // False changes nothing. Neither item may point into this tree: the append can move blocks.
+        [[nodiscard]] bool relocate(const index_t& index, item_data old_item, item_data new_item);
         [[nodiscard]] std::unique_ptr<segment_tree_t> split(std::unique_ptr<filesystem::file_handle_t> file);
         [[nodiscard]] std::unique_ptr<segment_tree_t> split(filesystem::path_t new_file_path);
         // requires other->count() > this->count()
@@ -432,6 +445,9 @@ namespace core::b_plus_tree {
         [[nodiscard]] bool try_load_(block_metadata* metadata);
         // Every public entry point starts one, so a block it loaded stays until it returns.
         void begin_operation_() noexcept { operation_++; }
+        // Bodies of append/remove, run inside an operation the caller began.
+        bool append_(const index_t& index, item_data item);
+        bool remove_(const index_t& index, item_data item);
         [[nodiscard]] bool range_resident_(metadata_range range) const noexcept;
         // True = the read has to load and has started an operation; false = it only reads, so holders share the leaf.
         [[nodiscard]] bool begin_read_(metadata_range range) noexcept;

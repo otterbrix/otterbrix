@@ -96,6 +96,8 @@ namespace core::b_plus_tree {
             bool append(const index_t& index, item_data item);
             bool remove(const index_t& index, item_data item);
             bool remove_index(const index_t& index);
+            [[nodiscard]] update_result_t update(const index_t& index, item_data old_item, item_data new_item);
+            [[nodiscard]] bool relocate(const index_t& index, item_data old_item, item_data new_item);
             [[nodiscard]] leaf_node_t* split(filesystem::path_t file_path, uint64_t segment_tree_id);
             void balance(base_node_t* neighbour) override;
             [[nodiscard]] bool merge(base_node_t* neighbour) override;
@@ -189,6 +191,10 @@ namespace core::b_plus_tree {
         bool append(item_data item);
         bool remove(data_ptr_t data, uint32_t size);
         bool remove(item_data item);
+        // Replaces the record matching old_item byte for byte; a new_item with another key is refused.
+        // In place when the record's block holds new_item, else moved within its leaf.
+        // False changes nothing. Neither item may point into the tree.
+        [[nodiscard]] bool update(item_data old_item, item_data new_item);
         //template<typename T>
         //bool remove_index(T value); // transforms value to index_t
         // TODO: return deleted count instead of bool here, in segment_tree and in block

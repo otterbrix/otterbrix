@@ -128,17 +128,18 @@ namespace services::index {
 
             int64_t operator()(void* data, size_t size) {
                 bool ok = true;
-                const auto id =
-                    id_of(btree_t::item_data{static_cast<data_ptr_t>(data), static_cast<uint32_t>(size)}, ok);
+                const auto tail =
+                    read_record_tail(btree_t::item_data{static_cast<data_ptr_t>(data), static_cast<uint32_t>(size)},
+                                     &ok);
                 last_ok = ok;
                 all_ok = all_ok && ok;
-                return id;
+                return tail.row_id;
             }
         };
 
         core::error_t unreadable_record(std::pmr::memory_resource* resource) {
             return core::error_t{core::error_code_t::data_corruption,
-                                 std::pmr::string{"btree index: a stored record's key could not be decoded", resource}};
+                                 std::pmr::string{"btree index: a stored record could not be decoded", resource}};
         }
     } // namespace
 
@@ -150,11 +151,11 @@ namespace services::index {
         res.reserve(res.size() + count);
         for (size_t i = 0; i < count; i++) {
             bool ok = true;
-            const auto id = id_of(db_->get_item(index, i), ok);
+            const auto tail = read_record_tail(db_->get_item(index, i), &ok);
             if (!ok) {
                 return unreadable_record(resource());
             }
-            res.emplace_back(id);
+            res.emplace_back(tail.row_id);
         }
         RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
         return core::error_t::no_error();

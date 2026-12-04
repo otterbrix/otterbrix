@@ -25,21 +25,26 @@ namespace components::table {
     // in_flight_snapshot holds ids committed but not yet publish()-published, along with
     // still-running ones — both count as not-yet-visible. NOT_DELETED_ID is huge (>> TRANSACTION_ID_START),
     // so the id >= TRANSACTION_ID_START check below already treats it as pending for free.
-    // `commands`: the command ids of the stamps, null when none was a write of a command; read only for the
-    // transaction's own stamps, as PostgreSQL 18 compares cmin / cmax with curcid only for them.
+    // `command` counts only for the transaction's own stamps, as PostgreSQL 18 compares cmin / cmax with curcid only
+    // for them.
+    bool version_visible(const transaction_data& txn, uint64_t stamp, uint64_t command) noexcept {
+        if (txn.transaction_id != 0 && stamp == txn.transaction_id) {
+            return txn.sees_commands_before == 0 || command < txn.sees_commands_before;
+        }
+        if (stamp >= TRANSACTION_ID_START) {
+            return std::binary_search(txn.committing.begin(), txn.committing.end(), stamp);
+        }
+        if (stamp > txn.snapshot_horizon) {
+            return false;
+        }
+        return !std::binary_search(txn.in_flight_snapshot.begin(), txn.in_flight_snapshot.end(), stamp);
+    }
+
+    // `commands`: the command ids of the stamps, null when none was a write of a command.
     struct transaction_version_operator {
         static bool
         use_inserted_version(const transaction_data& txn, uint64_t id, const uint64_t* commands, uint64_t row) {
-            if (txn.transaction_id != 0 && id == txn.transaction_id)
-                return txn.sees_commands_before == 0 ||
-                       (commands == nullptr ? 0 : commands[row]) < txn.sees_commands_before;
-            if (id >= TRANSACTION_ID_START)
-                return std::binary_search(txn.committing.begin(), txn.committing.end(), id);
-            if (id > txn.snapshot_horizon)
-                return false;
-            if (std::binary_search(txn.in_flight_snapshot.begin(), txn.in_flight_snapshot.end(), id))
-                return false;
-            return true;
+            return version_visible(txn, id, commands == nullptr ? 0 : commands[row]);
         }
 
         static bool
@@ -50,10 +55,6 @@ namespace components::table {
 
     static bool use_version(const transaction_data& transaction, uint64_t id, const uint64_t* commands, uint64_t row) {
         return transaction_version_operator::use_inserted_version(transaction, id, commands, row);
-    }
-
-    bool version_visible(const transaction_data& txn, uint64_t stamp) noexcept {
-        return transaction_version_operator::use_inserted_version(txn, stamp, nullptr, 0);
     }
 
     bool chunk_info::cleanup(uint64_t /* lowest_transaction */, std::unique_ptr<chunk_info>& /* result */) const {

@@ -83,7 +83,9 @@ namespace components::table {
         // Commit snapshot only
         std::vector<uint64_t> committing;
     };
-    [[nodiscard]] bool version_visible(const transaction_data& txn, uint64_t stamp) noexcept;
+    // The one visibility rule of a version stamp, for the table and the indexes alike. `command`: the command id the
+    // stamp was written by, read only when the stamp is txn's own; 0 when it was no command's write.
+    [[nodiscard]] bool version_visible(const transaction_data& txn, uint64_t stamp, uint64_t command) noexcept;
 
     enum class chunk_info_type : uint8_t
     {

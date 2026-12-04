@@ -74,7 +74,7 @@ namespace components::table {
         void set_dropped_sub_id(uint64_t sub_id) noexcept { dropped_sub_id_ = sub_id; }
 
         [[nodiscard]] bool visible_to(const transaction_data& txn) const noexcept {
-            return version_visible(txn, added_at_) && !version_visible(txn, dropped_at_);
+            return version_visible(txn, added_at_, 0) && !version_visible(txn, dropped_at_, 0);
         }
 
         // NOT NULL a PRIMARY KEY added by ALTER brings: stamped with its transaction until COMMIT makes it
@@ -86,7 +86,7 @@ namespace components::table {
             not_null_sub_id_ = sub_id;
         }
         [[nodiscard]] bool not_null_for(const transaction_data& txn) const noexcept {
-            return not_null_ || version_visible(txn, not_null_at_);
+            return not_null_ || version_visible(txn, not_null_at_, 0);
         }
 
     private:

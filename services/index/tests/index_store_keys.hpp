@@ -10,6 +10,7 @@
 #include <components/vector/vector_operations.hpp>
 #include <services/index/bitcask_index_disk.hpp>
 #include <services/index/btree_index_disk.hpp>
+#include <services/index/btree_record_codec.hpp>
 #include <services/index/index_types.hpp>
 
 #include <cstdint>
@@ -80,7 +81,7 @@ namespace services::index::tests {
         const auto error =
             for_each_key_bytes(key, 1, &record, [](size_t, std::string_view) { return core::error_t::no_error(); });
         REQUIRE_FALSE(error.contains_error());
-        record.append(reinterpret_cast<const char*>(&row_id), sizeof(row_id));
+        append_record_tail(&record, row_id, direct_write_stamps);
         REQUIRE_FALSE(
             store
                 .insert_bulk_unchecked(
@@ -93,7 +94,7 @@ namespace services::index::tests {
         const auto error =
             for_each_key_bytes(key, 1, &record, [](size_t, std::string_view) { return core::error_t::no_error(); });
         REQUIRE_FALSE(error.contains_error());
-        record.append(reinterpret_cast<const char*>(&row_id), sizeof(row_id));
+        append_record_tail(&record, row_id, direct_write_stamps);
         REQUIRE_FALSE(
             store
                 .remove_bulk_unchecked(

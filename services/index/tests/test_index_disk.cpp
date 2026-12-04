@@ -633,7 +633,7 @@ TEST_CASE("services::index::index_disk::scan_range_answers_every_comparison") {
     REQUIRE(probe(compare_type::eq, 4).empty());
 }
 
-// Without id_of's `ok` channel, a refused key leaves `pos` on the bad byte and the row-id read
+// Without read_record_tail's `ok` channel, a refused key leaves `pos` on the bad byte and the row-id read
 // takes the key's own payload instead -- indistinguishable from a real row 0.
 TEST_CASE("services::index::index_disk::a_leaf_record_whose_key_will_not_decode_fails_the_read") {
     using components::expressions::compare_type;
@@ -651,7 +651,7 @@ TEST_CASE("services::index::index_disk::a_leaf_record_whose_key_will_not_decode_
         tree.load();
 
         auto good = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t(7)));
-        components::index::codec::append_le<int64_t>(good, int64_t{5});
+        services::index::append_record_tail(&good, int64_t{5}, services::index::direct_write_stamps);
         REQUIRE(tree.append(reinterpret_cast<core::b_plus_tree::data_ptr_t>(good.data()),
                             static_cast<uint32_t>(good.size())));
 
@@ -758,7 +758,7 @@ TEST_CASE("services::index::index_disk::the_tree_holds_no_descriptor_per_leaf_at
         // DEFAULT_NODE_CAPACITY unique keys per leaf; 1500 distinct keys force >= 11 leaves.
         for (int i = 1; i <= 1500; ++i) {
             auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{i}));
-            components::index::codec::append_le<int64_t>(record, int64_t{i});
+            services::index::append_record_tail(&record, int64_t{i}, services::index::direct_write_stamps);
             REQUIRE_FALSE(
                 index
                     .insert_bulk_unchecked(
@@ -832,7 +832,7 @@ TEST_CASE("services::index::index_disk::btree_inserts_past_its_memory_limit") {
                                     btree_index_disk_t::default_flush_threshold_,
                                     core::b_plus_tree::segment_tree_t::header_size + 4096);
     auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{7}));
-    components::index::codec::append_le<int64_t>(record, int64_t{7});
+    services::index::append_record_tail(&record, int64_t{7}, services::index::direct_write_stamps);
     const core::b_plus_tree::btree_t::item_data item{record.data(), static_cast<uint32_t>(record.size())};
 
     CHECK(index.insert_bulk_unchecked(item).contains_error());
@@ -865,7 +865,7 @@ TEST_CASE("services::index::index_disk::btree_reopened_under_a_limit_its_load_do
     {
         auto index = btree_index_disk_t(path, &resource, btree_index_disk_t::default_flush_threshold_, 4096);
         auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{keys}));
-        components::index::codec::append_le<int64_t>(record, int64_t{keys});
+        services::index::append_record_tail(&record, int64_t{keys}, services::index::direct_write_stamps);
         const core::b_plus_tree::btree_t::item_data item{record.data(), static_cast<uint32_t>(record.size())};
 
         CHECK(index.insert_bulk_unchecked(item).contains_error());
@@ -884,4 +884,65 @@ TEST_CASE("services::index::index_disk::btree_reopened_under_a_limit_its_load_do
     }
 
     std::filesystem::remove_all(path);
+}
+
+TEST_CASE("services::index::btree_record") {
+    using services::index::append_record_tail;
+    using services::index::read_record_tail;
+    using services::index::record_stamps_t;
+    using services::index::record_tail_size;
+
+    auto resource = core::pmr::otterbrix_resource();
+    const record_stamps_t stamps{11, 12, 13, 14};
+    const auto item_of = [](std::pmr::string& record) {
+        return core::b_plus_tree::btree_t::item_data{record.data(), static_cast<uint32_t>(record.size())};
+    };
+
+    SECTION("round trip") {
+        const auto round_trip = [&](const components::vector::vector_t& key) {
+            auto record = services::index::tests::key_bytes(&resource, key);
+            const size_t key_size = record.size();
+            append_record_tail(&record, int64_t{-5}, stamps);
+            REQUIRE(record.size() == key_size + record_tail_size);
+
+            bool ok = true;
+            const auto tail = read_record_tail(item_of(record), &ok);
+            REQUIRE(ok);
+            CHECK(tail.row_id == -5);
+            CHECK(tail.stamps.insert_id == 11);
+            CHECK(tail.stamps.delete_id == 12);
+            CHECK(tail.stamps.insert_command == 13);
+            CHECK(tail.stamps.delete_command == 14);
+            const auto probe = services::index::tests::tree_probe(&resource, key);
+            CHECK(services::index::item_key_getter(item_of(record)) == probe.value);
+        };
+        round_trip(make_scalar(&resource, int64_t{-3}));
+        round_trip(make_scalar(&resource, padded_string(7)));
+    }
+
+    SECTION("short tail") {
+        auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{7}));
+        components::index::codec::append_le<int64_t>(record, int64_t{5});
+        bool ok = true;
+        [[maybe_unused]] const auto tail = read_record_tail(item_of(record), &ok);
+        CHECK_FALSE(ok);
+    }
+
+    SECTION("long tail") {
+        auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{7}));
+        append_record_tail(&record, int64_t{5}, stamps);
+        record.push_back('\0');
+        bool ok = true;
+        [[maybe_unused]] const auto tail = read_record_tail(item_of(record), &ok);
+        CHECK_FALSE(ok);
+    }
+
+    SECTION("undecodable key") {
+        std::pmr::string record(&resource);
+        components::index::codec::append_le<uint8_t>(record, uint8_t{200});
+        append_record_tail(&record, int64_t{5}, stamps);
+        bool ok = true;
+        [[maybe_unused]] const auto tail = read_record_tail(item_of(record), &ok);
+        CHECK_FALSE(ok);
+    }
 }

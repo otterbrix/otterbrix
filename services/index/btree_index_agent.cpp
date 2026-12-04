@@ -1,4 +1,5 @@
 #include "btree_index_agent.hpp"
+#include "btree_record_codec.hpp"
 
 #include <components/index/binary_codec.hpp>
 #include <core/tracy/tracy.hpp>
@@ -225,7 +226,8 @@ namespace services::index {
     // Publishes bucket `txn_id` AND bucket 0 (committed-but-not-durable), unlike bitcask's ONE-bucket route.
     template<typename ApplyFn>
     core::error_t btree_index_agent_t::publish_buckets(pending_txn_map_t& buckets, uint64_t txn_id, ApplyFn&& apply) {
-        // A tree record is [key bytes][row id]
+        // Published entries are visible to every reader: the stamps of a direct write, the same bytes for insert and
+        // remove
         std::pmr::string record_buffer(resource());
         const auto publish_one = [&](uint64_t bucket_id) -> core::error_t {
             auto it = buckets.find(bucket_id);
@@ -238,7 +240,7 @@ namespace services::index {
                 const int64_t* ids = bucket.ids.data() + offset;
                 offset += rows;
                 RETURN_IF_ERROR(for_each_key_bytes(keys, rows, &record_buffer, [&](size_t row, std::string_view) {
-                    record_buffer.append(reinterpret_cast<const char*>(ids + row), sizeof(int64_t));
+                    append_record_tail(&record_buffer, ids[row], direct_write_stamps);
                     return apply(core::b_plus_tree::btree_t::item_data{record_buffer.data(),
                                                                        static_cast<uint32_t>(record_buffer.size())});
                 }));

@@ -39,6 +39,14 @@ namespace components::operators {
             return core::error_t{core::error_code_t::protocol_violation, std::move(what)};
         }
 
+        // The storage evaluates the block's conditions, with the statement's zone and clock.
+        components::execution_context_t block_context(const pipeline::context_t& ctx) {
+            components::execution_context_t block{ctx.session, ctx.txn, ctx.execution_context.timezone_offset};
+            block.transaction_time = ctx.execution_context.transaction_time;
+            block.statement_time = ctx.execution_context.statement_time;
+            return block;
+        }
+
     } // namespace
 
     operator_remote_scan::operator_remote_scan(std::pmr::memory_resource* resource,
@@ -71,7 +79,7 @@ namespace components::operators {
     }
 
     actor_zeta::unique_future<core::error_t> operator_remote_scan::open_impl(pipeline::context_t* ctx) {
-        const components::execution_context_t exec_ctx{ctx->session, ctx->txn, ctx->execution_context.timezone_offset};
+        const components::execution_context_t exec_ctx = block_context(*ctx);
         for (const auto table : tables_) {
             ctx->join_transaction(address_, table, false);
         }
@@ -150,7 +158,7 @@ namespace components::operators {
             }
         }
 #endif
-        const components::execution_context_t exec_ctx{ctx->session, ctx->txn, ctx->execution_context.timezone_offset};
+        const components::execution_context_t exec_ctx = block_context(*ctx);
         auto [_r, rf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_run_block>(
             address_,
             exec_ctx,
@@ -174,7 +182,7 @@ namespace components::operators {
         const uint64_t id = cursor_id_;
         cursor_id_ = 0;
         drained_ = true;
-        const components::execution_context_t exec_ctx{ctx->session, ctx->txn, ctx->execution_context.timezone_offset};
+        const components::execution_context_t exec_ctx = block_context(*ctx);
         auto [_c, cf] =
             actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_close_block>(address_, exec_ctx, id);
         co_await std::move(cf);
@@ -214,7 +222,7 @@ namespace components::operators {
             mark_failed();
             co_return;
         }
-        const components::execution_context_t exec_ctx{ctx->session, ctx->txn, ctx->execution_context.timezone_offset};
+        const components::execution_context_t exec_ctx = block_context(*ctx);
         for (const auto table : tables_) {
             ctx->join_transaction(address_, table, true);
         }

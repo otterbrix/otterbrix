@@ -77,6 +77,11 @@ namespace core::date {
         return {days{static_cast<int32_t>((sd - pg_epoch).count())}};
     }
 
+    // The wall clock.
+    inline timestamptz_t utc_now() {
+        return {std::chrono::floor<microseconds>(std::chrono::system_clock::now() - pg_epoch)};
+    }
+
     // Splits a PG timestamp into (whole days, sub-day microseconds).
     // Uses floor division so the time-of-day component is always non-negative.
     inline std::pair<days, microseconds> split_timestamp(microseconds us) noexcept {

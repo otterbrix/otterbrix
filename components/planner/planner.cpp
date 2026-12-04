@@ -32,9 +32,9 @@
 
 #include <algorithm>
 #include <boost/smart_ptr/intrusive_ptr.hpp>
+#include <core/tracy/tracy.hpp>
 #include <iterator>
 #include <string_view>
-#include <core/tracy/tracy.hpp>
 
 namespace components::planner {
 

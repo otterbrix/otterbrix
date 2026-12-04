@@ -98,6 +98,41 @@ TEST_CASE("integration::cpp::table_function::generate_series") {
     }
 }
 
+TEST_CASE("integration::cpp::table_function::column_alias") {
+    auto config = test_create_config(integration_fixture_path("test_table_function_alias"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    const auto numbers = [&](const std::string& sql) {
+        auto session = otterbrix::session_id_t();
+        auto cursor = dispatcher->execute_sql(session, sql);
+        INFO(sql << " error: " << (cursor->is_error() ? cursor->get_error().what : ""));
+        REQUIRE(cursor->is_success());
+        std::vector<int64_t> values;
+        for (uint64_t row = 0; row < cursor->size(); ++row) {
+            auto value = cursor->get<int64_t>(0, row);
+            REQUIRE_FALSE(value.has_error());
+            values.push_back(value.value());
+        }
+        return values;
+    };
+    const auto refused = [&](const std::string& sql) {
+        auto session = otterbrix::session_id_t();
+        return dispatcher->execute_sql(session, sql)->is_error();
+    };
+    using list_t = std::vector<int64_t>;
+
+    CHECK(numbers("SELECT g + 1 FROM generate_series(1, 3) AS s(g);") == list_t{2, 3, 4});
+    CHECK(numbers("SELECT s.g FROM generate_series(1, 3) AS s(g) WHERE g > 1 ORDER BY s.g DESC;") == list_t{3, 2});
+    CHECK(numbers("SELECT sum(g) FROM generate_series(1, 3) AS s(g) GROUP BY g % 2 ORDER BY sum(g) DESC;") ==
+          list_t{4, 2});
+    CHECK(numbers("SELECT l.g FROM generate_series(1, 2) l(g) JOIN generate_series(2, 3) r(g) ON l.g = r.g;") ==
+          list_t{2});
+    CHECK(numbers("SELECT s FROM generate_series(1, 2) AS s;") == list_t{1, 2});
+    CHECK(refused("SELECT generate_series FROM generate_series(1, 2) AS s(g);"));
+    CHECK(refused("SELECT g FROM generate_series(1, 2) AS s(g, h);"));
+}
+
 TEST_CASE("integration::cpp::table_function::lateral_generate_series") {
     auto config = test_create_config(integration_fixture_path("test_table_function_lateral"));
     test_clear_directory(config);

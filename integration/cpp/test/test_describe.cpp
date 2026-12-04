@@ -155,7 +155,10 @@ TEST_CASE("integration::cpp::describe::a parameter takes the type of its context
             {"SELECT a FROM s.t WHERE a + $1 > 0;", logical_type::BIGINT},
             {"SELECT upper($1);", logical_type::TEXT},
             {"SELECT coalesce($1, a) AS c FROM s.t;", logical_type::BIGINT},
-            {"SELECT a FROM s.t WHERE a = $1 AND b < $1;", logical_type::BIGINT}};
+            {"SELECT a FROM s.t WHERE a = $1 AND b < $1;", logical_type::BIGINT},
+            {"SELECT a FROM s.n WHERE name LIKE $1;", logical_type::TEXT},
+            {"SELECT a FROM s.n WHERE name NOT ILIKE $1;", logical_type::TEXT},
+            {"SELECT a FROM s.n WHERE name ~ $1;", logical_type::TEXT}};
         for (const auto& [sql, type] : cases) {
             INFO(sql);
             CHECK(parameters_of(db.described(session, sql)) == std::vector<logical_type>{type});

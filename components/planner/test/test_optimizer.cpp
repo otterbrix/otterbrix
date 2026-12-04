@@ -19,14 +19,17 @@
 #include <components/logical_plan/node_delete.hpp>
 #include <components/logical_plan/node_fk_cascade.hpp>
 #include <components/logical_plan/node_group.hpp>
+#include <components/logical_plan/node_having.hpp>
 #include <components/logical_plan/node_join.hpp>
 #include <components/logical_plan/node_match.hpp>
 #include <components/logical_plan/node_select.hpp>
 #include <components/logical_plan/node_sequence.hpp>
 #include <components/logical_plan/node_sort.hpp>
 #include <components/logical_plan/node_union.hpp>
+#include <components/logical_plan/node_update.hpp>
 #include <components/logical_plan/param_storage.hpp>
 #include <components/planner/optimizer.hpp>
+#include <components/planner/optimizer/rules/constant_folding.hpp>
 #include <components/planner/optimizer/rules/drop_redundant_distinct.hpp>
 #include <components/planner/optimizer/rules/eager_aggregation.hpp>
 #include <components/planner/optimizer/rules/hash_join.hpp>
@@ -2844,4 +2847,146 @@ TEST_CASE("optimizer::quantified_match_with_a_utinyint_mode_is_folded") {
     components::planner::optimize(&resource, node, params.get(), test_execution_context(), no_indexes());
 
     REQUIRE(static_cast<compare_expression_t*>(comp.get())->type() == compare_type::all_true);
+}
+
+namespace {
+    core::parameter_id_t bigint_literal(components::logical_plan::parameter_node_t* params, int64_t value) {
+        return params->add_parameter(components::vector::make_scalar(params->parameters().resource(), value),
+                                     components::vector::parameter_kind::literal);
+    }
+
+    void fold(std::pmr::memory_resource* resource,
+              const node_ptr& node,
+              components::logical_plan::parameter_node_t* params) {
+        components::planner::optimizer::fold_constants(resource, node, params, test_execution_context());
+    }
+
+    compare_type condition_type(const param_storage& condition) {
+        REQUIRE(is_expr(condition));
+        REQUIRE(as_expr(condition)->group() == expression_group::compare);
+        return static_cast<const compare_expression_t*>(as_expr(condition).get())->type();
+    }
+} // namespace
+
+TEST_CASE("optimizer::fold_constants::projected_computation") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto params = make_parameter_node(&resource);
+    auto sum = make_scalar_expression(&resource, scalar_type::add, key(&resource, "five"));
+    sum->set_result_type(components::types::complex_logical_type(components::types::logical_type::BIGINT));
+    sum->append_param(bigint_literal(params.get(), 2));
+    sum->append_param(bigint_literal(params.get(), 3));
+    auto group = make_node_group(&resource, std::vector<expression_ptr>{expression_ptr(sum)});
+
+    fold(&resource, group, params.get());
+
+    const auto& folded = group->expressions().front();
+    REQUIRE(folded->group() == expression_group::scalar);
+    const auto* constant = static_cast<const scalar_expression_t*>(folded.get());
+    REQUIRE(constant->type() == scalar_type::constant);
+    REQUIRE(constant->key().as_string() == "five");
+    REQUIRE(constant->params().size() == 1);
+    REQUIRE(params->parameter(as_parameter(constant->params().front())).get_value<int64_t>(0) == 5);
+}
+
+TEST_CASE("optimizer::fold_constants::case_arms") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto params = make_parameter_node(&resource);
+    const auto one = bigint_literal(params.get(), 1);
+    const auto first = bigint_literal(params.get(), 10);
+    const auto second = bigint_literal(params.get(), 20);
+    const auto third = bigint_literal(params.get(), 30);
+    const auto fallback = bigint_literal(params.get(), 40);
+
+    auto runtime = make_compare_expression(&resource, compare_type::gt, key(&resource, "x"), one);
+    auto mixed = make_scalar_expression(&resource, scalar_type::case_expr, key(&resource, "mixed"));
+    mixed->append_param(expression_ptr(runtime));
+    mixed->append_param(first);
+    mixed->append_param(expression_ptr(make_compare_expression(&resource, compare_type::all_false)));
+    mixed->append_param(second);
+    mixed->append_param(expression_ptr(make_compare_expression(&resource, compare_type::eq, one, one)));
+    mixed->append_param(third);
+    mixed->append_param(fallback);
+
+    auto only_else = make_scalar_expression(&resource, scalar_type::case_expr, key(&resource, "only_else"));
+    only_else->append_param(expression_ptr(make_compare_expression(&resource, compare_type::all_unknown)));
+    only_else->append_param(first);
+    only_else->append_param(fallback);
+
+    auto never = make_scalar_expression(&resource, scalar_type::case_expr, key(&resource, "never"));
+    never->append_param(expression_ptr(make_compare_expression(&resource, compare_type::all_false)));
+    never->append_param(first);
+    never->append_param(expression_ptr(make_compare_expression(&resource, compare_type::all_unknown)));
+    never->append_param(second);
+
+    auto group = make_node_group(
+        &resource,
+        std::vector<expression_ptr>{expression_ptr(mixed), expression_ptr(only_else), expression_ptr(never)});
+
+    fold(&resource, group, params.get());
+
+    const auto& mixed_params = mixed->params();
+    REQUIRE(mixed_params.size() == 3);
+    REQUIRE(condition_type(mixed_params[0]) == compare_type::gt);
+    REQUIRE(as_parameter(mixed_params[1]) == first);
+    REQUIRE(as_parameter(mixed_params[2]) == third);
+
+    const auto& only_else_params = only_else->params();
+    REQUIRE(only_else_params.size() == 2);
+    REQUIRE(condition_type(only_else_params[0]) == compare_type::all_true);
+    REQUIRE(as_parameter(only_else_params[1]) == fallback);
+
+    const auto& never_params = never->params();
+    REQUIRE(never_params.size() == 2);
+    REQUIRE(condition_type(never_params[0]) == compare_type::all_false);
+    REQUIRE(as_parameter(never_params[1]) == first);
+}
+
+TEST_CASE("optimizer::fold_constants::having_condition") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto params = make_parameter_node(&resource);
+    auto runtime =
+        make_compare_expression(&resource, compare_type::gt, key(&resource, "x"), bigint_literal(params.get(), 1));
+    auto both = make_compare_union_expression(&resource, compare_type::union_and);
+    both->append_child(runtime);
+    both->append_child(make_compare_expression(&resource, compare_type::all_true));
+    auto having = make_node_having(&resource, both);
+
+    fold(&resource, having, params.get());
+
+    REQUIRE(having->expressions().front().get() == runtime.get());
+}
+
+TEST_CASE("optimizer::fold_constants::update_values") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto params = make_parameter_node(&resource);
+    auto sum = make_scalar_expression(&resource, scalar_type::add, key(&resource, "x"));
+    sum->set_result_type(components::types::complex_logical_type(components::types::logical_type::BIGINT));
+    sum->append_param(bigint_literal(params.get(), 2));
+    sum->append_param(bigint_literal(params.get(), 3));
+    const auto fallback = bigint_literal(params.get(), 7);
+    auto choice = make_scalar_expression(&resource, scalar_type::case_expr, key(&resource, "y"));
+    choice->append_param(expression_ptr(make_compare_expression(&resource, compare_type::all_false)));
+    choice->append_param(bigint_literal(params.get(), 1));
+    choice->append_param(fallback);
+    std::pmr::vector<expression_ptr> updates(&resource);
+    updates.emplace_back(sum);
+    updates.emplace_back(choice);
+    auto match = make_node_match(&resource,
+                                 qualified_name_t{core::schema_t{database_name}, core::relname_t{collection_name}},
+                                 make_compare_expression(&resource, compare_type::all_true));
+    auto update = make_node_update(&resource, match, make_node_limit(&resource, limit_t::all()), updates);
+
+    fold(&resource, update, params.get());
+
+    const auto& folded = update->updates().front();
+    REQUIRE(folded->group() == expression_group::scalar);
+    const auto* constant = static_cast<const scalar_expression_t*>(folded.get());
+    REQUIRE(constant->type() == scalar_type::constant);
+    REQUIRE(constant->key().as_string() == "x");
+    REQUIRE(params->parameter(as_parameter(constant->params().front())).get_value<int64_t>(0) == 5);
+
+    const auto& choice_params = choice->params();
+    REQUIRE(choice_params.size() == 2);
+    REQUIRE(condition_type(choice_params[0]) == compare_type::all_true);
+    REQUIRE(as_parameter(choice_params[1]) == fallback);
 }

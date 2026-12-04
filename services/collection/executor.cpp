@@ -663,7 +663,7 @@ namespace services::collection::executor {
                 resolves.ensure(resource(), components::logical_plan::resolve_kind::table).add(std::move(entry));
                 std::pmr::vector<components::logical_plan::node_ptr> nodes{resource()};
                 nodes.push_back(resolves.tables);
-                services::context_storage_t resolve_storage{resource(), log_.clone(), session_ctx.settings};
+                services::context_storage_t resolve_storage{resource(), log_.clone(), session_ctx.execution_context()};
                 auto resolved =
                     co_await run_resolve_subplan_(session, session_ctx, resolve_storage, &resolves, std::move(nodes));
                 if (resolved.cursor->is_error()) {
@@ -1506,7 +1506,7 @@ namespace services::collection::executor {
             failed.contains_error()) {
             co_return execute_result_t{make_cursor(resource(), std::move(failed))};
         }
-        const components::graph_execution_context settings{.timezone_offset = session_ctx.settings.timezone_offset};
+        const components::graph_execution_context settings = session_ctx.execution_context();
         std::pmr::vector<components::vector::vector_t> values{resource()};
         values.reserve(arguments.size());
         for (std::size_t i = 0; i < arguments.size(); ++i) {
@@ -2951,7 +2951,7 @@ namespace services::collection::executor {
                     }
                     const auto signatures = function->get_signatures();
                     return std::any_of(signatures.begin(), signatures.end(), [&](const auto& signature) {
-                        return signature.matches_inputs(node->inputs());
+                        return !signature.variadic && signature.matches_inputs(node->inputs());
                     });
                 };
                 const bool builtin = std::any_of(named.begin(), named.end(), builtin_overload);
@@ -3246,7 +3246,7 @@ namespace services::collection::executor {
                                   plan.catalog_resolves);
             register_registry_change_names(resource(), plan.sub_queries.back().get(), plan.catalog_resolves);
         }
-        services::context_storage_t context_storage(resource(), log_.clone(), session_ctx.settings);
+        services::context_storage_t context_storage(resource(), log_.clone(), session_ctx.execution_context());
         context_storage.place = place;
         context_storage.disk_address = disk_address_;
 

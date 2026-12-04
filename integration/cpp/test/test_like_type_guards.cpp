@@ -3,10 +3,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-// A non-string LIKE pattern constant is rejected at transform time ("LIKE: right side
-// must be a string"). These cases pin the rejection across every position that lowers
-// LIKE there — WHERE, CASE WHEN, JOIN ON, for LIKE / NOT LIKE / ILIKE, with integer and
-// float patterns, over typed and computing tables — plus string-pattern controls.
+// A non-string LIKE pattern is refused: like_match takes a TEXT pattern and no number converts to it
+// implicitly. These cases pin the refusal across every position that lowers LIKE — WHERE, CASE WHEN,
+// JOIN ON, for LIKE / NOT LIKE / ILIKE, with integer and float patterns, over typed and computing
+// tables — plus string-pattern controls.
 
 namespace {
 

@@ -1146,6 +1146,18 @@ TEST_CASE("components::compute::string::regexp_like_takes_no_match_mode") {
     REQUIRE(res.has_error());
 }
 
+// A mode without glob is `~`: PostgreSQL's regular expression, '.' taking a newline and a character.
+TEST_CASE("components::compute::string::regexp_like_match_mode_of_regex") {
+    using components::vector::operations::match_flags_t;
+    string_registry_fixture fx;
+    REQUIRE(like_matched(fx, like_mode_chunk(&fx.resource, "a\nc", "^a.c$", match_flags_t{})));
+    REQUIRE(like_matched(fx, like_mode_chunk(&fx.resource, "\xC3\xA9", "^.$", match_flags_t{})));
+    REQUIRE(
+        like_matched(fx,
+                     like_mode_chunk(&fx.resource, "\xC3\x89", "\xC3\xA9", match_flags_t{.case_insensitive = true})));
+    REQUIRE_FALSE(like_matched(fx, like_mode_chunk(&fx.resource, "a\nc", "^a.c$", match_flags_t{.negate = true})));
+}
+
 TEST_CASE("components::compute::string::regexp_like_match_mode_of_like") {
     using components::vector::operations::match_flags_t;
     string_registry_fixture fx;
@@ -1160,6 +1172,8 @@ TEST_CASE("components::compute::string::regexp_like_match_mode_of_like") {
     REQUIRE(like_matched(fx, like_mode_chunk(&fx.resource, "abc", "^a.c$", match_flags_t{})));
     REQUIRE(like_matched(fx, like_mode_chunk(&fx.resource, "caf\xE9", "caf_", match_flags_t{.glob = true})));
     REQUIRE_FALSE(like_matched(fx, like_mode_chunk(&fx.resource, "\xC3\xA9", "_", match_flags_t{.glob = true})));
+    REQUIRE(like_matched(fx, like_mode_chunk(&fx.resource, "a\nb", "a_b", match_flags_t{.glob = true})));
+    REQUIRE(like_matched(fx, like_mode_chunk(&fx.resource, "a\nb", "%", match_flags_t{.glob = true})));
 
     auto* fn = fx.get("like_match");
     REQUIRE(fn != nullptr);

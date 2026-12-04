@@ -7,8 +7,8 @@
 #include <components/logical_plan/node_select.hpp>
 
 #include <algorithm>
-#include <limits>
 #include <core/tracy/tracy.hpp>
+#include <limits>
 
 namespace components::planner::optimizer {
 

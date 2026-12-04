@@ -19,7 +19,7 @@ using key = components::expressions::key_t;
 using id_par = core::parameter_id_t;
 
 static constexpr int kNumInserts = 100;
-static const std::string udf1_name = "concat";
+static const std::string udf1_name = "join_text";
 static const std::string udf2_name = "mult";
 static const std::string udf3_name = "is_even";
 static const std::string udf4_name = "modulo";
@@ -55,11 +55,12 @@ concat_finalize(kernel_context&, aggregate_states_t states, uint64_t first, uint
     return core::error_t::no_error();
 }
 
-core::pmr::polymorphic_unique_ptr<aggregate_function> make_concat_func(std::pmr::memory_resource* resource) {
+core::pmr::polymorphic_unique_ptr<aggregate_function> make_concat_func(std::pmr::memory_resource* resource,
+                                                                       std::string_view name = udf1_name) {
     function_doc doc{resource, "short_doc", "full_doc", {"arg"}, false};
 
     auto fn = core::pmr::make_polymorphic_unique<aggregate_function>(resource,
-                                                                     udf1_name,
+                                                                     name,
                                                                      arity::unary(),
                                                                      doc,
                                                                      size_t{1},
@@ -280,7 +281,7 @@ TEST_CASE("integration::cpp::test_udfs") {
         {
             auto session = otterbrix::session_id_t();
             auto cur = dispatcher->execute_sql(session,
-                                               R"_(SELECT count, concat(count_str) AS result )_"
+                                               R"_(SELECT count, join_text(count_str) AS result )_"
                                                R"_(FROM TestDatabase.TestCollection )_"
                                                R"_(GROUP BY count )_"
                                                R"_(ORDER BY count DESC;)_");
@@ -459,12 +460,12 @@ TEST_CASE("integration::cpp::test_udfs") {
         }
     }
 
-    INFO("use udf after udf is deleted");
+    INFO("call of an unregistered udf");
     {
         {
             auto session = otterbrix::session_id_t();
             auto cur = dispatcher->execute_sql(session,
-                                               R"_(SELECT count, concat(count_str) AS result )_"
+                                               R"_(SELECT count, missing_func(count_str) AS result )_"
                                                R"_(FROM TestDatabase.TestCollection )_"
                                                R"_(GROUP BY count )_"
                                                R"_(ORDER BY count DESC;)_");
@@ -472,6 +473,54 @@ TEST_CASE("integration::cpp::test_udfs") {
             REQUIRE(cur->get_error().type == core::error_code_t::unrecognized_function);
         }
     }
+}
+
+// The built-in concat takes any number of arguments of any type; a user function of that name and of one text
+// argument is the closer fit for a call with one.
+TEST_CASE("integration::cpp::test_udfs::name shared with a variadic builtin") {
+    auto config = test_create_config(integration_fixture_path("test_udfs_shared_name"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+
+    auto exec = [&](const std::string& sql) {
+        auto session = otterbrix::session_id_t();
+        return dispatcher->execute_sql(session, sql);
+    };
+    auto answers = [&](const std::string& sql, std::initializer_list<std::string_view> expected) {
+        auto cur = exec(sql);
+        INFO(sql << " error: " << (cur->is_error() ? cur->get_error().what : ""));
+        REQUIRE(cur->is_success());
+        REQUIRE(cur->size() == expected.size());
+        uint64_t row = 0;
+        for (const auto value : expected) {
+            auto cell = cur->get<std::string_view>(0, row++);
+            REQUIRE_FALSE(cell.has_error());
+            CHECK(cell.value() == value);
+        }
+    };
+    REQUIRE(exec("CREATE SCHEMA d;")->is_success());
+    REQUIRE(exec("CREATE TABLE d.t (v TEXT);")->is_success());
+    REQUIRE(exec("INSERT INTO d.t (v) VALUES ('a'), ('a'), ('a');")->is_success());
+
+    answers("SELECT concat(v) FROM d.t;", {"a", "a", "a"});
+    {
+        auto session = otterbrix::session_id_t();
+        REQUIRE_FALSE(
+            dispatcher->register_udf(session, make_concat_func(dispatcher->resource(), "concat")).contains_error());
+    }
+    answers("SELECT concat(v) FROM d.t;", {"aaa"});
+    answers("SELECT concat(v, 1) FROM d.t;", {"a1", "a1", "a1"});
+    {
+        auto session = otterbrix::session_id_t();
+        REQUIRE_FALSE(dispatcher->unregister_udf(session, "concat", {types::logical_type::TEXT}).contains_error());
+    }
+    answers("SELECT concat(v) FROM d.t;", {"a", "a", "a"});
+    {
+        auto session = otterbrix::session_id_t();
+        REQUIRE(dispatcher->unregister_udf(session, "concat", {types::logical_type::TEXT}).contains_error());
+    }
+    answers("SELECT concat(v) FROM d.t;", {"a", "a", "a"});
 }
 
 namespace {

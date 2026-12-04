@@ -1,16 +1,19 @@
 #include "constant_folding.hpp"
 
+#include <components/expressions/aggregate_expression.hpp>
 #include <components/expressions/cast_expression.hpp>
 #include <components/expressions/compare_expression.hpp>
+#include <components/expressions/function_expression.hpp>
 #include <components/expressions/scalar_expression.hpp>
 #include <components/logical_plan/forward.hpp>
+#include <components/logical_plan/node_update.hpp>
 #include <components/types/tri_bool.hpp>
 #include <components/vector/operations/apply_operator.hpp>
 #include <components/vector/operations/apply_quantified.hpp>
 
+#include <core/tracy/tracy.hpp>
 #include <limits>
 #include <optional>
-#include <core/tracy/tracy.hpp>
 
 namespace components::planner::optimizer {
 
@@ -343,7 +346,64 @@ namespace components::planner::optimizer {
                 if (const auto id = try_fold_cast(*cast, parameters, ctx)) {
                     slot = *id;
                 }
+            } else {
+                fold_expression(resource, nested, parameters, ctx);
             }
+        }
+
+        // The value of a condition folding settled; false when it is left for the runtime.
+        bool settled_condition(const param_storage& condition, types::tri_bool_t* value) {
+            if (!is_expr(condition)) {
+                return false;
+            }
+            const auto& expr = as_expr(condition);
+            if (!expr || expr->group() != expression_group::compare) {
+                return false;
+            }
+            const auto type = static_cast<const compare_expression_t*>(expr.get())->type();
+            if (!is_folded_constant(type)) {
+                return false;
+            }
+            *value = folded_value(type);
+            return true;
+        }
+
+        // Drops the arms whose WHEN folded to FALSE or UNKNOWN; a WHEN folded to TRUE ends the CASE.
+        void prune_case(std::pmr::memory_resource* resource, scalar_expression_t* choice) {
+            auto& params = choice->params();
+            const size_t arm_count = params.size() / 2;
+            const bool has_else = params.size() % 2 == 1;
+            std::pmr::vector<param_storage> kept(params.get_allocator().resource());
+            bool ended = false;
+            for (size_t arm = 0; arm < arm_count && !ended; arm++) {
+                auto value = types::tri_bool_t::unknown;
+                if (!settled_condition(params[arm * 2], &value)) {
+                    kept.push_back(std::move(params[arm * 2]));
+                    kept.push_back(std::move(params[arm * 2 + 1]));
+                    continue;
+                }
+                if (value != types::tri_bool_t::yes) {
+                    continue;
+                }
+                ended = true;
+                // The arm every row reaches is the ELSE of the arms before it.
+                if (kept.empty()) {
+                    kept.push_back(std::move(params[arm * 2]));
+                }
+                kept.push_back(std::move(params[arm * 2 + 1]));
+            }
+            if (!ended && has_else) {
+                if (kept.empty()) {
+                    kept.push_back(expression_ptr{make_compare_expression(resource, compare_type::all_true)});
+                }
+                kept.push_back(std::move(params.back()));
+            }
+            // No arm is ever taken and there is no ELSE: the first arm stays, under its folded WHEN, for a NULL.
+            if (kept.empty()) {
+                kept.push_back(std::move(params[0]));
+                kept.push_back(std::move(params[1]));
+            }
+            params = std::move(kept);
         }
 
         bool fold_scalar(std::pmr::memory_resource* resource,
@@ -356,7 +416,20 @@ namespace components::planner::optimizer {
                 }
                 promote_slot(resource, param, parameters, ctx);
             }
+            if (scalar->type() == scalar_type::case_expr) {
+                prune_case(resource, scalar);
+                return false;
+            }
             return try_fold_scalar(*scalar, parameters, ctx);
+        }
+
+        void fold_arguments(std::pmr::memory_resource* resource,
+                            std::pmr::vector<param_storage>& arguments,
+                            parameter_node_t* parameters,
+                            const graph_execution_context& ctx) {
+            for (auto& argument : arguments) {
+                promote_slot(resource, argument, parameters, ctx);
+            }
         }
 
         void fold_compare(std::pmr::memory_resource* resource,
@@ -419,8 +492,55 @@ namespace components::planner::optimizer {
                     comp->children().size() == 1) {
                     expr = comp->children().front();
                 }
+            } else if (expr->group() == expression_group::function) {
+                fold_arguments(resource, static_cast<function_expression_t*>(expr.get())->args(), parameters, ctx);
+            } else if (expr->group() == expression_group::aggregate) {
+                fold_arguments(resource, static_cast<aggregate_expression_t*>(expr.get())->params(), parameters, ctx);
+            } else if (expr->group() == expression_group::cast) {
+                promote_slot(resource, static_cast<cast_expression_t*>(expr.get())->child(), parameters, ctx);
             }
             return false;
+        }
+
+        // A computation folded to one value stays an expression: the node lists its output by the expression's key.
+        expression_ptr
+        make_folded(std::pmr::memory_resource* resource, const expression_ptr& original, core::parameter_id_t id) {
+            auto constant = make_scalar_expression(resource, scalar_type::constant, original->key());
+            constant->append_param(id);
+            constant->set_result_type(original->result_type());
+            return expression_ptr{constant};
+        }
+
+        void fold_root(std::pmr::memory_resource* resource,
+                       expression_ptr& expr,
+                       parameter_node_t* parameters,
+                       const graph_execution_context& ctx) {
+            if (!expr) {
+                return;
+            }
+            if (fold_expression(resource, expr, parameters, ctx)) {
+                const auto id = as_parameter(static_cast<scalar_expression_t*>(expr.get())->params()[0]);
+                expr = make_folded(resource, expr, id);
+                return;
+            }
+            if (expr->group() == expression_group::cast) {
+                if (const auto id = try_fold_cast(*static_cast<cast_expression_t*>(expr.get()), parameters, ctx)) {
+                    expr = make_folded(resource, expr, *id);
+                }
+            }
+        }
+
+        // The nodes whose expressions the executor computes.
+        bool computes_expressions(node_type type) noexcept {
+            switch (type) {
+                case node_type::match_t:
+                case node_type::having_t:
+                case node_type::join_t:
+                case node_type::group_t:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
     } // namespace
@@ -447,11 +567,17 @@ namespace components::planner::optimizer {
         }
 
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
-            if ((*it)->type() != logical_plan::node_type::match_t) {
+            if ((*it)->type() == logical_plan::node_type::update_t) {
+                for (auto& value : static_cast<logical_plan::node_update_t*>(it->get())->updates()) {
+                    fold_root(resource, value, parameters, ctx);
+                }
+                continue;
+            }
+            if (!computes_expressions((*it)->type())) {
                 continue;
             }
             for (auto& expr : (*it)->expressions()) {
-                fold_expression(resource, expr, parameters, ctx);
+                fold_root(resource, expr, parameters, ctx);
             }
         }
     }

@@ -340,6 +340,11 @@ namespace components::sql::transform {
                op == "~" || op == "<<" || op == ">>";
     }
 
+    // [NOT] [I]LIKE (~~ ~~* !~~ !~~*) and the regular expression matches ~ ~* !~ !~*
+    bool is_match_operator(std::string_view op);
+    // A match: any match operator but a prefix `~`, the bitwise NOT
+    bool is_match_expression(const A_Expr* node, std::string_view op);
+
     // Peels every `+`-layer off an expression; returns nullptr for a malformed `+` with no operand.
     inline Node* strip_unary_plus(Node* node) {
         while (node && nodeTag(node) == T_A_Expr) {

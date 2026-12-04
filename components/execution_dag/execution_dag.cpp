@@ -26,15 +26,6 @@ namespace components::execution_dag {
         return (*storage_)[output_indices_[n]];
     }
 
-    const bool* execution_node_t::active_rows() const {
-        if (constraint_slot_ == invalid_slot) {
-            return nullptr;
-        }
-        assert(storage_ && "execution node is not attached to a graph storage");
-        assert(constraint_slot_ < storage_->size());
-        return (*storage_)[constraint_slot_].data<bool>();
-    }
-
     uint64_t execution_node_t::input_size(size_t n) const {
         assert(sizes_ && "execution node is not attached to a graph storage");
         return sizes_[input_indices_[n]];
@@ -70,6 +61,71 @@ namespace components::execution_dag {
         return core::error_t::no_error();
     }
 
+    namespace {
+
+        // The positions of the active rows, in order.
+        struct active_rows_t {
+            vector::indexing_vector_t rows;
+            uint64_t count{0};
+        };
+
+        active_rows_t select_active(std::pmr::memory_resource* resource, const bool* active, uint64_t count) {
+            active_rows_t selected{vector::indexing_vector_t(resource, count)};
+            for (uint64_t row = 0; row < count; row++) {
+                if (active[row]) {
+                    selected.rows.set_index(selected.count++, row);
+                }
+            }
+            return selected;
+        }
+
+        // Puts the packed values back on their rows; every other row is NULL, so nothing reads what it holds.
+        void scatter_active(const vector::vector_t& packed,
+                            const active_rows_t& selected,
+                            uint64_t count,
+                            vector::vector_t* target) {
+            uint64_t next = 0;
+            for (uint64_t row = 0; row < count; row++) {
+                if (next == selected.count || selected.rows.get_index(next) != row) {
+                    target->set_null(row, true);
+                    continue;
+                }
+                if (packed.is_null(next)) {
+                    target->set_null(row, true);
+                } else {
+                    target->set_null(row, false);
+                    vector::vector_ops::copy(packed, *target, next + 1, next, row);
+                }
+                next++;
+            }
+        }
+
+        // Applies a kernel that knows of no mask to the active rows alone.
+        template<typename apply_t>
+        core::error_t apply_active(std::pmr::memory_resource* resource,
+                                   const vector::vector_t& source,
+                                   vector::vector_t* target,
+                                   const bool* active,
+                                   uint64_t count,
+                                   const apply_t& apply) {
+            if (active == nullptr) {
+                return apply(source, target, count);
+            }
+            const auto selected = select_active(resource, active, count);
+            vector::vector_t values(resource, source.type(), selected.count);
+            if (source.type().type() != types::logical_type::NA) {
+                vector::vector_ops::copy(source, values, selected.rows, selected.count, 0, 0);
+            }
+            vector::vector_t result(resource, target->type(), selected.count);
+            if (auto error = apply(values, &result, selected.count); error.contains_error()) {
+                return error;
+            }
+            scatter_active(result, selected, count, target);
+            return core::error_t::no_error();
+        }
+
+    } // namespace
+
     cast_node_t::cast_node_t(std::pmr::memory_resource* resource,
                              casts::cast_kind kind,
                              slot_id_t input,
@@ -78,15 +134,18 @@ namespace components::execution_dag {
         , kind_(kind) {}
 
     core::error_t cast_node_t::process(const graph_execution_context& context, uint64_t count) {
+        const auto apply = [&](const vector::vector_t& values, vector::vector_t* result, uint64_t rows) {
+            return cast_(kind_, values, result, context, rows);
+        };
         // Composite casts walk the raw offsets and children, which only a flat vector lays out by row.
         const vector::vector_t& source = input(0);
         if (source.type().is_nested() && source.get_vector_type() != vector::vector_type::FLAT) {
             vector::vector_t flat(resource(), source.type(), false, false, 0);
             flat.reference(source);
             flat.flatten(count);
-            return cast_(kind_, flat, &output(0), context, count);
+            return apply_active(resource(), flat, &output(0), active_rows(), count, apply);
         }
-        return cast_(kind_, source, &output(0), context, count);
+        return apply_active(resource(), source, &output(0), active_rows(), count, apply);
     }
 
     core::error_t cast_node_t::validate() const {
@@ -278,7 +337,14 @@ namespace components::execution_dag {
         if (input_indices_.size() == 2) {
             return vector::operations::apply_binary(op_, input(0), input(1), &output(0), context, count, active_rows());
         }
-        return vector::operations::apply_unary(op_, input(0), &output(0), context, count);
+        return apply_active(resource(),
+                            input(0),
+                            &output(0),
+                            active_rows(),
+                            count,
+                            [&](const vector::vector_t& values, vector::vector_t* result, uint64_t rows) {
+                                return vector::operations::apply_unary(op_, values, result, context, rows);
+                            });
     }
 
     core::error_t operator_node_t::validate() const {
@@ -369,11 +435,14 @@ namespace components::execution_dag {
 
     core::error_t case_when_node_t::process(const graph_execution_context&, uint64_t count) {
         const size_t arms = input_indices_.size();
+        const bool* active = active_rows();
         for (uint64_t row = 0; row < count; row++) {
+            // A row the mask excludes belongs to no arm, the DEFAULT one included.
+            const bool is_active = active == nullptr || active[row];
             // An UNKNOWN condition claims nothing but does not stop the search, same as a false one:
             // SQL only takes the arm whose WHEN is TRUE.
-            size_t chosen = arms;
-            for (size_t arm = 0; arm < arms; arm++) {
+            size_t chosen = is_active ? arms : arms + 1;
+            for (size_t arm = 0; is_active && arm < arms; arm++) {
                 const vector::vector_t& condition = input(arm);
                 if (!condition.is_null(row) && condition.get_value<bool>(row)) {
                     chosen = arm;
@@ -387,6 +456,16 @@ namespace components::execution_dag {
             }
         }
         return core::error_t::no_error();
+    }
+
+    void case_when_node_t::process_inactive(uint64_t count) {
+        for (size_t arm = 0; arm < output_indices_.size(); arm++) {
+            vector::vector_t& mask = output(arm);
+            for (uint64_t row = 0; row < count; row++) {
+                mask.set_null(row, false);
+                mask.set_value(row, false);
+            }
+        }
     }
 
     core::error_t case_when_node_t::validate() const {
@@ -527,19 +606,36 @@ namespace components::execution_dag {
             }
             return core::error_t::no_error();
         }
+        const bool* active = active_rows();
+        auto selected = active_rows_t{vector::indexing_vector_t(resource()), count};
+        if (active != nullptr) {
+            selected = select_active(resource(), active, count);
+        }
+        const bool packs = selected.count < count;
+        if (packs) {
+            vector::data_chunk_t packed(resource(), arguments.types(), selected.count);
+            arguments.copy(packed, selected.rows, selected.count, 0);
+            arguments = std::move(packed);
+        }
         auto result = executor_->execute(arguments);
         if (result.has_error()) {
             return result.error();
         }
         auto& chunk = result.value();
-        assert(chunk.size() == count);
+        assert(chunk.size() == selected.count);
         if (chunk.column_count() != output_indices_.size()) {
             return core::error_t(
                 core::error_code_t::internal_error,
                 std::pmr::string{"execution graph: function returned an unexpected column count", resource()});
         }
         for (size_t position = 0; position < output_indices_.size(); position++) {
-            output(position).reference(chunk.data[position]);
+            if (!packs) {
+                output(position).reference(chunk.data[position]);
+                continue;
+            }
+            vector::vector_t scattered(resource(), chunk.data[position].type(), count);
+            scatter_active(chunk.data[position], selected, count, &scattered);
+            output(position).reference(scattered);
         }
         return core::error_t::no_error();
     }
@@ -591,6 +687,17 @@ namespace components::execution_dag {
         placed_ = false;
     }
 
+    constant_node_t::constant_node_t(std::pmr::memory_resource* resource, types::tri_bool_t value, slot_id_t output)
+        : execution_node_t(resource, slot_list_t(resource), slot_list_t({output}, resource))
+        , value_(value) {}
+
+    core::error_t constant_node_t::process(const graph_execution_context&, uint64_t) {
+        output(0).set_vector_type(vector::vector_type::CONSTANT);
+        output(0).set_null(0, value_ == types::tri_bool_t::unknown);
+        output(0).set_value(0, value_ == types::tri_bool_t::yes);
+        return core::error_t::no_error();
+    }
+
     membership_node_t::membership_node_t(std::pmr::memory_resource* resource,
                                          operators::operator_code op,
                                          vector::operations::quantifier kind,
@@ -633,7 +740,9 @@ namespace components::execution_dag {
                                                     &output(0),
                                                     count,
                                                     active_rows(),
-                                                    is_constant_set_ ? &prepared_ : nullptr);
+                                                    // A CASE under another's mask varies by row over constant inputs.
+                                                    is_constant_set_ && input_size(1) == unconstrained_rows ? &prepared_
+                                                                                                            : nullptr);
     }
 
     execution_dag_t::execution_dag_t(std::pmr::memory_resource* resource, uint64_t capacity)
@@ -716,6 +825,13 @@ namespace components::execution_dag {
         return append(new parameter_node_t(resource_, id, output));
     }
 
+    node_id_t execution_dag_t::add_constant(types::tri_bool_t value) {
+        auto output = declare_slot();
+        slots_[output].constant = true;
+        set_slot_type(output, types::complex_logical_type{types::logical_type::BOOLEAN});
+        return append(new constant_node_t(resource_, value, output));
+    }
+
     node_id_t execution_dag_t::add_membership(operators::operator_code op,
                                               vector::operations::quantifier kind,
                                               slot_id_t probe,
@@ -748,7 +864,7 @@ namespace components::execution_dag {
         if (slots_[slot].bound) {
             return true;
         }
-        if (slots_[slot].parameter) {
+        if (slots_[slot].constant) {
             return false;
         }
         for (const auto& node : nodes_) {
@@ -756,7 +872,7 @@ namespace components::execution_dag {
             if (std::find(outputs.begin(), outputs.end(), slot) == outputs.end()) {
                 continue;
             }
-            if (node->reduces() || node->input_indices().empty()) {
+            if (node->reduces() || node->is_volatile() || node->input_indices().empty()) {
                 return true;
             }
             for (auto input : node->input_indices()) {
@@ -1040,6 +1156,10 @@ namespace components::execution_dag {
             for (auto slot : node.input_indices()) {
                 reads_grouped[id] = reads_grouped[id] || grouped[slot];
             }
+            // Under a mask that is per group, a node runs per group as well.
+            if (node.constraint_slot() != invalid_slot) {
+                reads_grouped[id] = reads_grouped[id] || grouped[node.constraint_slot()];
+            }
             for (auto slot : node.output_indices()) {
                 grouped[slot] = grouped[slot] || node.reduces() || reads_grouped[id];
             }
@@ -1103,8 +1223,13 @@ namespace components::execution_dag {
         for (auto slot : node->input_indices()) {
             count = std::min(count, slot_sizes_[slot]);
         }
-        // A reduction folds every row of the chunk it is handed, even over constant arguments (count(1)).
-        if (node->reduces() && count == unconstrained_rows) {
+        const slot_id_t constraint = node->constraint_slot();
+        if (constraint != invalid_slot && node->follows_constraint()) {
+            count = std::min(count, slot_sizes_[constraint]);
+        }
+        // A reduction folds every row of the chunk it is handed, even over constant arguments (count(1)), and a
+        // volatile call answers every one.
+        if ((node->reduces() || node->is_volatile()) && count == unconstrained_rows) {
             count = ambient;
         }
         // The outputs' sizes are set here alone: a constant node processes one row, yet its outputs stay
@@ -1117,8 +1242,21 @@ namespace components::execution_dag {
         // handed.
         const bool constant = count == unconstrained_rows && !node->input_indices().empty();
         const uint64_t execute_over = node->input_indices().empty() ? ambient : (constant ? uint64_t{1} : count);
-        auto error = node->process(context, execute_over);
-        if (error.contains_error()) {
+        // What no row asks for is not computed; what is the same for every row is computed when any row asks.
+        bool any_active = true;
+        node->set_active_rows(nullptr);
+        if (constraint != invalid_slot && !node->input_indices().empty()) {
+            const bool* mask = data_storage_[constraint].data<bool>();
+            const bool constant_mask = slot_sizes_[constraint] == unconstrained_rows;
+            const uint64_t mask_rows = constant_mask ? uint64_t{1} : slot_sizes_[constraint];
+            any_active = std::find(mask, mask + mask_rows, true) != mask + mask_rows;
+            if (!constant && !constant_mask) {
+                node->set_active_rows(mask);
+            }
+        }
+        if (!any_active) {
+            node->process_inactive(execute_over);
+        } else if (auto error = node->process(context, execute_over); error.contains_error()) {
             return error;
         }
         if (constant) {

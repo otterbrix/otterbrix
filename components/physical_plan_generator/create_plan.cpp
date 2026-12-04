@@ -322,7 +322,7 @@ namespace services::planner {
             case node_type::allocate_oids_t:
                 return impl::create_plan_allocate_oids(context, node);
             case node_type::function_t:
-                return impl::create_plan_function(context, function_registry, node);
+                return impl::create_plan_function(context, node);
             case node_type::remote_t:
                 return impl::create_plan_remote(context, node);
             default:

@@ -406,7 +406,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 30> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 211> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -436,7 +436,188 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"date_trunc", 26},
         std::pair<std::string, function_uid>{"date_part", 27},
         std::pair<std::string, function_uid>{"timezone", 28},
-        std::pair<std::string, function_uid>{"format_type", 29}};
+        std::pair<std::string, function_uid>{"format_type", 29},
+        std::pair<std::string, function_uid>{"btrim", 30},
+        std::pair<std::string, function_uid>{"ltrim", 31},
+        std::pair<std::string, function_uid>{"rtrim", 32},
+        std::pair<std::string, function_uid>{"lpad", 33},
+        std::pair<std::string, function_uid>{"rpad", 34},
+        std::pair<std::string, function_uid>{"repeat", 35},
+        std::pair<std::string, function_uid>{"replace", 36},
+        std::pair<std::string, function_uid>{"reverse", 37},
+        std::pair<std::string, function_uid>{"translate", 38},
+        std::pair<std::string, function_uid>{"overlay", 39},
+        std::pair<std::string, function_uid>{"initcap", 40},
+        std::pair<std::string, function_uid>{"substr", 41},
+        std::pair<std::string, function_uid>{"left", 42},
+        std::pair<std::string, function_uid>{"right", 43},
+        std::pair<std::string, function_uid>{"position", 44},
+        std::pair<std::string, function_uid>{"strpos", 45},
+        std::pair<std::string, function_uid>{"split_part", 46},
+        std::pair<std::string, function_uid>{"starts_with", 47},
+        std::pair<std::string, function_uid>{"char_length", 48},
+        std::pair<std::string, function_uid>{"character_length", 49},
+        std::pair<std::string, function_uid>{"octet_length", 50},
+        std::pair<std::string, function_uid>{"bit_length", 51},
+        std::pair<std::string, function_uid>{"ascii", 52},
+        std::pair<std::string, function_uid>{"chr", 53},
+        std::pair<std::string, function_uid>{"unistr", 54},
+        std::pair<std::string, function_uid>{"md5", 55},
+        std::pair<std::string, function_uid>{"to_hex", 56},
+        std::pair<std::string, function_uid>{"to_oct", 57},
+        std::pair<std::string, function_uid>{"to_bin", 58},
+        std::pair<std::string, function_uid>{"quote_literal", 59},
+        std::pair<std::string, function_uid>{"quote_nullable", 60},
+        std::pair<std::string, function_uid>{"regexp_count", 61},
+        std::pair<std::string, function_uid>{"regexp_instr", 62},
+        std::pair<std::string, function_uid>{"regexp_substr", 63},
+        std::pair<std::string, function_uid>{"concat", 64},
+        std::pair<std::string, function_uid>{"concat_ws", 65},
+        std::pair<std::string, function_uid>{"format", 66},
+        std::pair<std::string, function_uid>{"quote_ident", 67},
+        std::pair<std::string, function_uid>{"regexp_match", 68},
+        std::pair<std::string, function_uid>{"regexp_split_to_array", 69},
+        std::pair<std::string, function_uid>{"string_to_array", 70},
+        std::pair<std::string, function_uid>{"parse_ident", 71},
+        std::pair<std::string, function_uid>{"pg_client_encoding", 72},
+        std::pair<std::string, function_uid>{"regexp_matches", 73},
+        std::pair<std::string, function_uid>{"regexp_split_to_table", 74},
+        std::pair<std::string, function_uid>{"string_to_table", 75},
+        std::pair<std::string, function_uid>{"textcat", 76},
+        std::pair<std::string, function_uid>{"power", 77},
+        std::pair<std::string, function_uid>{"ceil", 78},
+        std::pair<std::string, function_uid>{"ceiling", 79},
+        std::pair<std::string, function_uid>{"floor", 80},
+        std::pair<std::string, function_uid>{"round", 81},
+        std::pair<std::string, function_uid>{"trunc", 82},
+        std::pair<std::string, function_uid>{"sign", 83},
+        std::pair<std::string, function_uid>{"mod", 84},
+        std::pair<std::string, function_uid>{"div", 85},
+        std::pair<std::string, function_uid>{"exp", 86},
+        std::pair<std::string, function_uid>{"ln", 87},
+        std::pair<std::string, function_uid>{"log10", 88},
+        std::pair<std::string, function_uid>{"log", 89},
+        std::pair<std::string, function_uid>{"pi", 90},
+        std::pair<std::string, function_uid>{"degrees", 91},
+        std::pair<std::string, function_uid>{"radians", 92},
+        std::pair<std::string, function_uid>{"gcd", 93},
+        std::pair<std::string, function_uid>{"lcm", 94},
+        std::pair<std::string, function_uid>{"scale", 95},
+        std::pair<std::string, function_uid>{"min_scale", 96},
+        std::pair<std::string, function_uid>{"width_bucket", 97},
+        std::pair<std::string, function_uid>{"erf", 98},
+        std::pair<std::string, function_uid>{"erfc", 99},
+        std::pair<std::string, function_uid>{"gamma", 100},
+        std::pair<std::string, function_uid>{"lgamma", 101},
+        std::pair<std::string, function_uid>{"random", 102},
+        std::pair<std::string, function_uid>{"random_normal", 103},
+        std::pair<std::string, function_uid>{"sin", 104},
+        std::pair<std::string, function_uid>{"cos", 105},
+        std::pair<std::string, function_uid>{"tan", 106},
+        std::pair<std::string, function_uid>{"cot", 107},
+        std::pair<std::string, function_uid>{"asin", 108},
+        std::pair<std::string, function_uid>{"acos", 109},
+        std::pair<std::string, function_uid>{"atan", 110},
+        std::pair<std::string, function_uid>{"atan2", 111},
+        std::pair<std::string, function_uid>{"sind", 112},
+        std::pair<std::string, function_uid>{"cosd", 113},
+        std::pair<std::string, function_uid>{"tand", 114},
+        std::pair<std::string, function_uid>{"cotd", 115},
+        std::pair<std::string, function_uid>{"asind", 116},
+        std::pair<std::string, function_uid>{"acosd", 117},
+        std::pair<std::string, function_uid>{"atand", 118},
+        std::pair<std::string, function_uid>{"atan2d", 119},
+        std::pair<std::string, function_uid>{"sinh", 120},
+        std::pair<std::string, function_uid>{"cosh", 121},
+        std::pair<std::string, function_uid>{"tanh", 122},
+        std::pair<std::string, function_uid>{"asinh", 123},
+        std::pair<std::string, function_uid>{"acosh", 124},
+        std::pair<std::string, function_uid>{"atanh", 125},
+        std::pair<std::string, function_uid>{"any_value", 126},
+        std::pair<std::string, function_uid>{"bool_and", 127},
+        std::pair<std::string, function_uid>{"bool_or", 128},
+        std::pair<std::string, function_uid>{"every", 129},
+        std::pair<std::string, function_uid>{"bit_and", 130},
+        std::pair<std::string, function_uid>{"bit_or", 131},
+        std::pair<std::string, function_uid>{"bit_xor", 132},
+        std::pair<std::string, function_uid>{"string_agg", 133},
+        std::pair<std::string, function_uid>{"array_agg", 134},
+        std::pair<std::string, function_uid>{"var_pop", 135},
+        std::pair<std::string, function_uid>{"var_samp", 136},
+        std::pair<std::string, function_uid>{"variance", 137},
+        std::pair<std::string, function_uid>{"stddev_pop", 138},
+        std::pair<std::string, function_uid>{"stddev_samp", 139},
+        std::pair<std::string, function_uid>{"stddev", 140},
+        std::pair<std::string, function_uid>{"covar_pop", 141},
+        std::pair<std::string, function_uid>{"covar_samp", 142},
+        std::pair<std::string, function_uid>{"corr", 143},
+        std::pair<std::string, function_uid>{"regr_count", 144},
+        std::pair<std::string, function_uid>{"regr_avgx", 145},
+        std::pair<std::string, function_uid>{"regr_avgy", 146},
+        std::pair<std::string, function_uid>{"regr_sxx", 147},
+        std::pair<std::string, function_uid>{"regr_syy", 148},
+        std::pair<std::string, function_uid>{"regr_sxy", 149},
+        std::pair<std::string, function_uid>{"regr_slope", 150},
+        std::pair<std::string, function_uid>{"regr_intercept", 151},
+        std::pair<std::string, function_uid>{"regr_r2", 152},
+        std::pair<std::string, function_uid>{"now", 153},
+        std::pair<std::string, function_uid>{"transaction_timestamp", 154},
+        std::pair<std::string, function_uid>{"statement_timestamp", 155},
+        std::pair<std::string, function_uid>{"clock_timestamp", 156},
+        std::pair<std::string, function_uid>{"timeofday", 157},
+        std::pair<std::string, function_uid>{"current_date", 158},
+        std::pair<std::string, function_uid>{"current_time", 159},
+        std::pair<std::string, function_uid>{"current_timestamp", 160},
+        std::pair<std::string, function_uid>{"localtime", 161},
+        std::pair<std::string, function_uid>{"localtimestamp", 162},
+        std::pair<std::string, function_uid>{"timezone", 163},
+        std::pair<std::string, function_uid>{"make_date", 164},
+        std::pair<std::string, function_uid>{"make_time", 165},
+        std::pair<std::string, function_uid>{"make_timestamp", 166},
+        std::pair<std::string, function_uid>{"make_timestamptz", 167},
+        std::pair<std::string, function_uid>{"make_interval", 168},
+        std::pair<std::string, function_uid>{"to_timestamp", 169},
+        std::pair<std::string, function_uid>{"age", 170},
+        std::pair<std::string, function_uid>{"date_add", 171},
+        std::pair<std::string, function_uid>{"date_subtract", 172},
+        std::pair<std::string, function_uid>{"date_bin", 173},
+        std::pair<std::string, function_uid>{"isfinite", 174},
+        std::pair<std::string, function_uid>{"justify_days", 175},
+        std::pair<std::string, function_uid>{"justify_hours", 176},
+        std::pair<std::string, function_uid>{"justify_interval", 177},
+        std::pair<std::string, function_uid>{"overlaps", 178},
+        std::pair<std::string, function_uid>{"to_char", 179},
+        std::pair<std::string, function_uid>{"to_date", 180},
+        std::pair<std::string, function_uid>{"to_timestamp", 181},
+        std::pair<std::string, function_uid>{"to_number", 182},
+        std::pair<std::string, function_uid>{"array_append", 183},
+        std::pair<std::string, function_uid>{"array_cat", 184},
+        std::pair<std::string, function_uid>{"array_dims", 185},
+        std::pair<std::string, function_uid>{"array_fill", 186},
+        std::pair<std::string, function_uid>{"array_length", 187},
+        std::pair<std::string, function_uid>{"array_lower", 188},
+        std::pair<std::string, function_uid>{"array_ndims", 189},
+        std::pair<std::string, function_uid>{"array_position", 190},
+        std::pair<std::string, function_uid>{"array_positions", 191},
+        std::pair<std::string, function_uid>{"array_prepend", 192},
+        std::pair<std::string, function_uid>{"array_remove", 193},
+        std::pair<std::string, function_uid>{"array_replace", 194},
+        std::pair<std::string, function_uid>{"array_reverse", 195},
+        std::pair<std::string, function_uid>{"array_sample", 196},
+        std::pair<std::string, function_uid>{"array_shuffle", 197},
+        std::pair<std::string, function_uid>{"array_sort", 198},
+        std::pair<std::string, function_uid>{"array_to_string", 199},
+        std::pair<std::string, function_uid>{"array_upper", 200},
+        std::pair<std::string, function_uid>{"cardinality", 201},
+        std::pair<std::string, function_uid>{"trim_array", 202},
+        std::pair<std::string, function_uid>{"unnest", 203},
+        std::pair<std::string, function_uid>{"num_nonnulls", 204},
+        std::pair<std::string, function_uid>{"num_nulls", 205},
+        std::pair<std::string, function_uid>{"is_distinct_from", 206},
+        std::pair<std::string, function_uid>{"enum_first", 207},
+        std::pair<std::string, function_uid>{"enum_last", 208},
+        std::pair<std::string, function_uid>{"enum_range", 209},
+        std::pair<std::string, function_uid>{"array_construct", 210}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -445,7 +626,16 @@ namespace components::compute {
     // boolean_test(value, test): what x IS [NOT] TRUE / FALSE / UNKNOWN lower to (PostgreSQL 18 BooleanTest).
     inline constexpr function_uid boolean_test_uid = 23;
     inline constexpr std::string_view boolean_test_name = "boolean_test";
-    inline bool is_internal(function_uid uid) noexcept { return uid == like_match_uid || uid == boolean_test_uid; }
+    // is_distinct_from(left, right): what x IS [NOT] DISTINCT FROM lowers to; never NULL.
+    inline constexpr function_uid is_distinct_from_uid = 206;
+    inline constexpr std::string_view is_distinct_from_name = "is_distinct_from";
+    // ARRAY[...] of an element computed per row.
+    inline constexpr function_uid array_construct_uid = 210;
+    inline constexpr std::string_view array_construct_name = "array_construct";
+    inline bool is_internal(function_uid uid) noexcept {
+        return uid == like_match_uid || uid == boolean_test_uid || uid == is_distinct_from_uid ||
+               uid == array_construct_uid;
+    }
 
     // The test boolean_test applies; never NULL, whatever the value.
     enum class boolean_test_t : std::uint8_t
@@ -473,6 +663,15 @@ namespace components::compute {
     void register_boolean_test_function(function_registry_t& registry);
     void register_datetime_functions(function_registry_t& registry);
     void register_catalog_functions(function_registry_t& registry);
+    void register_text_functions(function_registry_t& registry);
+    void register_numeric_functions(function_registry_t& registry);
+    void register_aggregate_functions(function_registry_t& registry);
+    void register_clock_functions(function_registry_t& registry);
+    void register_formatting_functions(function_registry_t& registry);
+    void register_array_functions(function_registry_t& registry);
+    void register_comparison_functions(function_registry_t& registry);
+    void register_enum_functions(function_registry_t& registry);
+    void register_array_construct(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

@@ -3,7 +3,10 @@
 #include <components/execution_context/graph_execution_context.hpp>
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
+#include <core/result_wrapper.hpp>
 #include <memory_resource>
+#include <random>
+#include <type_traits>
 #include <vector>
 
 namespace components::compute {
@@ -16,6 +19,27 @@ namespace components::compute {
     bool column_all_valid(const vector::vector_t& column);
     bool all_inputs_valid(const vector::data_chunk_t& inputs);
     bool row_contains_null(const vector::data_chunk_t& inputs, uint64_t row);
+
+    // The engine of the volatile functions that draw at random, one per thread.
+    std::mt19937_64& random_engine();
+
+    // Calls `apply` for every row of no NULL argument; the other rows answer NULL.
+    template<typename Apply>
+    core::error_t for_each_strict(const vector::data_chunk_t& inputs, vector::vector_t& output, Apply&& apply) {
+        const bool all_valid = all_inputs_valid(inputs);
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            if (!all_valid && row_contains_null(inputs, row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            if constexpr (std::is_same_v<std::invoke_result_t<Apply&, uint64_t>, core::error_t>) {
+                RETURN_IF_ERROR(apply(row));
+            } else {
+                apply(row);
+            }
+        }
+        return core::error_t::no_error();
+    }
 
     class exec_context_t {
     public:

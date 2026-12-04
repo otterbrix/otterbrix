@@ -2,19 +2,16 @@
 
 #include <components/context/context.hpp>
 #include <components/expressions/compare_expression.hpp>
-#include <components/logical_plan/param_storage.hpp>
-#include <components/vector/vector_operations.hpp>
+#include <components/expressions/execution_dag_builder.hpp>
 
 namespace components::operators {
 
     operator_function_t::operator_function_t(std::pmr::memory_resource* resource,
                                              log_t log,
-                                             compute::function_ptr function,
-                                             std::pmr::vector<expressions::param_storage> args,
+                                             expressions::function_expression_ptr call,
                                              std::string result_alias)
         : read_only_operator_t(resource, std::move(log), operator_type::function)
-        , function_(std::move(function))
-        , args_(std::move(args))
+        , call_(std::move(call))
         , result_alias_(std::move(result_alias)) {}
 
     void operator_function_t::reset_pipeline_state() noexcept {
@@ -24,44 +21,35 @@ namespace components::operators {
     }
 
     core::error_t operator_function_t::materialize_(pipeline::context_t* ctx) {
-        // Resolve the argument values for the single (per-run) input row.
-        std::pmr::vector<core::parameter_id_t> arg_ids(resource_);
-        arg_ids.reserve(args_.size());
-        for (const auto& arg : args_) {
-            if (expressions::is_parameter(arg)) {
-                arg_ids.push_back(expressions::as_parameter(arg));
-            } else {
-                // A column-ref argument is a correlated (LATERAL) reference; resolving
-                // it needs an outer row, which only the LATERAL-join path provides.
-                return core::error_t(
-                    core::error_code_t::unimplemented_yet,
-                    std::pmr::string{"table function: correlated arguments require LATERAL (not yet supported)",
-                                     resource_});
-            }
-        }
-
-        std::pmr::vector<types::complex_logical_type> arg_types(resource_);
-        arg_types.reserve(arg_ids.size());
-        for (const auto id : arg_ids) {
-            arg_types.emplace_back(ctx->parameters.type(id));
-        }
-        vector::data_chunk_t args(resource_, arg_types, 1);
-        for (size_t col = 0; col < arg_ids.size(); ++col) {
-            vector::vector_ops::copy(ctx->parameters.at(arg_ids[col]), args.data[col], 1, 0, 0);
-        }
-        args.set_cardinality(1);
-
-        if (!function_) {
+        const auto* function = call_->function();
+        if (function == nullptr) {
             return core::error_t(core::error_code_t::internal_error,
                                  std::pmr::string{"table function: not resolved by validation", resource_});
         }
-        auto kernel_res = function_->dispatch_exact(resource_, arg_types);
+
+        // The arguments, conversions included, are one row computed from the parameters alone.
+        vector::data_chunk_t no_input(resource_, {}, 1);
+        no_input.set_cardinality(1);
+        vector::data_chunk_t args(resource_, {}, 1);
+        if (!call_->args().empty()) {
+            if (arguments_graph_ == nullptr) {
+                VALUE_OR_RETURN(arguments_graph_,
+                                expressions::build_graph(resource_, ctx->parameters, call_->args(), no_input.types()));
+            }
+            VALUE_OR_RETURN(
+                args,
+                expressions::run_graph(arguments_graph_.get(), ctx->parameters, no_input, ctx->execution_context));
+        }
+        args.set_cardinality(1);
+        const auto arg_types = args.types();
+
+        auto kernel_res = function->dispatch_exact(resource_, arg_types);
         if (kernel_res.has_error()) {
             return kernel_res.error();
         }
-        const auto& kernel = static_cast<const compute::expand_kernel&>(kernel_res.value().get());
+        const auto& signature = kernel_res.value().get().signature();
 
-        auto out_type_res = kernel.signature().output_types.front().resolve(resource_, arg_types);
+        auto out_type_res = signature.output_types.front().resolve(resource_, arg_types);
         if (out_type_res.has_error()) {
             return out_type_res.error();
         }
@@ -70,10 +58,14 @@ namespace components::operators {
 
         compute::exec_context_t exec_ctx(resource_);
         exec_ctx.set_settings(&ctx->execution_context);
-        compute::kernel_context kernel_ctx(exec_ctx, kernel);
         std::pmr::vector<vector::data_chunk_t> produced(resource_);
-        if (auto err = kernel.execute(kernel_ctx, args, produced); err.contains_error()) {
-            return err;
+        if (signature.function_type == compute::function_type_t::expand) {
+            const auto& kernel = static_cast<const compute::expand_kernel&>(kernel_res.value().get());
+            compute::kernel_context kernel_ctx(exec_ctx, kernel);
+            RETURN_IF_ERROR(kernel.execute(kernel_ctx, args, produced));
+        } else {
+            VALUE_OR_RETURN(auto row, function->execute(args, nullptr, exec_ctx));
+            produced.emplace_back(std::move(row));
         }
 
         chunks_vector_t chunks(resource_);

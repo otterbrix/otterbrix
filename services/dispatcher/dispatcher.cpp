@@ -1023,6 +1023,10 @@ namespace services::dispatcher {
         const bool opens = held == nullptr && txn_manager_.find_transaction(session) == nullptr;
         auto& txn = held != nullptr ? *held : txn_manager_.resolve_transaction(session, scope);
         plan->commits_when_done = txn.scope() == components::table::transaction_scope_t::statement;
+        const auto statement_time = core::date::utc_now();
+        if (opens) {
+            txn.set_began_at(statement_time);
+        }
         // The settings as the transaction found them: what ROLLBACK returns to. Its access is fixed as it starts,
         // BEGIN's own or the default's
         if (opens &&
@@ -1052,6 +1056,8 @@ namespace services::dispatcher {
         context.settings = settings;
         context.lowest_active_start_time = txn_manager_.lowest_active_start_time();
         context.write_connection = txn.write_connection();
+        context.transaction_time = txn.began_at();
+        context.statement_time = statement_time;
         trace(log_,
               "manager_dispatcher_t::create_session_context, session: {}, txn: {}, ends with the statement: {}",
               session.data(),

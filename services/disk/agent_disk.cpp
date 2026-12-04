@@ -1376,11 +1376,14 @@ namespace services::disk {
             const auto& condition = static_cast<const ce::compare_expression_t&>(*where->expressions().front());
             nothing = selects_nothing(condition, parameters);
             if (!nothing && condition.type() != ce::compare_type::all_true) {
-                auto built = components::table::build_table_filter(resource(),
-                                                                   where->expressions().front(),
-                                                                   parameters,
-                                                                   components::graph_execution_context{ctx.session_tz},
-                                                                   entry.storage->read_types(projected_ptr, ctx.txn));
+                auto built = components::table::build_table_filter(
+                    resource(),
+                    where->expressions().front(),
+                    parameters,
+                    components::graph_execution_context{.timezone_offset = ctx.session_tz,
+                                                        .transaction_time = ctx.transaction_time,
+                                                        .statement_time = ctx.statement_time},
+                    entry.storage->read_types(projected_ptr, ctx.txn));
                 if (built.has_error()) {
                     co_return built.error();
                 }
@@ -2149,11 +2152,12 @@ namespace services::disk {
                 }
 
                 if (has_active_scan_for_oid(tbl_oid)) {
-                    trace(log_,
-                          "agent_disk[{}]::checkpoint_inner oid={} has an active scan cursor — deferring the whole entry "
-                          "this round (no compact, no checkpoint); its WAL floor is unchanged",
-                          pool_idx_,
-                          static_cast<unsigned>(tbl_oid));
+                    trace(
+                        log_,
+                        "agent_disk[{}]::checkpoint_inner oid={} has an active scan cursor — deferring the whole entry "
+                        "this round (no compact, no checkpoint); its WAL floor is unchanged",
+                        pool_idx_,
+                        static_cast<unsigned>(tbl_oid));
                     min_prev_id = std::min(min_prev_id, entry->table_storage.prev_checkpoint_wal_id());
                     ++deferred;
                     continue;

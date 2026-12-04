@@ -1070,8 +1070,7 @@ namespace services::index {
                     schedule_agent(record.address, needs_sched);
                     futures.emplace_back(std::move(f));
                 }
-                auto new_batch =
-                    collect_contiguous(resource_, record.keys, new_data, new_start_row_id, row_ids.size());
+                auto new_batch = collect_contiguous(resource_, record.keys, new_data, new_start_row_id, row_ids.size());
                 if (!new_batch.empty()) {
 #ifdef DEV_MODE
                     note_stage_insert_batch(this);

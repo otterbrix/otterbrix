@@ -41,7 +41,7 @@ namespace components::operators {
 
         // Resolves rows from the DML's constraint_input() snapshot (or the fallbacks) and stops at
         // the first NOT NULL / fixed-ARRAY / CHECK violation, setting the error there.
-        void validate_();
+        void validate_(const components::graph_execution_context& graph_context);
 
         struct compiled_check_t {
             expressions::condition_kind condition{expressions::condition_kind::always};

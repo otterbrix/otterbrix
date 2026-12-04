@@ -71,14 +71,59 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->num_kernels() == 1);
             } else if (name == "timezone") {
                 // timezone(zone text | interval, timestamp | timestamptz | timetz): (text, timetz) is volatile, a
-                // builtin of its own
-                REQUIRE(fn->fn_arity().num_args == 2);
+                // builtin of its own, and so is the stable timezone(timestamp | timestamptz | timetz)
                 REQUIRE(fn->fn_arity().varargs == false);
                 if (fn->volatility() == volatility_t::volatile_) {
+                    REQUIRE(fn->fn_arity().num_args == 2);
                     REQUIRE(fn->num_kernels() == 1);
+                } else if (fn->volatility() == volatility_t::stable) {
+                    REQUIRE(fn->fn_arity().num_args == 1);
+                    REQUIRE(fn->num_kernels() == 3);
                 } else {
+                    REQUIRE(fn->fn_arity().num_args == 2);
                     REQUIRE(fn->num_kernels() == 5);
                 }
+            } else if (name == "now" || name == "transaction_timestamp" || name == "statement_timestamp" ||
+                       name == "clock_timestamp" || name == "timeofday" || name == "current_date") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "current_time" || name == "current_timestamp" || name == "localtime" ||
+                       name == "localtimestamp") {
+                // current_time [(precision)]
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "make_interval") {
+                // a kernel per number of fields given, 0 to 7
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 8);
+            } else if (name == "make_date" || name == "make_time" || name == "date_bin") {
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "make_timestamp" || name == "make_timestamptz") {
+                // make_timestamptz(year, month, day, hour, min, sec [, zone])
+                REQUIRE(fn->fn_arity().num_args == 6);
+                REQUIRE(fn->num_kernels() == (name == "make_timestamp" ? 1 : 2));
+            } else if (name == "date_add" || name == "date_subtract") {
+                // date_add(timestamptz, interval [, zone])
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "to_char" || name == "to_date" || name == "to_number" ||
+                       (name == "to_timestamp" && fn->volatility() == volatility_t::stable)) {
+                // to_char(value, format); to_timestamp(text, format) is a builtin of its own beside
+                // to_timestamp(double precision)
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "overlaps") {
+                // an end or a length in either period, and a form of four times
+                REQUIRE(fn->fn_arity().num_args == 4);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 5);
             } else if (name == "format_type") {
                 // format_type(type_oid, typmod) and the three lists of the types the place sees the executor binds
                 REQUIRE(fn->fn_arity().num_args == 5);
@@ -94,11 +139,128 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 5);
-            } else if (name == "pow") {
+            } else if (name == "pow" || name == "power" || name == "mod" || name == "div" || name == "gcd" ||
+                       name == "lcm" || name == "atan2" || name == "atan2d") {
                 // pow(base, exponent)
                 REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "round" || name == "trunc" || name == "log") {
+                // round(x [, digits]), log([base,] x)
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "string_agg" || name == "covar_pop" || name == "covar_samp" || name == "corr" ||
+                       name.starts_with("regr_")) {
+                // string_agg(text, delimiter), corr(y, x), regr_slope(y, x)
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pi") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "random" || name == "random_normal") {
+                // random(), random(min, max), random_normal([mean [, stddev]])
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == (name == "random" ? 2 : 3));
+                REQUIRE(fn->volatility() == volatility_t::volatile_);
+            } else if (name == "width_bucket") {
+                REQUIRE(fn->fn_arity().num_args == 4);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "btrim" || name == "ltrim" || name == "rtrim") {
+                // btrim(string [, characters])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "lpad" || name == "rpad" || name == "substr") {
+                // lpad(string, length [, fill]), substr(string, start [, count])
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "overlay") {
+                // overlay(string, newsubstring, start [, count])
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "repeat" || name == "left" || name == "right" || name == "position" ||
+                       name == "strpos" || name == "starts_with" || name == "textcat") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "replace" || name == "translate" || name == "split_part") {
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "to_hex" || name == "to_oct" || name == "to_bin") {
+                // to_hex(integer | bigint)
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "concat" || name == "format" || name == "parse_ident") {
+                // concat(value [, ...]), format(formatstr [, value [, ...]]), parse_ident(string [, strict])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == (name == "concat" ? 1 : 2));
+            } else if (name == "concat_ws") {
+                // concat_ws(separator, value [, ...])
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regexp_match" || name == "regexp_matches" || name == "regexp_split_to_array" ||
+                       name == "regexp_split_to_table" || name == "string_to_array" || name == "string_to_table") {
+                // two texts and an optional third
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "array_append" || name == "array_cat" || name == "array_length" ||
+                       name == "array_lower" || name == "array_upper" || name == "array_positions" ||
+                       name == "array_prepend" || name == "array_remove" || name == "array_sample" ||
+                       name == "trim_array") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "array_fill" || name == "array_position" || name == "array_to_string") {
+                // two arguments and an optional third
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "enum_range") {
+                // enum_range(anyenum [, anyenum])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 2);
+            } else if (name == "array_construct") {
+                // ARRAY[element, ...]
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "is_distinct_from") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "array_replace") {
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "array_sort") {
+                // array_sort(array [, descending [, nulls_first]])
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 3);
+            } else if (name == "pg_client_encoding") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regexp_count" || name == "regexp_instr" || name == "regexp_substr") {
+                // one kernel per number of optional arguments given
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == (name == "regexp_count" ? 3 : name == "regexp_instr" ? 6 : 5));
             } else {
-                // sum, min, max, avg, length, abs, sqrt, cbrt, factorial
+                // sum, min, max, avg, length, abs, sqrt, cbrt, factorial, ascii, chr, ...
                 REQUIRE(fn->fn_arity().num_args == 1);
             }
         }
@@ -228,8 +390,11 @@ TEST_CASE("components::compute::registry::every builtin uid is its own DEFAULT_F
 TEST_CASE("components::compute::registry::internal builtins") {
     REQUIRE(DEFAULT_FUNCTIONS[like_match_uid].first == "like_match");
     REQUIRE(DEFAULT_FUNCTIONS[boolean_test_uid].first == "boolean_test");
+    REQUIRE(DEFAULT_FUNCTIONS[is_distinct_from_uid].first == "is_distinct_from");
+    REQUIRE(DEFAULT_FUNCTIONS[array_construct_uid].first == "array_construct");
     for (const auto& [name, uid] : DEFAULT_FUNCTIONS) {
         INFO(name);
-        CHECK(is_internal(uid) == (name == "like_match" || name == "boolean_test"));
+        CHECK(is_internal(uid) == (name == "like_match" || name == "boolean_test" || name == "is_distinct_from" ||
+                                   name == "array_construct"));
     }
 }

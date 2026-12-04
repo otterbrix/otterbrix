@@ -259,6 +259,14 @@ namespace components::casts {
             add_from_text(registry,
                           enum_key(),
                           cast_function_t{&kernels::string_to_enum_cast, &kernels::string_to_enum_try_cast});
+
+            // ASSIGNMENT, as every type's cast to text: an enum becomes its label where a TEXT column or parameter
+            // says so.
+            cast_entry to_string{cast_function_t{&kernels::enum_to_string_cast, nullptr},
+                                 cast_type::assignment,
+                                 /*convertable_inplace*/ false};
+            [[maybe_unused]] auto to_error = registry.add(enum_key(), string_type(), std::move(to_string));
+            assert(!to_error.contains_error() && "duplicate default cast registration");
         }
 
         void add_bool_decimal(cast_registry_t& registry) {

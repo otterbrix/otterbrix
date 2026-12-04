@@ -128,10 +128,13 @@ namespace {
             REQUIRE_FALSE(
                 ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());
 
+            // The engine's order: commit_inserts before the WAL commit marker, commit_deletes after it.
             REQUIRE_FALSE(ask<&index_agent_contract::commit_inserts>(agent, session, writer, commit_id_of(writer))
                               .contains_error());
+            REQUIRE_FALSE(ask<&index_agent_contract::commit_deletes>(agent, session, writer, commit_id_of(writer))
+                              .contains_error());
 
-            // What this catches: a wiped bucket turning commit_inserts into a silent no-op.
+            // What this catches: a wiped bucket turning the commit into a silent no-op.
             CHECK(read(42, onlooker) == std::vector<int64_t>{7});
             CHECK(read(99, onlooker) == std::vector<int64_t>{3});
         }

@@ -64,6 +64,10 @@ namespace services::index {
         unique_future<core::error_t> commit_deletes(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
+        // After the WAL commit marker: the ordered family stamps every write of the transaction on these tables.
+        unique_future<core::error_t> publish_commit(execution_context_t ctx,
+                                                    std::pmr::vector<components::catalog::oid_t> table_oids,
+                                                    uint64_t commit_id);
         // Undo the transaction's writes of sub-transaction from_sub_id and above (0: all of them).
         unique_future<void>
         revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
@@ -157,6 +161,7 @@ namespace services::index {
                                                             &index_contract::unmirrored_ranges,
                                                             &index_contract::commit_inserts,
                                                             &index_contract::commit_deletes,
+                                                            &index_contract::publish_commit,
                                                             &index_contract::revert_insert,
                                                             &index_contract::revert_delete,
                                                             &index_contract::cleanup_all_versions,

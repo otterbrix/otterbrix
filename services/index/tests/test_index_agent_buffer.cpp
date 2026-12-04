@@ -104,6 +104,13 @@ namespace {
         return std::move(future).take_ready();
     }
 
+    // The engine's order: commit_inserts before the WAL commit marker, commit_deletes after it.
+    template<typename Agent>
+    void commit_writes(Agent& agent, session_id_t session, uint64_t txn_id, uint64_t commit_id) {
+        REQUIRE_FALSE(ask<&index_agent_contract::commit_inserts>(agent, session, txn_id, commit_id).contains_error());
+        REQUIRE_FALSE(ask<&index_agent_contract::commit_deletes>(agent, session, txn_id, commit_id).contains_error());
+    }
+
     std::vector<int64_t> sorted(std::pmr::vector<int64_t> rows) {
         std::vector<int64_t> out(rows.begin(), rows.end());
         std::sort(out.begin(), out.end());
@@ -180,10 +187,7 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
         REQUIRE_FALSE(ask<&index_agent_contract::stage_deletes>(agent, session, txn, entries(&resource, {{42, row_id}}))
                           .contains_error());
     };
-    auto commit = [&](uint64_t txn_id) {
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, txn_id, commit_id_of(txn_id)).contains_error());
-    };
+    auto commit = [&](uint64_t txn_id) { commit_writes(agent, session, txn_id, commit_id_of(txn_id)); };
     auto rollback_to = [&](uint64_t txn_id, uint64_t from_sub_id) {
         REQUIRE_FALSE(ask<&index_agent_contract::revert_inserts>(agent, session, txn_id, from_sub_id).contains_error());
     };
@@ -200,8 +204,7 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
         REQUIRE_FALSE(
             ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 0}}))
                 .contains_error());
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        commit(txn1);
         CHECK(read(txn2, compare_type::eq) == std::vector<int64_t>{0});
         CHECK(read(0, compare_type::eq) == std::vector<int64_t>{0});
     }
@@ -220,8 +223,7 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
         REQUIRE_FALSE(
             ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 7}}))
                 .contains_error());
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        commit(txn1);
         REQUIRE(read(txn2, compare_type::eq) == std::vector<int64_t>{7});
 
         REQUIRE_FALSE(
@@ -251,8 +253,7 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
         REQUIRE_FALSE(
             ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 1}}))
                 .contains_error());
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+        commit(txn1);
         REQUIRE_FALSE(
             ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn2), entries(&resource, {{42, 2}}))
                 .contains_error());
@@ -487,8 +488,7 @@ void null_keys_answer_only_the_null_tests(Agent& agent, std::pmr::memory_resourc
     }
 
     SECTION("committed NULL rows answer the null tests, and no value comparison answers them") {
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, writer, commit_id_of(writer)).contains_error());
+        commit_writes(agent, session, writer, commit_id_of(writer));
 
         CHECK(read(compare_type::is_null, dummy(), onlooker) == std::vector<int64_t>{2, 4});
         CHECK(read(compare_type::is_not_null, dummy(), onlooker) == std::vector<int64_t>{1, 3});
@@ -496,8 +496,7 @@ void null_keys_answer_only_the_null_tests(Agent& agent, std::pmr::memory_resourc
     }
 
     SECTION("deleting a NULL row takes it out of the null test's answer and leaves the other one") {
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, writer, commit_id_of(writer)).contains_error());
+        commit_writes(agent, session, writer, commit_id_of(writer));
 
         const uint64_t deleter = TRANSACTION_ID_START + 23;
         REQUIRE_FALSE(ask<&index_agent_contract::stage_deletes>(agent,
@@ -600,8 +599,7 @@ void a_null_key_matches_no_value_comparison(Agent& agent, std::pmr::memory_resou
     SECTION("staged NULL rows") { expect_nothing(writer); }
 
     SECTION("committed NULL rows") {
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, writer, commit_id_of(writer)).contains_error());
+        commit_writes(agent, session, writer, commit_id_of(writer));
         expect_nothing(onlooker);
     }
 }
@@ -670,7 +668,7 @@ TEST_CASE("services::index::a NULL key is indexed properly") {
                                                             txn_of(txn),
                                                             entries(&resource, {{9, 2}, {kNullKey, 1}}))
                       .contains_error());
-    REQUIRE_FALSE(ask<&index_agent_contract::commit_inserts>(agent, session, txn, commit_id_of(txn)).contains_error());
+    commit_writes(agent, session, txn, commit_id_of(txn));
 
     const auto read = [&](compare_type compare, int64_t key) {
         auto answer =

@@ -169,7 +169,7 @@ TEST_CASE("services::index::btree committed delete") {
     REQUIRE_FALSE(
         ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(writer_txn), one_entry(&resource, 42, 7))
             .contains_error());
-    REQUIRE_FALSE(ask<&index_agent_contract::commit_inserts>(agent, session, writer_txn, commit_id_of(writer_txn))
+    REQUIRE_FALSE(ask<&index_agent_contract::commit_deletes>(agent, session, writer_txn, commit_id_of(writer_txn))
                       .contains_error());
 
     const auto probe = [&](uint64_t snapshot_horizon) {
@@ -190,11 +190,21 @@ TEST_CASE("services::index::btree committed delete") {
         ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(deleter_txn), one_entry(&resource, 42, 7))
             .contains_error());
 
-    std::pmr::vector<components::catalog::oid_t> oids(&resource);
-    oids.emplace_back(kTableOid);
-    auto commit_future = manager->commit_deletes(ctx_for(session, deleter_txn), std::move(oids), delete_commit_id);
-    settle(commit_future, agent);
-    REQUIRE_FALSE(std::move(commit_future).take_ready().contains_error());
+    // The commit operator's order after the WAL commit marker.
+    {
+        std::pmr::vector<components::catalog::oid_t> oids(&resource);
+        oids.emplace_back(kTableOid);
+        auto commit_future = manager->commit_deletes(ctx_for(session, deleter_txn), std::move(oids), delete_commit_id);
+        settle(commit_future, agent);
+        REQUIRE_FALSE(std::move(commit_future).take_ready().contains_error());
+    }
+    {
+        std::pmr::vector<components::catalog::oid_t> oids(&resource);
+        oids.emplace_back(kTableOid);
+        auto publish_future = manager->publish_commit(ctx_for(session, deleter_txn), std::move(oids), delete_commit_id);
+        settle(publish_future, agent);
+        REQUIRE_FALSE(std::move(publish_future).take_ready().contains_error());
+    }
 
     INFO("the delete is stamped at once: nothing is held for the horizon");
     CHECK(services::index::index_deferred_deletes() == deferred_before);

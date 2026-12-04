@@ -200,11 +200,19 @@ TEST_CASE("services::index::a CREATE INDEX catchup delete never shrinks the buil
         settle(fut, agent);
     }
 
-    // No commit_deletes here, and there cannot be one -- the build wrote no base-table DELETE ranges.
+    // No commit_deletes here, and there cannot be one -- the build wrote no base-table DELETE ranges. The created
+    // index's table still gets publish_commit, after the WAL commit marker.
     {
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
         auto fut = manager->commit_inserts(ctx_for(session, build_txn), std::move(oids), build_commit_id);
+        settle(fut, agent);
+        REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
+    }
+    {
+        std::pmr::vector<components::catalog::oid_t> oids(&resource);
+        oids.emplace_back(kTableOid);
+        auto fut = manager->publish_commit(ctx_for(session, build_txn), std::move(oids), build_commit_id);
         settle(fut, agent);
         REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
     }
@@ -301,6 +309,13 @@ TEST_CASE("services::index::the horizon does not erase what a CREATE INDEX catch
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
         auto fut = manager->commit_inserts(ctx_for(session, build_txn), std::move(oids), /*commit_id=*/400);
+        settle(fut, agent);
+        REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
+    }
+    {
+        std::pmr::vector<components::catalog::oid_t> oids(&resource);
+        oids.emplace_back(kTableOid);
+        auto fut = manager->publish_commit(ctx_for(session, build_txn), std::move(oids), /*commit_id=*/400);
         settle(fut, agent);
         REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
     }

@@ -53,7 +53,8 @@ namespace services::index {
         unique_future<core::error_t>
         stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
 
-        // The ordered family stamps every write of the transaction on whichever of the two arrives first.
+        // The ordered family stamps every write of the transaction in commit_deletes, sent after the WAL commit marker;
+        // its commit_inserts only closes a rebuild (transaction 0).
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
 

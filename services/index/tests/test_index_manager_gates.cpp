@@ -471,7 +471,7 @@ TEST_CASE("services::index::manager::btree commit refusal") {
     {
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
-        auto fut = manager->commit_inserts(ctx_for(session, insert_txn), std::move(oids), /*commit_id=*/100);
+        auto fut = manager->publish_commit(ctx_for(session, insert_txn), std::move(oids), /*commit_id=*/100);
         settle(fut, agent);
         REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
     }
@@ -496,7 +496,7 @@ TEST_CASE("services::index::manager::btree commit refusal") {
     {
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
-        auto fut = manager->commit_deletes(ctx_for(session, delete_txn), std::move(oids), /*commit_id=*/200);
+        auto fut = manager->publish_commit(ctx_for(session, delete_txn), std::move(oids), /*commit_id=*/200);
         settle(fut, agent);
         INFO("the refused flush must reach the committer");
         REQUIRE(std::move(fut).take_ready().contains_error());

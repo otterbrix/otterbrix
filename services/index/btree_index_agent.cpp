@@ -459,13 +459,12 @@ namespace services::index {
         core::error_t commit_error = core::error_t::no_error();
         {
             OTB_ZONE_N("btree_index_agent::commit_inserts");
+            // A transaction's writes stay pending until commit_deletes, sent after the WAL commit marker.
             if (txn_id == components::table::DIRECT_WRITE_TXN_ID) {
                 commit_error = restamp_deletes_after_rebuild_();
                 if (!commit_error.contains_error()) {
                     commit_error = store_.force_flush();
                 }
-            } else {
-                commit_error = commit_writes_(txn_id, commit_id);
             }
         }
         co_return commit_error;

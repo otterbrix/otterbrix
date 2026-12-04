@@ -440,6 +440,10 @@ namespace services::index {
                 co_await actor_zeta::dispatch(this, &manager_index_t::commit_deletes, msg);
                 break;
             }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::publish_commit>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::publish_commit, msg);
+                break;
+            }
             case actor_zeta::msg_id<manager_index_t, &manager_index_t::revert_insert>: {
                 co_await actor_zeta::dispatch(this, &manager_index_t::revert_insert, msg);
                 break;
@@ -1187,51 +1191,70 @@ namespace services::index {
         co_return first_error;
     }
 
-    // The hashed family: an early DELETE would remove an id from a row a reader still owns, an unrecoverable short
-    // answer -- so this only records the erase for on_horizon_advanced. The ordered family stamps its deletes with
-    // commit_id now: readers filter them by stamp.
+    // An early DELETE would remove an id from a row a reader still owns, an unrecoverable short answer -- so this
+    // only records the erase for on_horizon_advanced.
     manager_index_t::unique_future<core::error_t>
     manager_index_t::commit_deletes(execution_context_t ctx,
                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                     uint64_t commit_id) {
-        auto txn_id = ctx.txn.transaction_id;
+        OTB_ZONE_N("index_manager::commit_deletes");
+        const auto txn_id = ctx.txn.transaction_id;
+        const bool was_empty = deferred_deletes_.empty();
+        [[maybe_unused]] const auto queued_before = deferred_deletes_.size();
 
-        std::pmr::vector<unique_future<core::error_t>> futures(resource_);
-        {
-            OTB_ZONE_N("index_manager::commit_deletes");
-            const bool was_empty = deferred_deletes_.empty();
-            [[maybe_unused]] const auto queued_before = deferred_deletes_.size();
-
-            for (auto table_oid : table_oids) {
-                auto it = indexes_per_oid_.find(table_oid);
-                if (it == indexes_per_oid_.end())
-                    continue;
-                for (const auto& record : it->second) {
-                    if (record.type != components::logical_plan::index_type::hashed) {
-                        auto [needs_sched, f] =
-                            actor_zeta::otterbrix::send<&index_agent_contract::commit_deletes>(record.address,
-                                                                                               ctx.session,
-                                                                                               txn_id,
-                                                                                               commit_id);
-                        schedule_agent(record.address, needs_sched);
-                        futures.emplace_back(std::move(f));
-                        continue;
-                    }
+        for (auto table_oid : table_oids) {
+            auto it = indexes_per_oid_.find(table_oid);
+            if (it == indexes_per_oid_.end()) {
+                continue;
+            }
+            for (const auto& record : it->second) {
+                if (record.type == components::logical_plan::index_type::hashed) {
                     deferred_deletes_.emplace_back(deferred_delete_t{table_oid, record.index_oid, txn_id, commit_id});
                 }
             }
+        }
 #ifdef DEV_MODE
-            g_index_deferred_deletes.fetch_add(deferred_deletes_.size() - queued_before, std::memory_order_relaxed);
+        g_index_deferred_deletes.fetch_add(deferred_deletes_.size() - queued_before, std::memory_order_relaxed);
 #endif
 
-            if (was_empty && !deferred_deletes_.empty() &&
-                manager_dispatcher_ != actor_zeta::address_t::empty_address()) {
-                constexpr uint8_t INDEX_KIND = 2;
-                pending_void_.emplace_back(std::move(
-                    actor_zeta::otterbrix::send(manager_dispatcher_,
-                                                &services::dispatcher::manager_dispatcher_t::on_drop_resource_marked,
-                                                INDEX_KIND)
-                        .second));
+        if (was_empty && !deferred_deletes_.empty() && manager_dispatcher_ != actor_zeta::address_t::empty_address()) {
+            constexpr uint8_t INDEX_KIND = 2;
+            pending_void_.emplace_back(std::move(
+                actor_zeta::otterbrix::send(manager_dispatcher_,
+                                            &services::dispatcher::manager_dispatcher_t::on_drop_resource_marked,
+                                            INDEX_KIND)
+                    .second));
+        }
+        co_return core::error_t::no_error();
+    }
+
+    // The ordered family keeps its writes pending until here, so a commit refused before the WAL marker leaves them
+    // for the abort to roll back.
+    manager_index_t::unique_future<core::error_t>
+    manager_index_t::publish_commit(execution_context_t ctx,
+                                    std::pmr::vector<components::catalog::oid_t> table_oids,
+                                    uint64_t commit_id) {
+        const auto txn_id = ctx.txn.transaction_id;
+        std::pmr::vector<unique_future<core::error_t>> futures(resource_);
+        {
+            OTB_ZONE_N("index_manager::publish_commit");
+            for (auto table_oid : table_oids) {
+                auto it = indexes_per_oid_.find(table_oid);
+                if (it == indexes_per_oid_.end()) {
+                    continue;
+                }
+                for (const auto& record : it->second) {
+                    if (record.type == components::logical_plan::index_type::hashed) {
+                        continue;
+                    }
+                    auto [needs_sched, f] =
+                        actor_zeta::otterbrix::send<&index_agent_contract::commit_deletes>(record.address,
+                                                                                           ctx.session,
+                                                                                           txn_id,
+                                                                                           commit_id);
+                    schedule_agent(record.address, needs_sched);
+                    futures.emplace_back(std::move(f));
+                }
             }
         }
         core::error_t first_error = core::error_t::no_error();

@@ -173,8 +173,13 @@ namespace services::index {
         unique_future<core::error_t> commit_inserts(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        // Does not touch a store: records the batch, sent once on_horizon_advanced allows it.
+        // The hashed family only, and it does not touch a store: records the batch, sent once on_horizon_advanced
+        // allows it.
         unique_future<core::error_t> commit_deletes(execution_context_t ctx,
+                                                    std::pmr::vector<components::catalog::oid_t> table_oids,
+                                                    uint64_t commit_id);
+        // The ordered family only: stamps the transaction's writes with commit_id, after the WAL commit marker.
+        unique_future<core::error_t> publish_commit(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
         unique_future<void>
@@ -256,6 +261,7 @@ namespace services::index {
                                                        &manager_index_t::unmirrored_ranges,
                                                        &manager_index_t::commit_inserts,
                                                        &manager_index_t::commit_deletes,
+                                                       &manager_index_t::publish_commit,
                                                        &manager_index_t::revert_insert,
                                                        &manager_index_t::revert_delete,
                                                        &manager_index_t::cleanup_all_versions,

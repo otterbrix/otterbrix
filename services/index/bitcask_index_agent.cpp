@@ -159,7 +159,10 @@ namespace services::index {
     }
 
     bitcask_index_agent_t::unique_future<core::error_t>
-    bitcask_index_agent_t::stage_inserts(session_id_t session, uint64_t txn_id, key_batch_t values) {
+    bitcask_index_agent_t::stage_inserts(session_id_t session,
+                                         components::table::transaction_data txn,
+                                         key_batch_t values) {
+        const uint64_t txn_id = txn.transaction_id;
         trace(log_,
               "bitcask_index_agent_t::stage_inserts: {}, txn_id: {}, session: {}",
               values.size(),
@@ -179,7 +182,10 @@ namespace services::index {
     }
 
     bitcask_index_agent_t::unique_future<core::error_t>
-    bitcask_index_agent_t::stage_deletes(session_id_t session, uint64_t txn_id, key_batch_t values) {
+    bitcask_index_agent_t::stage_deletes(session_id_t session,
+                                         components::table::transaction_data txn,
+                                         key_batch_t values) {
+        const uint64_t txn_id = txn.transaction_id;
         trace(log_,
               "bitcask_index_agent_t::stage_deletes: {}, txn_id: {}, session: {}",
               values.size(),
@@ -307,26 +313,32 @@ namespace services::index {
         co_return pay_merge_debt(std::move(publish_error));
     }
 
-    bitcask_index_agent_t::unique_future<core::error_t> bitcask_index_agent_t::revert_inserts(session_id_t session,
-                                                                                              uint64_t txn_id) {
+    bitcask_index_agent_t::unique_future<core::error_t>
+    bitcask_index_agent_t::revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id) {
         trace(log_, "bitcask_index_agent_t::revert_inserts, txn_id: {}, session: {}", txn_id, session.data());
         if (is_dropped_) {
             co_return core::error_t{
                 core::error_code_t::internal_error,
                 std::pmr::string{"bitcask_index_agent_t::revert_inserts: the index has been dropped", resource()}};
         }
+        if (from_sub_id != 0) {
+            co_return core::error_t::no_error();
+        }
         // No write-through before commit, so the abort is a bucket erase and touches no store.
         pending_inserts_.erase(txn_id);
         co_return core::error_t::no_error();
     }
 
-    bitcask_index_agent_t::unique_future<core::error_t> bitcask_index_agent_t::revert_deletes(session_id_t session,
-                                                                                              uint64_t txn_id) {
+    bitcask_index_agent_t::unique_future<core::error_t>
+    bitcask_index_agent_t::revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id) {
         trace(log_, "bitcask_index_agent_t::revert_deletes, txn_id: {}, session: {}", txn_id, session.data());
         if (is_dropped_) {
             co_return core::error_t{
                 core::error_code_t::internal_error,
                 std::pmr::string{"bitcask_index_agent_t::revert_deletes: the index has been dropped", resource()}};
+        }
+        if (from_sub_id != 0) {
+            co_return core::error_t::no_error();
         }
         pending_deletes_.erase(txn_id);
         co_return core::error_t::no_error();
@@ -336,9 +348,11 @@ namespace services::index {
     bitcask_index_agent_t::read_rows(session_id_t session,
                                      components::expressions::compare_type compare,
                                      components::vector::vector_t key,
-                                     uint64_t txn_id,
-                                     bool hides_own_deletes) {
+                                     components::table::transaction_data txn) {
         trace(log_, "bitcask_index_agent_t::read_rows, session: {}", session.data());
+        const uint64_t txn_id = txn.transaction_id;
+        // A portal sees its transaction's deletes as of its DECLARE: the table answers which of those rows remain.
+        const bool hides_own_deletes = txn.sees_commands_before == 0;
         if (is_dropped_) {
             // A dropped agent still has a live address, so a read in flight can arrive here.
             co_return core::error_t{

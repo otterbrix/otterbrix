@@ -3,6 +3,7 @@
 #include <core/result_wrapper.hpp>
 
 #include <components/expressions/forward.hpp>
+#include <components/table/row_version_manager.hpp>
 #include <components/types/physical_value.hpp>
 #include <core/b_plus_tree/b_plus_tree.hpp>
 #include <core/pmr/budget_resource.hpp>
@@ -40,34 +41,28 @@ namespace services::index {
 
         [[nodiscard]] std::pmr::memory_resource* resource() const noexcept { return resource_; }
 
-        // An undecodable record surfaces as data_corruption, never a fabricated row id 0.
-        [[nodiscard]] core::error_t find(const key_t& value, result& res) const;
+        // Only the entries `txn` reads (record_visible). An undecodable record surfaces as data_corruption, never a
+        // fabricated row id 0.
         [[nodiscard]] core::error_t
-        scan_range(components::expressions::compare_type compare, const key_t& value, result& res) const;
+        find(const key_t& value, const components::table::transaction_data& txn, result& res) const;
+        [[nodiscard]] core::error_t scan_range(components::expressions::compare_type compare,
+                                               const key_t& value,
+                                               const components::table::transaction_data& txn,
+                                               result& res) const;
 
-        // Misnomer, not STL semantics: lower_bound(k) is key < k, upper_bound(k) is key > k (see scan_range lte/gte).
-        [[nodiscard]] core::error_t lower_bound(const key_t& value, result& res) const {
-            return scan_range(components::expressions::compare_type::lt, value, res);
-        }
-        [[nodiscard]] core::error_t upper_bound(const key_t& value, result& res) const {
-            return scan_range(components::expressions::compare_type::gt, value, res);
-        }
+        // Copies out the entry of `row_id` under the key of `probe` whose insert is not aborted and that no one has
+        // deleted, preferring one `txn` reads; *found is false when there is none.
+        [[nodiscard]] core::error_t find_live_record(core::b_plus_tree::btree_t::item_data probe,
+                                                     int64_t row_id,
+                                                     const components::table::transaction_data& txn,
+                                                     std::pmr::string* record,
+                                                     bool* found) const;
 
-        [[nodiscard]] result find(const key_t& value) const {
-            result res(resource_);
-            [[maybe_unused]] const auto unreported = find(value, res);
-            return res;
-        }
-        [[nodiscard]] result lower_bound(const key_t& value) const {
-            result res(resource_);
-            [[maybe_unused]] const auto unreported = lower_bound(value, res);
-            return res;
-        }
-        [[nodiscard]] result upper_bound(const key_t& value) const {
-            result res(resource_);
-            [[maybe_unused]] const auto unreported = upper_bound(value, res);
-            return res;
-        }
+        // Replaces the record byte-equal to old_record; *updated is false when there is none.
+        // out_of_memory: the record had to move and the tree's memory limit cannot hold it; nothing was changed.
+        [[nodiscard]] core::error_t update(core::b_plus_tree::btree_t::item_data old_record,
+                                           core::b_plus_tree::btree_t::item_data new_record,
+                                           bool* updated);
 
         void drop();
         [[nodiscard]] core::error_t clear();

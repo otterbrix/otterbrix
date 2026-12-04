@@ -4427,7 +4427,8 @@ namespace services::collection::executor {
                     auto [_ri, rif] = actor_zeta::otterbrix::send(index_address_,
                                                                   &services::index::manager_index_t::revert_insert,
                                                                   abort_ctx,
-                                                                  oid);
+                                                                  oid,
+                                                                  uint64_t{0});
                     revert_index_futures.push_back(std::move(rif));
                 }
                 for (auto oid : revert_delete_oids) {
@@ -4438,7 +4439,8 @@ namespace services::collection::executor {
                     auto [_rd, rdf] = actor_zeta::otterbrix::send(index_address_,
                                                                   &services::index::manager_index_t::revert_delete,
                                                                   abort_ctx,
-                                                                  oid);
+                                                                  oid,
+                                                                  uint64_t{0});
                     revert_index_futures.push_back(std::move(rdf));
                 }
                 for (auto& rif : revert_index_futures) {

@@ -50,4 +50,11 @@ namespace services::index {
     // is never read as row 0.
     [[nodiscard]] record_tail_t read_record_tail(const core::b_plus_tree::btree_t::item_data& item, bool* ok);
 
+    // Overwrites the stamps of a whole record in place; its size does not change.
+    void write_record_stamps(char* record, size_t size, const record_stamps_t& stamps);
+
+    // The entry `txn` reads: its insert visible and its delete not.
+    [[nodiscard]] bool record_visible(const components::table::transaction_data& txn,
+                                      const record_stamps_t& stamps) noexcept;
+
 } // namespace services::index

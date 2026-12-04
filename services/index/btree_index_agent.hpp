@@ -1,8 +1,7 @@
 #pragma once
 
-// Held by value so read_rows below merges the uncommitted buffer with the tree, not stitching post-hoc.
-
 #include "btree_index_disk.hpp"
+#include "btree_record_codec.hpp"
 #include "index_agent_contract.hpp"
 
 #include <core/result_wrapper.hpp>
@@ -75,19 +74,22 @@ namespace services::index {
 
         unique_future<void> drop(session_id_t session);
         unique_future<core::error_t> clear(session_id_t session);
-        unique_future<core::error_t> stage_inserts(session_id_t session, uint64_t txn_id, key_batch_t values);
-        unique_future<core::error_t> stage_deletes(session_id_t session, uint64_t txn_id, key_batch_t values);
-        // commit_id is unused (no journal here) but kept: the contract is positional by msg_id.
+        // Writes go straight into the tree, stamped like the table's rows; transaction 0 writes for every reader.
+        unique_future<core::error_t>
+        stage_inserts(session_id_t session, components::table::transaction_data txn, key_batch_t values);
+        unique_future<core::error_t>
+        stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
+        // Either one stamps every write of txn_id with commit_id. Transaction 0's commit closes a rebuild (clear).
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id);
+        // Either one undoes every write of txn_id at from_sub_id and above.
+        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
+        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
         read_rows(session_id_t session,
                   components::expressions::compare_type compare,
                   components::vector::vector_t key,
-                  uint64_t txn_id,
-                  bool hides_own_deletes);
+                  components::table::transaction_data txn);
         unique_future<core::error_t> force_flush(session_id_t session);
 
         // Order must match bitcask_index_agent_t's dispatch_traits exactly -- msg_id positions are
@@ -114,14 +116,48 @@ namespace services::index {
         btree_index_disk_t store_;
         bool is_dropped_{false};
 
-        // One staged batch per transaction
-        using pending_txn_map_t = std::pmr::unordered_map<uint64_t, key_batch_t>;
-        pending_txn_map_t pending_inserts_;
-        pending_txn_map_t pending_deletes_;
+        enum class write_kind_t : uint8_t
+        {
+            insert,
+            remove,
+        };
 
-        // Publishes the ({txn_id}, 0) bucket pair; `apply` is the only difference between insert and delete.
-        template<typename ApplyFn>
-        [[nodiscard]] core::error_t publish_buckets(pending_txn_map_t& buckets, uint64_t txn_id, ApplyFn&& apply);
+        // A pending write, kept for its commit and rollback; reads never consult it.
+        struct staged_write_t {
+            uint64_t sub_id;
+            write_kind_t kind;
+            // The record as the tree holds it now, in txn_writes_t::records
+            size_t offset;
+            uint32_t size;
+        };
+
+        struct txn_writes_t {
+            explicit txn_writes_t(std::pmr::memory_resource* resource)
+                : writes(resource)
+                , records(resource) {}
+
+            // In the order they were made: sub ids never decrease along it
+            std::pmr::vector<staged_write_t> writes;
+            std::pmr::string records;
+            // A clear() dropped the rows its deletes stamp; the rebuild's commit puts the stamps back.
+            bool deletes_await_rebuild{false};
+        };
+
+        std::pmr::unordered_map<uint64_t, txn_writes_t> txn_writes_;
+
+        [[nodiscard]] core::error_t stage_insert_batch_(const components::table::transaction_data& txn,
+                                                        const key_batch_t& values);
+        [[nodiscard]] core::error_t stage_delete_batch_(const components::table::transaction_data& txn,
+                                                        const key_batch_t& values);
+        [[nodiscard]] core::error_t commit_writes_(uint64_t txn_id, uint64_t commit_id);
+        [[nodiscard]] core::error_t revert_writes_(uint64_t txn_id, uint64_t from_sub_id);
+        // After clear(): the records of the transactions' own inserts go back at once, their deletes of committed
+        // rows wait for the rebuild to re-add those rows.
+        [[nodiscard]] core::error_t restore_pending_after_clear_();
+        [[nodiscard]] core::error_t restamp_deletes_after_rebuild_();
+        // Replaces a pending write's record in the tree and in its list; a missing record is a broken invariant.
+        [[nodiscard]] core::error_t
+        rewrite_(txn_writes_t& writes, const staged_write_t& write, const record_stamps_t& stamps);
     };
 
     // Catches a forgotten/mistyped/misordered handler here, not at the send site in manager_index.cpp.

@@ -214,8 +214,7 @@ TEST_CASE("services::index::a CREATE INDEX catchup delete never shrinks the buil
                                                             session,
                                                             compare_type::gte,
                                                             make_scalar(&resource, int64_t{10}),
-                                                            txn_id,
-                                                            true);
+                                                            components::table::transaction_data{txn_id, 0});
         REQUIRE_FALSE(answer.has_error());
         auto rows = std::move(answer.value());
         std::vector<int64_t> out(rows.begin(), rows.end());
@@ -313,8 +312,7 @@ TEST_CASE("services::index::the horizon does not erase what a CREATE INDEX catch
                                                         session,
                                                         compare_type::gte,
                                                         make_scalar(&resource, int64_t{10}),
-                                                        reader_txn,
-                                                        true);
+                                                        components::table::transaction_data{reader_txn, 0});
     REQUIRE_FALSE(answer.has_error());
     auto rows = std::move(answer.value());
     std::vector<int64_t> out(rows.begin(), rows.end());

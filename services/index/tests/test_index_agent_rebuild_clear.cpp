@@ -1,5 +1,5 @@
 // manager_index_t::repopulate_table posts clear -> stage_inserts(0) -> commit_inserts(0) to every
-// agent as one uninterrupted burst, so clear() may only wipe bucket 0, not a straddling writer's.
+// agent as one uninterrupted burst, so clear() may only wipe transaction 0's writes, not a straddling writer's.
 
 // clang-format off
 // <actor-zeta/spawn.hpp> requires std::unique_ptr, but does not include it itself
@@ -45,7 +45,13 @@ namespace {
 
     // Offset from txn id, not equal to it: reusing one number for both would let a recycled txn
     // id's earlier COMMIT marker vouch for a new frame (bitcask_index_disk.cpp).
-    constexpr std::uint64_t commit_id_of(std::uint64_t txn_id) { return txn_id + 500000; }
+    // Below TRANSACTION_ID_START, or a stamp reads as a pending transaction's.
+    constexpr std::uint64_t commit_id_of(std::uint64_t txn_id) { return txn_id - TRANSACTION_ID_START + 500000; }
+
+    // Reads every committed row
+    components::table::transaction_data txn_of(uint64_t txn_id) {
+        return components::table::transaction_data{txn_id, 0};
+    }
 
     constexpr components::catalog::oid_t kTableOid{17500};
     constexpr components::catalog::oid_t kIndexOid{17501};
@@ -104,21 +110,20 @@ namespace {
                                                                 session,
                                                                 compare_type::eq,
                                                                 make_scalar(resource, key),
-                                                                txn_id,
-                                                                true);
+                                                                txn_of(txn_id));
             REQUIRE_FALSE(answer.has_error());
             return sorted(std::move(answer.value()));
         };
 
         SECTION("a staged insert survives a rebuild's clear and the writer's commit publishes it") {
             REQUIRE_FALSE(
-                ask<&index_agent_contract::stage_inserts>(agent, session, writer, entries(resource, {{42, 7}}))
+                ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(writer), entries(resource, {{42, 7}}))
                     .contains_error());
 
             // Row 7 is NOT in the rebuild feed: the scan ran under the maintenance snapshot.
             REQUIRE_FALSE(ask<&index_agent_contract::clear>(agent, session).contains_error());
             REQUIRE_FALSE(
-                ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(resource, {{99, 3}}))
+                ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(resource, {{99, 3}}))
                     .contains_error());
             REQUIRE_FALSE(
                 ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());
@@ -133,20 +138,20 @@ namespace {
 
         SECTION("a staged delete survives a rebuild's clear and the writer's commit applies it") {
             REQUIRE_FALSE(
-                ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(resource, {{42, 7}}))
+                ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(resource, {{42, 7}}))
                     .contains_error());
             REQUIRE_FALSE(
                 ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());
             REQUIRE(read(42, onlooker) == std::vector<int64_t>{7});
 
             REQUIRE_FALSE(
-                ask<&index_agent_contract::stage_deletes>(agent, session, writer, entries(resource, {{42, 7}}))
+                ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(writer), entries(resource, {{42, 7}}))
                     .contains_error());
 
             // Row 7 IS in the feed here: the delete is uncommitted, so the snapshot still sees it.
             REQUIRE_FALSE(ask<&index_agent_contract::clear>(agent, session).contains_error());
             REQUIRE_FALSE(
-                ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(resource, {{42, 7}}))
+                ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(resource, {{42, 7}}))
                     .contains_error());
             REQUIRE_FALSE(
                 ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());

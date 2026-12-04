@@ -1,4 +1,4 @@
-// A committed DELETE publishes its erase only once the horizon reaches its commit id (queued, not purged immediately).
+// A committed DELETE hides its row from the ordered index only for snapshots that see its commit id.
 
 // clang-format off
 // <actor-zeta/spawn.hpp> requires std::unique_ptr, but does not include it itself
@@ -44,7 +44,12 @@ using services::index::manager_index_t;
 
 namespace {
 
-    constexpr std::uint64_t commit_id_of(std::uint64_t txn_id) { return txn_id + 500000; }
+    // Below TRANSACTION_ID_START, or a stamp reads as a pending transaction's.
+    constexpr std::uint64_t commit_id_of(std::uint64_t txn_id) { return txn_id - TRANSACTION_ID_START + 500000; }
+
+    components::table::transaction_data txn_of(uint64_t txn_id) {
+        return components::table::transaction_data{txn_id, 0};
+    }
 
     constexpr components::catalog::oid_t kTableOid{17400};
     constexpr components::catalog::oid_t kIndexOid{17401};
@@ -124,7 +129,7 @@ namespace {
 
 } // namespace
 
-TEST_CASE("services::index::a committed delete reaches the store only once the horizon passes it") {
+TEST_CASE("services::index::btree committed delete") {
     auto resource = core::pmr::otterbrix_resource();
     auto log = make_test_log();
     const auto path = fresh_index_root("otterbrix_test_index_delete_horizon");
@@ -157,30 +162,33 @@ TEST_CASE("services::index::a committed delete reaches the store only once the h
     const uint64_t writer_txn = TRANSACTION_ID_START + 1;
     const uint64_t deleter_txn = TRANSACTION_ID_START + 2;
     const uint64_t onlooker_txn = TRANSACTION_ID_START + 3;
-    const uint64_t delete_commit_id = 100;
+    const uint64_t delete_commit_id = commit_id_of(writer_txn) + 100;
     // index_deferred_deletes() is process-wide, so every check below is a difference against this binary's prior count.
     const auto deferred_before = services::index::index_deferred_deletes();
 
-    REQUIRE_FALSE(ask<&index_agent_contract::stage_inserts>(agent, session, writer_txn, one_entry(&resource, 42, 7))
-                      .contains_error());
+    REQUIRE_FALSE(
+        ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(writer_txn), one_entry(&resource, 42, 7))
+            .contains_error());
     REQUIRE_FALSE(ask<&index_agent_contract::commit_inserts>(agent, session, writer_txn, commit_id_of(writer_txn))
                       .contains_error());
 
-    const auto probe = [&](uint64_t txn_id) {
+    const auto probe = [&](uint64_t snapshot_horizon) {
+        auto reader = txn_of(onlooker_txn);
+        reader.snapshot_horizon = snapshot_horizon;
         auto answer = ask<&index_agent_contract::read_rows>(agent,
                                                             session,
                                                             compare_type::eq,
                                                             make_scalar(&resource, int64_t{42}),
-                                                            txn_id,
-                                                            true);
+                                                            reader);
         REQUIRE_FALSE(answer.has_error());
         auto rows = std::move(answer.value());
         return std::vector<int64_t>(rows.begin(), rows.end());
     };
-    REQUIRE(probe(onlooker_txn) == std::vector<int64_t>{7});
+    REQUIRE(probe(delete_commit_id) == std::vector<int64_t>{7});
 
-    REQUIRE_FALSE(ask<&index_agent_contract::stage_deletes>(agent, session, deleter_txn, one_entry(&resource, 42, 7))
-                      .contains_error());
+    REQUIRE_FALSE(
+        ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(deleter_txn), one_entry(&resource, 42, 7))
+            .contains_error());
 
     std::pmr::vector<components::catalog::oid_t> oids(&resource);
     oids.emplace_back(kTableOid);
@@ -188,88 +196,14 @@ TEST_CASE("services::index::a committed delete reaches the store only once the h
     settle(commit_future, agent);
     REQUIRE_FALSE(std::move(commit_future).take_ready().contains_error());
 
-    INFO("the manager must be HOLDING the erase, not have dispatched it");
-    CHECK(services::index::index_deferred_deletes() == deferred_before + 1);
-
-    INFO("a reader whose snapshot predates the commit must still be given the id");
-    CHECK(probe(onlooker_txn) == std::vector<int64_t>{7});
-
-    INFO("a horizon that has NOT reached the commit id changes nothing");
-    {
-        auto early = manager->on_horizon_advanced(delete_commit_id - 1);
-        settle(early, agent);
-        CHECK(services::index::index_deferred_deletes() == deferred_before + 1);
-        CHECK(probe(onlooker_txn) == std::vector<int64_t>{7});
-    }
-
-    INFO("and the horizon reaching it is what publishes the erase");
-    {
-        auto sweep = manager->on_horizon_advanced(delete_commit_id);
-        settle(sweep, agent);
-        CHECK(services::index::index_deferred_deletes() == deferred_before);
-        CHECK(probe(onlooker_txn).empty());
-    }
-
-    manager.reset();
-    std::filesystem::remove_all(path);
-}
-
-// DROP INDEX destroys the agent, so an outlived queue entry would be a send to a torn-down routing entry.
-TEST_CASE("services::index::tearing an index down drops the erases it was still owed") {
-    auto resource = core::pmr::otterbrix_resource();
-    auto log = make_test_log();
-    const auto path = fresh_index_root("otterbrix_test_index_delete_horizon_drop");
-
-    auto scheduler = std::make_unique<actor_zeta::shared_work>(1, 100);
-
-    auto manager = actor_zeta::spawn<manager_index_t>(&resource,
-                                                      scheduler.get(),
-                                                      log,
-                                                      test_directory::created(path),
-                                                      /*bitcask_flush_threshold=*/1000,
-                                                      /*bitcask_segment_record_limit=*/100,
-                                                      /*btree_flush_threshold=*/1000,
-                                                      /*btree_memory_limit=*/std::numeric_limits<uint64_t>::max(),
-                                                      configuration::pump_intervals_t{});
-    manager_index_t::bootstrap_t boot{*manager, services::bootstrap_token_t{}};
-
-    boot.bootstrap_engine_sync(kTableOid);
-    REQUIRE_FALSE(boot.bootstrap_index_sync(kTableOid,
-                                            kIndexOid,
-                                            components::logical_plan::index_type::single,
-                                            one_key(&resource),
-                                            std::pmr::set<std::uint64_t>(&resource))
-                      .contains_error());
-    auto agents = boot.owned_btree_agents_sync();
-    REQUIRE(agents.size() == 1);
-    auto* agent = agents.front();
-
-    const auto session = session_id_t::generate_uid();
-    const uint64_t deleter_txn = TRANSACTION_ID_START + 5;
-
-    REQUIRE_FALSE(ask<&index_agent_contract::stage_inserts>(agent, session, deleter_txn, one_entry(&resource, 11, 3))
-                      .contains_error());
-    REQUIRE_FALSE(ask<&index_agent_contract::commit_inserts>(agent, session, deleter_txn, commit_id_of(deleter_txn))
-                      .contains_error());
-    REQUIRE_FALSE(ask<&index_agent_contract::stage_deletes>(agent, session, deleter_txn, one_entry(&resource, 11, 3))
-                      .contains_error());
-
-    const auto deferred_before = services::index::index_deferred_deletes();
-    std::pmr::vector<components::catalog::oid_t> oids(&resource);
-    oids.emplace_back(kTableOid);
-    auto commit_future = manager->commit_deletes(ctx_for(session, deleter_txn), std::move(oids), /*commit_id=*/200);
-    settle(commit_future, agent);
-    REQUIRE_FALSE(std::move(commit_future).take_ready().contains_error());
-    REQUIRE(services::index::index_deferred_deletes() == deferred_before + 1);
-
-    auto drop_future = manager->drop_index(session, kTableOid, kIndexOid);
-    settle(drop_future, agent);
-
-    INFO("the queue must not keep an erase for an index that no longer exists");
+    INFO("the delete is stamped at once: nothing is held for the horizon");
     CHECK(services::index::index_deferred_deletes() == deferred_before);
 
-    auto sweep = manager->on_horizon_advanced(/*new_horizon=*/500);
-    REQUIRE(sweep.is_ready());
+    INFO("a reader whose snapshot predates the commit must still be given the id");
+    CHECK(probe(delete_commit_id - 1) == std::vector<int64_t>{7});
+
+    INFO("and a reader whose snapshot holds the commit is not");
+    CHECK(probe(delete_commit_id).empty());
 
     manager.reset();
     std::filesystem::remove_all(path);

@@ -82,18 +82,20 @@ namespace services::index {
 
         unique_future<void> drop(session_id_t session);
         unique_future<core::error_t> clear(session_id_t session);
-        unique_future<core::error_t> stage_inserts(session_id_t session, uint64_t txn_id, key_batch_t values);
-        unique_future<core::error_t> stage_deletes(session_id_t session, uint64_t txn_id, key_batch_t values);
+        unique_future<core::error_t>
+        stage_inserts(session_id_t session, components::table::transaction_data txn, key_batch_t values);
+        unique_future<core::error_t>
+        stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id);
+        // A bucket keeps no sub-transactions: only a whole-transaction revert (from_sub_id 0) touches it.
+        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
+        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
         read_rows(session_id_t session,
                   components::expressions::compare_type compare,
                   components::vector::vector_t key,
-                  uint64_t txn_id,
-                  bool hides_own_deletes);
+                  components::table::transaction_data txn);
         unique_future<core::error_t> force_flush(session_id_t session);
 
         // Order must match btree_index_agent_t's dispatch_traits exactly: msg_id positions are what

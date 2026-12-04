@@ -123,7 +123,9 @@ namespace services::index {
 
     namespace {
         struct record_row_reader_t {
+            const components::table::transaction_data* txn;
             bool last_ok{true};
+            bool last_visible{false};
             bool all_ok{true};
 
             int64_t operator()(void* data, size_t size) {
@@ -132,6 +134,7 @@ namespace services::index {
                     read_record_tail(btree_t::item_data{static_cast<data_ptr_t>(data), static_cast<uint32_t>(size)},
                                      &ok);
                 last_ok = ok;
+                last_visible = ok && record_visible(*txn, tail.stamps);
                 all_ok = all_ok && ok;
                 return tail.row_id;
             }
@@ -143,7 +146,8 @@ namespace services::index {
         }
     } // namespace
 
-    core::error_t btree_index_disk_t::find(const key_t& value, result& res) const {
+    core::error_t
+    btree_index_disk_t::find(const key_t& value, const components::table::transaction_data& txn, result& res) const {
         OTB_ZONE_N("index::btree_disk::find");
         RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
         const auto& index = value;
@@ -155,7 +159,9 @@ namespace services::index {
             if (!ok) {
                 return unreadable_record(resource());
             }
-            res.emplace_back(tail.row_id);
+            if (record_visible(txn, tail.stamps)) {
+                res.emplace_back(tail.row_id);
+            }
         }
         RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
         return core::error_t::no_error();
@@ -163,6 +169,7 @@ namespace services::index {
 
     core::error_t btree_index_disk_t::scan_range(components::expressions::compare_type compare,
                                                  const key_t& value,
+                                                 const components::table::transaction_data& txn,
                                                  result& res) const {
         OTB_ZONE_N("index::btree_disk::scan_range");
         using components::expressions::compare_type;
@@ -171,26 +178,42 @@ namespace services::index {
 
         // Both scan_ascending bounds are inclusive: lt/gt exclude the probe's own key via their predicate.
         const auto& probe = value;
-        record_row_reader_t reader;
+        record_row_reader_t reader{&txn};
         const auto read_row = [&reader](void* data, size_t size) { return reader(data, size); };
         const auto readable = [&reader](auto keep) {
-            return [&reader, keep](const auto& index, const auto& row) { return reader.last_ok && keep(index, row); };
+            return [&reader, keep](const auto& index, const auto& row) {
+                return reader.last_ok && reader.last_visible && keep(index, row);
+            };
         };
         const auto ascending = [&](const auto& lo, const auto& hi, auto keep) {
             db_->scan_ascending(lo, hi, size_t(-1), &res, read_row, readable(keep));
         };
         const auto keep_all = [](const auto&, const auto&) { return true; };
 
-        // All nulls are packed at the end of the tree
+        // All nulls are packed at the end of the tree, so the scan's tail holds the nulls txn reads
         const size_t rows_before = res.size();
-        const size_t stored_nulls = db_->item_count(btree_t::index_t());
+        size_t visible_nulls = 0;
+        if (compare != compare_type::eq) {
+            const btree_t::index_t null_key;
+            const size_t stored_nulls = db_->item_count(null_key);
+            for (size_t i = 0; i < stored_nulls; ++i) {
+                bool ok = true;
+                const auto tail = read_record_tail(db_->get_item(null_key, i), &ok);
+                if (!ok) {
+                    return unreadable_record(resource());
+                }
+                if (record_visible(txn, tail.stamps)) {
+                    ++visible_nulls;
+                }
+            }
+        }
         const auto drop_the_null_run = [&] {
-            res.resize(res.size() - std::min(res.size() - rows_before, stored_nulls));
+            res.resize(res.size() - std::min(res.size() - rows_before, visible_nulls));
         };
 
         switch (compare) {
             case compare_type::eq:
-                return find(value, res);
+                return find(value, txn, res);
             case compare_type::lt:
                 ascending(std::numeric_limits<btree_t::index_t>::min(),
                           probe,
@@ -225,6 +248,59 @@ namespace services::index {
             return unreadable_record(resource());
         }
         RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+        return core::error_t::no_error();
+    }
+
+    core::error_t btree_index_disk_t::find_live_record(btree_t::item_data probe,
+                                                       int64_t row_id,
+                                                       const components::table::transaction_data& txn,
+                                                       std::pmr::string* record,
+                                                       bool* found) const {
+        OTB_ZONE_N("index::btree_disk::find_live_record");
+        RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+        *found = false;
+        const auto index = item_key_getter(probe);
+        const size_t count = db_->item_count(index);
+        for (size_t i = 0; i < count; ++i) {
+            const auto item = db_->get_item(index, i);
+            bool ok = true;
+            const auto tail = read_record_tail(item, &ok);
+            if (!ok) {
+                return unreadable_record(resource());
+            }
+            if (tail.row_id != row_id || tail.stamps.insert_id == components::table::ABORTED_ID ||
+                tail.stamps.delete_id != components::table::NOT_DELETED_ID) {
+                continue;
+            }
+            // A dead transaction's insert can share (key, row) with the one txn reads
+            const bool visible =
+                components::table::version_visible(txn, tail.stamps.insert_id, tail.stamps.insert_command);
+            if (!*found || visible) {
+                record->assign(reinterpret_cast<const char*>(item.data), item.size);
+                *found = true;
+            }
+            if (visible) {
+                break;
+            }
+        }
+        RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+        return core::error_t::no_error();
+    }
+
+    core::error_t
+    btree_index_disk_t::update(btree_t::item_data old_record, btree_t::item_data new_record, bool* updated) {
+        RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+        *updated = db_->update(old_record, new_record);
+        if (!*updated) {
+            const auto shortfall = db_->take_memory_shortfall();
+            if (shortfall.needed != 0) {
+                return core::error_t{core::error_code_t::out_of_memory,
+                                     shortfall_message(path_, shortfall, resource())};
+            }
+            RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+            return core::error_t::no_error();
+        }
+        mark_operation_dirty();
         return core::error_t::no_error();
     }
 

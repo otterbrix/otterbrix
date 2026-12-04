@@ -177,8 +177,10 @@ namespace services::index {
         unique_future<core::error_t> commit_deletes(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        unique_future<void> revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid);
-        unique_future<void> revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid);
+        unique_future<void>
+        revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
+        unique_future<void>
+        revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
         unique_future<void> cleanup_all_versions(session_id_t session, uint64_t lowest_active);
 
         unique_future<std::pmr::vector<components::catalog::oid_t>> all_indexed_oids(session_id_t session);
@@ -207,8 +209,7 @@ namespace services::index {
                components::index::keys_base_storage_t keys,
                components::vector::vector_t key,
                components::expressions::compare_type compare,
-               uint64_t txn_id,
-               bool hides_own_deletes,
+               components::table::transaction_data txn,
                components::graph_execution_context context);
 
         unique_future<core::result_wrapper_t<index_search_result_t>>
@@ -218,8 +219,7 @@ namespace services::index {
                                    components::vector::vector_t key,
                                    components::expressions::compare_type compare,
                                    components::logical_plan::index_type preferred_type,
-                                   uint64_t txn_id,
-                                   bool hides_own_deletes,
+                                   components::table::transaction_data txn,
                                    components::graph_execution_context context);
 
         unique_future<core::error_t> flush_all_indexes(session_id_t session);

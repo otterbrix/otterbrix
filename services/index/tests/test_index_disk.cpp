@@ -946,3 +946,86 @@ TEST_CASE("services::index::btree_record") {
         CHECK_FALSE(ok);
     }
 }
+
+TEST_CASE("services::index::btree_index_disk::visibility") {
+    using components::expressions::compare_type;
+    using components::table::ABORTED_ID;
+    using components::table::NOT_DELETED_ID;
+    using components::table::TRANSACTION_ID_START;
+    using services::index::record_stamps_t;
+
+    auto resource = core::pmr::otterbrix_resource();
+    std::filesystem::path path{index_fixture_path("visibility")};
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+    auto index = btree_index_disk_t(path, &resource);
+
+    const uint64_t own = TRANSACTION_ID_START + 1;
+    const uint64_t other = TRANSACTION_ID_START + 2;
+    const auto put_stamped = [&](const components::vector::vector_t& key, int64_t row_id, record_stamps_t stamps) {
+        auto record = services::index::tests::key_bytes(&resource, key);
+        services::index::append_record_tail(&record, row_id, stamps);
+        REQUIRE_FALSE(
+            index
+                .insert_bulk_unchecked(
+                    core::b_plus_tree::btree_t::item_data{record.data(), static_cast<uint32_t>(record.size())})
+                .contains_error());
+    };
+    const auto sorted_rows = [](btree_index_disk_t::result rows) {
+        std::vector<int64_t> out(rows.begin(), rows.end());
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    const auto five = make_scalar(&resource, int64_t{5});
+    const auto find_as = [&](const components::table::transaction_data& reader) {
+        const auto probe = services::index::tests::tree_probe(&resource, five);
+        btree_index_disk_t::result rows(&resource);
+        REQUIRE_FALSE(index.find(probe.value, reader, rows).contains_error());
+        return sorted_rows(std::move(rows));
+    };
+
+    SECTION("stamps") {
+        put_stamped(five, 1, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 2, record_stamps_t{other, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 3, record_stamps_t{ABORTED_ID, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 4, record_stamps_t{0, 100, 0, 0});
+        put_stamped(five, 5, record_stamps_t{own, NOT_DELETED_ID, 1, 0});
+        put_stamped(five, 6, record_stamps_t{200, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 7, record_stamps_t{0, own, 0, 2});
+
+        components::table::transaction_data reader{own, 0};
+        reader.snapshot_horizon = 150;
+        CHECK(find_as(reader) == std::vector<int64_t>{1, 5});
+
+        reader.sees_commands_before = 2;
+        CHECK(find_as(reader) == std::vector<int64_t>{1, 5, 7});
+        reader.sees_commands_before = 1;
+        CHECK(find_as(reader) == std::vector<int64_t>{1, 7});
+
+        components::table::transaction_data committing{TRANSACTION_ID_START + 3, 0};
+        committing.snapshot_horizon = 250;
+        committing.committing.push_back(other);
+        CHECK(find_as(committing) == std::vector<int64_t>{1, 2, 6, 7});
+    }
+
+    SECTION("null run") {
+        const auto null_key =
+            make_null(&resource, components::types::complex_logical_type{components::types::logical_type::BIGINT});
+        put_stamped(five, 1, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(null_key, 2, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(null_key, 3, record_stamps_t{other, NOT_DELETED_ID, 0, 0});
+        put_stamped(null_key, 4, record_stamps_t{other, NOT_DELETED_ID, 0, 0});
+
+        const components::table::transaction_data reader{own, 0};
+        const auto scan_as = [&](compare_type compare, int64_t key) {
+            const auto probe = services::index::tests::tree_probe(&resource, make_scalar(&resource, key));
+            btree_index_disk_t::result rows(&resource);
+            REQUIRE_FALSE(index.scan_range(compare, probe.value, reader, rows).contains_error());
+            return sorted_rows(std::move(rows));
+        };
+        // Counting every stored null would cut the non-null rows off the end of the answer
+        CHECK(scan_as(compare_type::gt, 0) == std::vector<int64_t>{1});
+        CHECK(scan_as(compare_type::gte, 5) == std::vector<int64_t>{1});
+        CHECK(scan_as(compare_type::ne, 7) == std::vector<int64_t>{1});
+    }
+}

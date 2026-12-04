@@ -122,27 +122,11 @@ namespace services::index::tests {
         return probe;
     }
 
-    inline btree_index_disk_t::result find(const btree_index_disk_t& store, const components::vector::vector_t& key) {
-        const auto probe = tree_probe(store.resource(), key);
-        return store.find(probe.value);
-    }
-
+    // Every read below is as a reader of all committed rows
     inline core::error_t
     find(const btree_index_disk_t& store, const components::vector::vector_t& key, btree_index_disk_t::result& res) {
         const auto probe = tree_probe(store.resource(), key);
-        return store.find(probe.value, res);
-    }
-
-    inline btree_index_disk_t::result lower_bound(const btree_index_disk_t& store,
-                                                  const components::vector::vector_t& key) {
-        const auto probe = tree_probe(store.resource(), key);
-        return store.lower_bound(probe.value);
-    }
-
-    inline btree_index_disk_t::result upper_bound(const btree_index_disk_t& store,
-                                                  const components::vector::vector_t& key) {
-        const auto probe = tree_probe(store.resource(), key);
-        return store.upper_bound(probe.value);
+        return store.find(probe.value, components::table::transaction_data::committed(), res);
     }
 
     inline core::error_t scan_range(const btree_index_disk_t& store,
@@ -150,7 +134,28 @@ namespace services::index::tests {
                                     const components::vector::vector_t& key,
                                     btree_index_disk_t::result& res) {
         const auto probe = tree_probe(store.resource(), key);
-        return store.scan_range(compare, probe.value, res);
+        return store.scan_range(compare, probe.value, components::table::transaction_data::committed(), res);
+    }
+
+    inline btree_index_disk_t::result find(const btree_index_disk_t& store, const components::vector::vector_t& key) {
+        btree_index_disk_t::result rows(store.resource());
+        REQUIRE_FALSE(find(store, key, rows).contains_error());
+        return rows;
+    }
+
+    // Not STL semantics: lower_bound(k) is key < k, upper_bound(k) is key > k.
+    inline btree_index_disk_t::result lower_bound(const btree_index_disk_t& store,
+                                                  const components::vector::vector_t& key) {
+        btree_index_disk_t::result rows(store.resource());
+        REQUIRE_FALSE(scan_range(store, components::expressions::compare_type::lt, key, rows).contains_error());
+        return rows;
+    }
+
+    inline btree_index_disk_t::result upper_bound(const btree_index_disk_t& store,
+                                                  const components::vector::vector_t& key) {
+        btree_index_disk_t::result rows(store.resource());
+        REQUIRE_FALSE(scan_range(store, components::expressions::compare_type::gt, key, rows).contains_error());
+        return rows;
     }
 
 } // namespace services::index::tests

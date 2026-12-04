@@ -1,5 +1,7 @@
 #include "btree_record_codec.hpp"
 
+#include <cassert>
+
 namespace services::index {
 
     namespace codec = components::index::codec;
@@ -27,6 +29,20 @@ namespace services::index {
         tail.stamps.insert_command = codec::read_le_raw<uint64_t>(item.data, item.size, pos);
         tail.stamps.delete_command = codec::read_le_raw<uint64_t>(item.data, item.size, pos);
         return tail;
+    }
+
+    void write_record_stamps(char* record, size_t size, const record_stamps_t& stamps) {
+        assert(size >= record_tail_size && "write_record_stamps: not a whole record");
+        auto* out = reinterpret_cast<uint8_t*>(record + size - 4 * sizeof(uint64_t));
+        codec::write_le_ptr<uint64_t>(out, stamps.insert_id);
+        codec::write_le_ptr<uint64_t>(out + sizeof(uint64_t), stamps.delete_id);
+        codec::write_le_ptr<uint64_t>(out + 2 * sizeof(uint64_t), stamps.insert_command);
+        codec::write_le_ptr<uint64_t>(out + 3 * sizeof(uint64_t), stamps.delete_command);
+    }
+
+    bool record_visible(const components::table::transaction_data& txn, const record_stamps_t& stamps) noexcept {
+        return components::table::version_visible(txn, stamps.insert_id, stamps.insert_command) &&
+               !components::table::version_visible(txn, stamps.delete_id, stamps.delete_command);
     }
 
 } // namespace services::index

@@ -56,15 +56,19 @@ namespace services::index {
                           components::catalog::oid_t table_oid,
                           std::pmr::vector<index_row_range_t> ranges);
 
-        // Not mirrors: commit_deletes defers to on_horizon_advanced to avoid hiding a row a reader still owns.
+        // Not mirrors: the hashed family's commit_deletes defers to on_horizon_advanced to avoid hiding a row a reader
+        // still owns.
         unique_future<core::error_t> commit_inserts(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        unique_future<void> revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid);
-        unique_future<void> revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid);
+        // Undo the transaction's writes of sub-transaction from_sub_id and above (0: all of them).
+        unique_future<void>
+        revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
+        unique_future<void>
+        revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
         unique_future<void> cleanup_all_versions(session_id_t session, uint64_t lowest_active);
         // Excludes oids mid-GC (dropped_table_agents_); the vacuum operator repopulate_table's each.
         unique_future<std::pmr::vector<components::catalog::oid_t>> all_indexed_oids(session_id_t session);
@@ -95,8 +99,7 @@ namespace services::index {
                components::index::keys_base_storage_t keys,
                components::vector::vector_t key,
                components::expressions::compare_type compare,
-               uint64_t txn_id,
-               bool hides_own_deletes,
+               components::table::transaction_data txn,
                components::graph_execution_context context);
         unique_future<core::result_wrapper_t<index_search_result_t>>
         search_with_preferred_type(session_id_t session,
@@ -105,8 +108,7 @@ namespace services::index {
                                    components::vector::vector_t key,
                                    components::expressions::compare_type compare,
                                    components::logical_plan::index_type preferred_index_type,
-                                   uint64_t txn_id,
-                                   bool hides_own_deletes,
+                                   components::table::transaction_data txn,
                                    components::graph_execution_context context);
 
         // Reports the first refusal, or an unflushed index could read as flushed to a truncating checkpoint.

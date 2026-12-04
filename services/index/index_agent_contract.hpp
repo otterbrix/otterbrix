@@ -18,6 +18,7 @@
 #include <components/expressions/compare_expression.hpp>
 #include <components/logical_plan/node_create_index.hpp>
 #include <components/session/session.hpp>
+#include <components/table/row_version_manager.hpp>
 
 #include <concepts>
 #include <cstdint>
@@ -42,30 +43,30 @@ namespace services::index {
         // Terminal: releases the store and unlinks its directory, so every later handler refuses.
         unique_future<void> drop(session_id_t session);
 
-        // Wipes store and pending buckets together, or a rebuilt index reports rows its scan never made.
+        // Wipes the store and transaction 0's writes, or a rebuilt index reports rows its scan never made; other
+        // transactions' pending writes survive it.
         unique_future<core::error_t> clear(session_id_t session);
 
-        // Stages inserts/deletes in this transaction's bucket; nothing reaches the store before commit.
-        unique_future<core::error_t> stage_inserts(session_id_t session, uint64_t txn_id, key_batch_t values);
-        unique_future<core::error_t> stage_deletes(session_id_t session, uint64_t txn_id, key_batch_t values);
+        // Stages a transaction's inserts/deletes; transaction 0 writes for every reader at once.
+        unique_future<core::error_t>
+        stage_inserts(session_id_t session, components::table::transaction_data txn, key_batch_t values);
+        unique_future<core::error_t>
+        stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
 
-        // commit_id is contract-wide: message ids are positional, so the ordered family takes but ignores it.
+        // The ordered family stamps every write of the transaction on whichever of the two arrives first.
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
 
-        // Discards this transaction's bucket; nothing durable was written, so it touches no store.
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id);
+        // Undoes this transaction's writes of sub-transaction from_sub_id and above (0: all of them).
+        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
+        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
 
-        // One full reply, duplicates included, no cursor: merges committed rows with staged inserts minus deletes.
-        // `hides_own_deletes` false: the staged deletes of `txn_id` stay in the reply, for a portal that sees its
-        // transaction's writes as of its DECLARE; the table answers which of those rows it sees.
+        // One full reply, duplicates included, no cursor: the rows `txn` reads under the predicate.
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
         read_rows(session_id_t session,
                   components::expressions::compare_type compare,
                   components::vector::vector_t key,
-                  uint64_t txn_id,
-                  bool hides_own_deletes);
+                  components::table::transaction_data txn);
 
         // Ordered behind this agent's pending writes; must report, or a checkpoint could truncate the WAL.
         unique_future<core::error_t> force_flush(session_id_t session);
@@ -99,6 +100,8 @@ namespace services::index {
                  index_agent_contract::session_id_t session,
                  uint64_t txn_id,
                  uint64_t commit_id,
+                 uint64_t from_sub_id,
+                 components::table::transaction_data txn,
                  key_batch_t values,
                  components::vector::vector_t key,
                  actor_zeta::mailbox::message* msg) {
@@ -106,19 +109,19 @@ namespace services::index {
         ->std::same_as<actor_zeta::unique_future<void>>;
         { agent.clear(session) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.stage_inserts(session, txn_id, values) }
+        { agent.stage_inserts(session, txn, values) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.stage_deletes(session, txn_id, values) }
+        { agent.stage_deletes(session, txn, values) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
         { agent.commit_inserts(session, txn_id, commit_id) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
         { agent.commit_deletes(session, txn_id, commit_id) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.revert_inserts(session, txn_id) }
+        { agent.revert_inserts(session, txn_id, from_sub_id) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.revert_deletes(session, txn_id) }
+        { agent.revert_deletes(session, txn_id, from_sub_id) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.read_rows(session, components::expressions::compare_type::eq, key, txn_id, true) }
+        { agent.read_rows(session, components::expressions::compare_type::eq, key, txn) }
         ->std::same_as<actor_zeta::unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>>;
         { agent.force_flush(session) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;

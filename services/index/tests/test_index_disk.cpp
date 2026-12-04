@@ -1029,3 +1029,91 @@ TEST_CASE("services::index::btree_index_disk::visibility") {
         CHECK(scan_as(compare_type::ne, 7) == std::vector<int64_t>{1});
     }
 }
+
+TEST_CASE("services::index::btree_index_disk::sweep") {
+    using components::table::ABORTED_ID;
+    using components::table::NOT_DELETED_ID;
+    using components::table::TRANSACTION_ID_START;
+    using services::index::record_stamps_t;
+    using services::index::sweep_counts_t;
+
+    auto resource = core::pmr::otterbrix_resource();
+    std::filesystem::path path{index_fixture_path("sweep")};
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+    auto index = btree_index_disk_t(path, &resource);
+
+    const uint64_t live = TRANSACTION_ID_START + 1;
+    const uint64_t dead = TRANSACTION_ID_START + 2;
+    const uint64_t watermark = 150;
+    std::pmr::vector<uint64_t> live_txns(&resource);
+    live_txns.push_back(live);
+
+    const auto put_stamped = [&](int64_t key, int64_t row_id, record_stamps_t stamps) {
+        auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, key));
+        services::index::append_record_tail(&record, row_id, stamps);
+        REQUIRE_FALSE(
+            index
+                .insert_bulk_unchecked(
+                    core::b_plus_tree::btree_t::item_data{record.data(), static_cast<uint32_t>(record.size())})
+                .contains_error());
+    };
+    const auto sweep = [&] {
+        sweep_counts_t counts;
+        REQUIRE_FALSE(index.sweep_versions(watermark, live_txns, &counts).contains_error());
+        return counts;
+    };
+    const auto find_as = [&](const components::table::transaction_data& reader) {
+        const auto probe = services::index::tests::tree_probe(&resource, make_scalar(&resource, int64_t{5}));
+        btree_index_disk_t::result rows(&resource);
+        REQUIRE_FALSE(index.find(probe.value, reader, rows).contains_error());
+        std::vector<int64_t> out(rows.begin(), rows.end());
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+
+    SECTION("stamps") {
+        put_stamped(5, 1, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(5, 2, record_stamps_t{ABORTED_ID, NOT_DELETED_ID, 0, 0});
+        put_stamped(5, 3, record_stamps_t{0, 100, 0, 0});
+        put_stamped(5, 4, record_stamps_t{0, 200, 0, 0});
+        put_stamped(5, 5, record_stamps_t{live, NOT_DELETED_ID, 1, 0});
+        put_stamped(5, 6, record_stamps_t{dead, NOT_DELETED_ID, 1, 0});
+        put_stamped(5, 7, record_stamps_t{0, dead, 0, 2});
+        put_stamped(5, 8, record_stamps_t{0, live, 0, 1});
+
+        const auto counts = sweep();
+        CHECK(counts.removed == 3);
+        CHECK(counts.given_back == 1);
+
+        components::table::transaction_data old_reader{TRANSACTION_ID_START + 3, 0};
+        old_reader.snapshot_horizon = 199;
+        CHECK(find_as(old_reader) == std::vector<int64_t>{1, 4, 7, 8});
+        // A reused id would read the dead transaction's stamps as its own
+        CHECK(find_as(components::table::transaction_data{dead, 0}) == std::vector<int64_t>{1, 7, 8});
+        CHECK(find_as(components::table::transaction_data{live, 0}) == std::vector<int64_t>{1, 5, 7});
+
+        const auto again = sweep();
+        CHECK(again.removed == 0);
+        CHECK(again.given_back == 0);
+    }
+
+    SECTION("batches") {
+        constexpr int64_t per_key = 1500;
+        put_stamped(5, 0, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        for (int64_t row = 1; row <= per_key; ++row) {
+            put_stamped(5, row, record_stamps_t{ABORTED_ID, NOT_DELETED_ID, 0, 0});
+            put_stamped(6, row, record_stamps_t{0, dead, 0, 1});
+            put_stamped(7, row, record_stamps_t{dead, NOT_DELETED_ID, 0, 0});
+        }
+
+        const auto counts = sweep();
+        CHECK(counts.removed == uint64_t{2 * per_key});
+        CHECK(counts.given_back == uint64_t{per_key});
+        CHECK(find_as(components::table::transaction_data{dead, 0}) == std::vector<int64_t>{0});
+
+        const auto again = sweep();
+        CHECK(again.removed == 0);
+        CHECK(again.given_back == 0);
+    }
+}

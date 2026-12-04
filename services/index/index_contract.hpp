@@ -73,9 +73,16 @@ namespace services::index {
         revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
         unique_future<void>
         revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
-        unique_future<void> cleanup_all_versions(session_id_t session, uint64_t lowest_active);
+        // VACUUM: every agent reclaims what no snapshot at or above `watermark` (compact_watermark()) reads.
+        unique_future<core::error_t> cleanup_all_versions(session_id_t session, uint64_t watermark);
         // Excludes oids mid-GC (dropped_table_agents_); the vacuum operator repopulate_table's each.
         unique_future<std::pmr::vector<components::catalog::oid_t>> all_indexed_oids(session_id_t session);
+
+        // True when no compaction renumbered the table's rows since its indexes were built.
+        unique_future<bool>
+        indexes_built_at(session_id_t session, components::catalog::oid_t table_oid, uint64_t compact_epoch);
+        // For a table whose indexes are kept: a restart refuses to wire an index the marker still names.
+        unique_future<core::error_t> release_rebuild_marker(session_id_t session, components::catalog::oid_t table_oid);
 
         // Re-inserts rows keyed by physical id from chunk.row_ids, not position (compaction shifts positions).
         unique_future<core::error_t> repopulate_table(session_id_t session,
@@ -166,6 +173,8 @@ namespace services::index {
                                                             &index_contract::revert_delete,
                                                             &index_contract::cleanup_all_versions,
                                                             &index_contract::all_indexed_oids,
+                                                            &index_contract::indexes_built_at,
+                                                            &index_contract::release_rebuild_marker,
                                                             &index_contract::repopulate_table,
                                                             &index_contract::create_index,
                                                             &index_contract::drop_index,

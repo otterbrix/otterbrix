@@ -4,6 +4,7 @@
 
 #include <core/tracy/tracy.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 
@@ -302,6 +303,113 @@ namespace services::index {
         }
         mark_operation_dirty();
         return core::error_t::no_error();
+    }
+
+    namespace {
+
+        enum class sweep_action_t : uint8_t
+        {
+            keep,
+            remove,
+            give_back
+        };
+
+        sweep_action_t
+        sweep_action(const record_stamps_t& stamps, uint64_t watermark, const std::pmr::vector<uint64_t>& live_txns) {
+            using components::table::ABORTED_ID;
+            using components::table::NOT_DELETED_ID;
+            using components::table::TRANSACTION_ID_START;
+            const auto is_live = [&live_txns](uint64_t txn_id) {
+                return std::binary_search(live_txns.begin(), live_txns.end(), txn_id);
+            };
+            if (stamps.insert_id == ABORTED_ID) {
+                return sweep_action_t::remove;
+            }
+            if (stamps.insert_id >= TRANSACTION_ID_START && !is_live(stamps.insert_id)) {
+                return sweep_action_t::remove;
+            }
+            if (stamps.delete_id == NOT_DELETED_ID) {
+                return sweep_action_t::keep;
+            }
+            if (stamps.delete_id >= TRANSACTION_ID_START) {
+                return is_live(stamps.delete_id) ? sweep_action_t::keep : sweep_action_t::give_back;
+            }
+            return stamps.delete_id <= watermark ? sweep_action_t::remove : sweep_action_t::keep;
+        }
+
+        constexpr size_t sweep_batch_size = 1024;
+
+        btree_t::item_data as_item(const std::pmr::string& record) {
+            return btree_t::item_data{const_cast<char*>(record.data()), static_cast<uint32_t>(record.size())};
+        }
+
+    } // namespace
+
+    core::error_t btree_index_disk_t::sweep_versions(uint64_t watermark,
+                                                     const std::pmr::vector<uint64_t>& live_txns,
+                                                     sweep_counts_t* counts) {
+        OTB_ZONE_N("index::btree_disk::sweep_versions");
+        RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+
+        bool all_readable = true;
+        const auto copy_record = [this](void* data, size_t size) {
+            return std::pmr::string{static_cast<const char*>(data), size, resource()};
+        };
+        const auto to_sweep = [&](const auto&, const std::pmr::string& record) {
+            bool ok = true;
+            const auto tail = read_record_tail(as_item(record), &ok);
+            if (!ok) {
+                all_readable = false;
+                return false;
+            }
+            return sweep_action(tail.stamps, watermark, live_txns) != sweep_action_t::keep;
+        };
+
+        std::pmr::vector<std::pmr::string> batch(resource());
+        batch.reserve(sweep_batch_size);
+        // Owns the bytes the next pass's lower bound points into
+        std::pmr::string resume_record(resource());
+        bool resumes = false;
+        while (true) {
+            batch.clear();
+            const auto lower =
+                resumes ? item_key_getter(as_item(resume_record)) : std::numeric_limits<btree_t::index_t>::min();
+            db_->scan_ascending(lower,
+                                std::numeric_limits<btree_t::index_t>::max(),
+                                sweep_batch_size,
+                                &batch,
+                                copy_record,
+                                to_sweep);
+            if (!all_readable) {
+                return unreadable_record(resource());
+            }
+            RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
+
+            for (const auto& record : batch) {
+                const auto item = as_item(record);
+                bool ok = true;
+                auto stamps = read_record_tail(item, &ok).stamps;
+                if (sweep_action(stamps, watermark, live_txns) == sweep_action_t::remove) {
+                    RETURN_IF_ERROR(remove_bulk_unchecked(item));
+                    ++counts->removed;
+                    continue;
+                }
+                std::pmr::string given_back{record, resource()};
+                stamps.delete_id = components::table::NOT_DELETED_ID;
+                stamps.delete_command = 0;
+                write_record_stamps(given_back.data(), given_back.size(), stamps);
+                bool updated = false;
+                RETURN_IF_ERROR(update(item, as_item(given_back), &updated));
+                if (updated) {
+                    ++counts->given_back;
+                }
+            }
+            if (batch.size() < sweep_batch_size) {
+                return core::error_t::no_error();
+            }
+            resume_record = std::move(batch.back());
+            resumes = true;
+        }
     }
 
     void btree_index_disk_t::drop() {

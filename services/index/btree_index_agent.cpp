@@ -3,6 +3,7 @@
 #include <components/index/binary_codec.hpp>
 #include <core/tracy/tracy.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -150,6 +151,9 @@ namespace services::index {
                 break;
             case actor_zeta::msg_id<btree_index_agent_t, &btree_index_agent_t::force_flush>:
                 co_await actor_zeta::dispatch(this, &btree_index_agent_t::force_flush, msg);
+                break;
+            case actor_zeta::msg_id<btree_index_agent_t, &btree_index_agent_t::sweep_versions>:
+                co_await actor_zeta::dispatch(this, &btree_index_agent_t::sweep_versions, msg);
                 break;
             default:
                 break;
@@ -596,6 +600,36 @@ namespace services::index {
             flush_error = store_.force_flush();
         }
         co_return flush_error;
+    }
+
+    btree_index_agent_t::unique_future<core::error_t> btree_index_agent_t::sweep_versions(session_id_t session,
+                                                                                          uint64_t watermark) {
+        trace(log_, "btree_index_agent_t::sweep_versions, watermark: {}, session: {}", watermark, session.data());
+        if (is_dropped_) {
+            co_return core::error_t{
+                core::error_code_t::internal_error,
+                std::pmr::string{"btree_index_agent_t::sweep_versions: the index has been dropped", resource()}};
+        }
+        core::error_t sweep_error = core::error_t::no_error();
+        {
+            OTB_ZONE_N("btree_index_agent::sweep_versions");
+            std::pmr::vector<uint64_t> live_txns(resource());
+            live_txns.reserve(txn_writes_.size());
+            for (const auto& entry : txn_writes_) {
+                live_txns.push_back(entry.first);
+            }
+            std::sort(live_txns.begin(), live_txns.end());
+            sweep_counts_t counts;
+            sweep_error = store_.sweep_versions(watermark, live_txns, &counts);
+            if (!sweep_error.contains_error()) {
+                sweep_error = store_.force_flush();
+            }
+            trace(log_,
+                  "btree_index_agent_t::sweep_versions: removed {}, given back {}",
+                  counts.removed,
+                  counts.given_back);
+        }
+        co_return sweep_error;
     }
 
 } // namespace services::index

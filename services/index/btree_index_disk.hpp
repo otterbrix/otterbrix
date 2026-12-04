@@ -21,6 +21,11 @@
 
 namespace services::index {
 
+    struct sweep_counts_t {
+        uint64_t removed{0};
+        uint64_t given_back{0};
+    };
+
     // TODO: add checkpoints to avoid flushing b+tree after each call
     class btree_index_disk_t final {
     public:
@@ -63,6 +68,12 @@ namespace services::index {
         [[nodiscard]] core::error_t update(core::b_plus_tree::btree_t::item_data old_record,
                                            core::b_plus_tree::btree_t::item_data new_record,
                                            bool* updated);
+
+        // Removes the records no snapshot at or above `watermark` reads, and a dead transaction's inserts; resets a
+        // dead transaction's delete stamp. live_txns (sorted) holds every transaction whose pending stamps are alive.
+        // out_of_memory: a change the tree could not hold; what was swept before it stays swept.
+        [[nodiscard]] core::error_t
+        sweep_versions(uint64_t watermark, const std::pmr::vector<uint64_t>& live_txns, sweep_counts_t* counts);
 
         void drop();
         [[nodiscard]] core::error_t clear();

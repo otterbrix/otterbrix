@@ -186,9 +186,14 @@ namespace services::index {
         revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
         unique_future<void>
         revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
-        unique_future<void> cleanup_all_versions(session_id_t session, uint64_t lowest_active);
+        // watermark: compact_watermark(), commit-id space
+        unique_future<core::error_t> cleanup_all_versions(session_id_t session, uint64_t watermark);
 
         unique_future<std::pmr::vector<components::catalog::oid_t>> all_indexed_oids(session_id_t session);
+
+        unique_future<bool>
+        indexes_built_at(session_id_t session, components::catalog::oid_t table_oid, uint64_t compact_epoch);
+        unique_future<core::error_t> release_rebuild_marker(session_id_t session, components::catalog::oid_t table_oid);
 
         unique_future<core::error_t> repopulate_table(session_id_t session,
                                                       components::catalog::oid_t table_oid,
@@ -266,6 +271,8 @@ namespace services::index {
                                                        &manager_index_t::revert_delete,
                                                        &manager_index_t::cleanup_all_versions,
                                                        &manager_index_t::all_indexed_oids,
+                                                       &manager_index_t::indexes_built_at,
+                                                       &manager_index_t::release_rebuild_marker,
                                                        &manager_index_t::repopulate_table,
                                                        &manager_index_t::create_index,
                                                        &manager_index_t::drop_index,

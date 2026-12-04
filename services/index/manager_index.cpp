@@ -460,6 +460,14 @@ namespace services::index {
                 co_await actor_zeta::dispatch(this, &manager_index_t::all_indexed_oids, msg);
                 break;
             }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::indexes_built_at>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::indexes_built_at, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::release_rebuild_marker>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::release_rebuild_marker, msg);
+                break;
+            }
             case actor_zeta::msg_id<manager_index_t, &manager_index_t::repopulate_table>: {
                 co_await actor_zeta::dispatch(this, &manager_index_t::repopulate_table, msg);
                 break;
@@ -1359,10 +1367,36 @@ namespace services::index {
         co_return;
     }
 
-    manager_index_t::unique_future<void> manager_index_t::cleanup_all_versions(session_id_t /*session*/,
-                                                                               uint64_t /*lowest_active*/) {
-        // Genuinely nothing to reclaim, not a stub: version stamps are an in-memory concept, and there is none here.
-        co_return;
+    manager_index_t::unique_future<core::error_t> manager_index_t::cleanup_all_versions(session_id_t session,
+                                                                                        uint64_t watermark) {
+        trace(log_, "manager_index_t::cleanup_all_versions, watermark: {}", watermark);
+        std::pmr::vector<unique_future<core::error_t>> futures(resource_);
+        futures.reserve(bitcask_agents_owned_.size() + btree_agents_owned_.size());
+        auto sweep_all = [&](auto& owned) {
+            for (auto& agent : owned) {
+                if (!agent) {
+                    continue;
+                }
+                auto [needs_sched, fut] =
+                    actor_zeta::otterbrix::send<&index_agent_contract::sweep_versions>(agent->address(),
+                                                                                       session,
+                                                                                       watermark);
+                if (needs_sched) {
+                    scheduler_->enqueue(agent.get());
+                }
+                futures.emplace_back(std::move(fut));
+            }
+        };
+        sweep_all(bitcask_agents_owned_);
+        sweep_all(btree_agents_owned_);
+        core::error_t first_error = core::error_t::no_error();
+        for (auto& f : futures) {
+            auto err = co_await std::move(f);
+            if (err.contains_error() && !first_error.contains_error()) {
+                first_error = std::move(err);
+            }
+        }
+        co_return first_error;
     }
 
     manager_index_t::unique_future<std::pmr::vector<components::catalog::oid_t>>
@@ -1379,6 +1413,30 @@ namespace services::index {
             result.emplace_back(oid);
         }
         co_return result;
+    }
+
+    manager_index_t::unique_future<bool> manager_index_t::indexes_built_at(session_id_t /*session*/,
+                                                                           components::catalog::oid_t table_oid,
+                                                                           uint64_t compact_epoch) {
+        auto it = indexes_per_oid_.find(table_oid);
+        if (it == indexes_per_oid_.end()) {
+            co_return true;
+        }
+        for (const auto& record : it->second) {
+            if (record.built_compact_epoch != compact_epoch) {
+                co_return false;
+            }
+        }
+        co_return true;
+    }
+
+    manager_index_t::unique_future<core::error_t>
+    manager_index_t::release_rebuild_marker(session_id_t /*session*/, components::catalog::oid_t table_oid) {
+        auto it = indexes_per_oid_.find(table_oid);
+        if (it == indexes_per_oid_.end()) {
+            co_return core::error_t::no_error();
+        }
+        co_return clear_rebuild_marker_(table_oid, it->second);
     }
 
     manager_index_t::unique_future<core::error_t>

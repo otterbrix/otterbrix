@@ -69,6 +69,26 @@ namespace services::index {
                 }
                 built_epoch = epoch_r.value();
             }
+            // Only a compaction renumbers rows; refilling an index it did not touch would drop the versions older
+            // snapshots still read.
+            {
+                auto [_ib, ibf] = actor_zeta::otterbrix::send(index_address,
+                                                              &services::index::manager_index_t::indexes_built_at,
+                                                              session,
+                                                              table_oid,
+                                                              built_epoch);
+                if (co_await std::move(ibf)) {
+                    auto [_rm, rmf] =
+                        actor_zeta::otterbrix::send(index_address,
+                                                    &services::index::manager_index_t::release_rebuild_marker,
+                                                    session,
+                                                    table_oid);
+                    if (auto release_error = co_await std::move(rmf); release_error.contains_error()) {
+                        co_return release_error;
+                    }
+                    continue;
+                }
+            }
             std::uint64_t total = 0;
             {
                 auto [_tr, trf] = actor_zeta::otterbrix::send(disk_address,

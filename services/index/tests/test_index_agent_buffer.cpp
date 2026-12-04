@@ -336,6 +336,25 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
         CHECK(read(txn2, compare_type::eq) == std::vector<int64_t>{3});
     }
 
+    SECTION("VACUUM leaves an open transaction's writes") {
+        const uint64_t txn3 = TRANSACTION_ID_START + 3;
+        const uint64_t onlooker = TRANSACTION_ID_START + 4;
+        stage_inserts(txn_of(txn1), 1);
+        stage_inserts(txn_of(txn1), 2);
+        commit(txn1);
+        stage_deletes(txn_of(txn2), 1);
+        stage_inserts(txn_of(txn2), 3);
+        stage_inserts(txn_of(txn3), 4);
+        rollback_to(txn3, 0);
+
+        REQUIRE_FALSE(ask<&index_agent_contract::sweep_versions>(agent, session, commit_id_of(txn1)).contains_error());
+
+        CHECK(read(txn2, compare_type::eq) == std::vector<int64_t>{2, 3});
+        CHECK(read(onlooker, compare_type::eq) == std::vector<int64_t>{1, 2});
+        commit(txn2);
+        CHECK(read(onlooker, compare_type::eq) == std::vector<int64_t>{2, 3});
+    }
+
     std::filesystem::remove_all(path);
 }
 

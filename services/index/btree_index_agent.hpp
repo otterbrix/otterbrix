@@ -91,6 +91,9 @@ namespace services::index {
                   components::vector::vector_t key,
                   components::table::transaction_data txn);
         unique_future<core::error_t> force_flush(session_id_t session);
+        // Removes aborted inserts, deletes committed at or below `watermark` and a dead transaction's inserts, and
+        // gives back the rows a dead transaction's deletes took; a transaction with a list here is alive.
+        unique_future<core::error_t> sweep_versions(session_id_t session, uint64_t watermark);
 
         // Order must match bitcask_index_agent_t's dispatch_traits exactly -- msg_id positions are
         // what let manager_index_t send to a bare address across both families.
@@ -104,7 +107,8 @@ namespace services::index {
                                                        &btree_index_agent_t::revert_inserts,
                                                        &btree_index_agent_t::revert_deletes,
                                                        &btree_index_agent_t::read_rows,
-                                                       &btree_index_agent_t::force_flush>;
+                                                       &btree_index_agent_t::force_flush,
+                                                       &btree_index_agent_t::sweep_versions>;
 
         auto make_type() const noexcept -> const char*;
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);

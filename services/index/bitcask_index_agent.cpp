@@ -118,6 +118,9 @@ namespace services::index {
             case actor_zeta::msg_id<bitcask_index_agent_t, &bitcask_index_agent_t::force_flush>:
                 co_await actor_zeta::dispatch(this, &bitcask_index_agent_t::force_flush, msg);
                 break;
+            case actor_zeta::msg_id<bitcask_index_agent_t, &bitcask_index_agent_t::sweep_versions>:
+                co_await actor_zeta::dispatch(this, &bitcask_index_agent_t::sweep_versions, msg);
+                break;
             default:
                 break;
         }
@@ -463,6 +466,12 @@ namespace services::index {
             flush_error = store_.force_flush();
         }
         co_return flush_error;
+    }
+
+    bitcask_index_agent_t::unique_future<core::error_t> bitcask_index_agent_t::sweep_versions(session_id_t session,
+                                                                                              uint64_t watermark) {
+        trace(log_, "bitcask_index_agent_t::sweep_versions, watermark: {}, session: {}", watermark, session.data());
+        co_return core::error_t::no_error();
     }
 
 } // namespace services::index

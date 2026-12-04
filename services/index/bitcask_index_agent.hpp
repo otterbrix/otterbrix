@@ -97,6 +97,8 @@ namespace services::index {
                   components::vector::vector_t key,
                   components::table::transaction_data txn);
         unique_future<core::error_t> force_flush(session_id_t session);
+        // Nothing to reclaim: the store keeps no version stamps, and its erases follow the horizon.
+        unique_future<core::error_t> sweep_versions(session_id_t session, uint64_t watermark);
 
         // Order must match btree_index_agent_t's dispatch_traits exactly: msg_id positions are what
         // let manager_index_t send to a bare address across both families.
@@ -110,7 +112,8 @@ namespace services::index {
                                                        &bitcask_index_agent_t::revert_inserts,
                                                        &bitcask_index_agent_t::revert_deletes,
                                                        &bitcask_index_agent_t::read_rows,
-                                                       &bitcask_index_agent_t::force_flush>;
+                                                       &bitcask_index_agent_t::force_flush,
+                                                       &bitcask_index_agent_t::sweep_versions>;
 
         auto make_type() const noexcept -> const char*;
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);

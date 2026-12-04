@@ -72,6 +72,9 @@ namespace services::index {
         // Ordered behind this agent's pending writes; must report, or a checkpoint could truncate the WAL.
         unique_future<core::error_t> force_flush(session_id_t session);
 
+        // VACUUM: reclaims what no snapshot at or above `watermark` (commit-id space) can read.
+        unique_future<core::error_t> sweep_versions(session_id_t session, uint64_t watermark);
+
         // The order IS the message-id space: a method's position in this list. Reordering renumbers
         // everything after it; change this list and both agent classes' `implements<>` lists together.
         using dispatch_traits = actor_zeta::dispatch_traits<&index_agent_contract::drop,
@@ -83,7 +86,8 @@ namespace services::index {
                                                             &index_agent_contract::revert_inserts,
                                                             &index_agent_contract::revert_deletes,
                                                             &index_agent_contract::read_rows,
-                                                            &index_agent_contract::force_flush>;
+                                                            &index_agent_contract::force_flush,
+                                                            &index_agent_contract::sweep_versions>;
 
         index_agent_contract() = delete;
     };
@@ -125,6 +129,8 @@ namespace services::index {
         { agent.read_rows(session, components::expressions::compare_type::eq, key, txn) }
         ->std::same_as<actor_zeta::unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>>;
         { agent.force_flush(session) }
+        ->std::same_as<actor_zeta::unique_future<core::error_t>>;
+        { agent.sweep_versions(session, commit_id) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
         { agent.table_oid() }
         ->std::same_as<components::catalog::oid_t>;

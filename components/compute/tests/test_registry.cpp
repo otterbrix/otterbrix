@@ -250,6 +250,18 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 1);
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == 3);
+            } else if (name == "current_user") {
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == true);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "has_schema_privilege" || name == "has_table_privilege" ||
+                       name == "has_any_column_privilege") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == true);
+            } else if (name == "pg_get_expr") {
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pg_client_encoding") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

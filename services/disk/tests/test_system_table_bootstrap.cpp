@@ -493,6 +493,27 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
             }
         }
     }
+    {
+        // ... and so are pg_catalog's pg_tables / pg_views / pg_matviews.
+        auto resource = core::pmr::otterbrix_resource();
+        const auto demand = components::catalog::pg_catalog_view_oid_demand();
+        std::vector<components::catalog::oid_t> oids(demand, components::catalog::FIRST_PG_CATALOG_VIEW_OID);
+        auto batch = components::catalog::oid_batch_t::make(&resource, std::move(oids), demand);
+        REQUIRE_FALSE(batch.has_error());
+        auto writes = components::catalog::build_pg_catalog_views_writes(
+            &resource,
+            well_known_oid::pg_catalog_namespace,
+            batch.value(),
+            std::vector<bool>(components::catalog::pg_catalog_views().size(), true));
+        REQUIRE_FALSE(writes.has_error());
+        for (const auto& write : writes.value()) {
+            if (write.table_oid == pg_class) {
+                n_sys_tables += write.row.size();
+            } else if (write.table_oid == pg_attribute) {
+                n_sys_columns += write.row.size();
+            }
+        }
+    }
 
     components::catalog::oid_t ns_oid = components::catalog::INVALID_OID;
 
@@ -770,9 +791,13 @@ TEST_CASE("services::disk::sysboot::an older database gets the information_schem
         REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd.boot.restore_oid_generator_sync().contains_error());
 
-        auto database_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{1});
+        auto database_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{1});
         d2_oid = database_oids[0];
-        auto namespace_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{2});
+        auto namespace_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{2});
         const auto public_oid = namespace_oids[0];
         d2_information_schema_oid = namespace_oids[1];
         std::vector<components::pg_catalog_append_range_t> appends;
@@ -790,7 +815,9 @@ TEST_CASE("services::disk::sysboot::an older database gets the information_schem
                                          information_schema_writes,
                                          appends);
         const auto demand = components::catalog::information_schema_oid_demand();
-        auto view_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, demand);
+        auto view_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      demand);
         auto batch = components::catalog::oid_batch_t::make(&fd.resource, std::move(view_oids), demand);
         REQUIRE_FALSE(batch.has_error());
         std::vector<bool> include(views.size(), true);
@@ -846,9 +873,13 @@ TEST_CASE("services::disk::sysboot::information_schema_catch_up_advances_the_on_
         disk_only_fixture fd(base);
         REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd.boot.restore_oid_generator_sync().contains_error());
-        auto database_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{1});
+        auto database_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{1});
         d2_oid = database_oids[0];
-        auto namespace_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{2});
+        auto namespace_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{2});
         const auto public_oid = namespace_oids[0];
         d2_information_schema_oid = namespace_oids[1];
         std::vector<components::pg_catalog_append_range_t> appends;
@@ -866,7 +897,9 @@ TEST_CASE("services::disk::sysboot::information_schema_catch_up_advances_the_on_
                                          information_schema_writes,
                                          appends);
         const auto demand = components::catalog::information_schema_oid_demand();
-        auto view_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, demand);
+        auto view_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      demand);
         auto batch = components::catalog::oid_batch_t::make(&fd.resource, std::move(view_oids), demand);
         REQUIRE_FALSE(batch.has_error());
         std::vector<bool> include(views.size(), true);
@@ -928,9 +961,13 @@ TEST_CASE("services::disk::sysboot::an_older_view_body_is_refreshed") {
         disk_only_fixture fd(base);
         REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd.boot.restore_oid_generator_sync().contains_error());
-        auto database_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{1});
+        auto database_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{1});
         d2_oid = database_oids[0];
-        auto namespace_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{2});
+        auto namespace_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{2});
         const auto public_oid = namespace_oids[0];
         d2_information_schema_oid = namespace_oids[1];
         std::vector<components::pg_catalog_append_range_t> appends;
@@ -945,7 +982,9 @@ TEST_CASE("services::disk::sysboot::an_older_view_body_is_refreshed") {
                                                                                            d2_oid);
         disk_test_helpers::append_writes(fd, disk_test_helpers::auto_ctx(), information_schema_writes, appends);
         const auto demand = components::catalog::information_schema_oid_demand();
-        auto view_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, demand);
+        auto view_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      demand);
         columns_view_oid = components::catalog::oid_t{static_cast<unsigned>(view_oids.front()) +
                                                       static_cast<std::uint32_t>(views[columns_index].oid_offset)};
         auto batch = components::catalog::oid_batch_t::make(&fd.resource, std::move(view_oids), demand);
@@ -968,7 +1007,9 @@ TEST_CASE("services::disk::sysboot::an_older_view_body_is_refreshed") {
                                           components::catalog::well_known_oid::pg_rewrite_table,
                                           std::int64_t{2},
                                           columns_view_oid);
-        auto rule_oids = fd.invoke(&manager_disk_t::allocate_oids_batch, std::size_t{1});
+        auto rule_oids = fd.invoke(&manager_disk_t::allocate_oids_batch,
+                                      components::table::transaction_data::committed(),
+                                      std::size_t{1});
         auto old_write = components::catalog::build_view_rewrite_row(&fd.resource,
                                                                      rule_oids[0],
                                                                      "columns",

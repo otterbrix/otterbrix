@@ -207,7 +207,7 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
         return std::string(c->get_error().what);
     };
     CHECK(refused("SELECT g, id > 1 FROM m.t GROUP BY g;")
-              .find("must appear in the GROUP BY clause or be used in an aggregate function") != std::string::npos);
+              .find("must appear in a GROUP BY clause or be used in an aggregate function") != std::string::npos);
     CHECK_FALSE(refused("SELECT g, count(*) > 'abc' FROM m.t GROUP BY g;").empty());
     CHECK_FALSE(refused("SELECT g, count(*) > 'abc' FROM m.t GROUP BY g HAVING count(*) > 0;").empty());
     {
@@ -217,7 +217,7 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
         REQUIRE(c->is_success());
     }
     CHECK(refused("SELECT g, CAST(id AS BIGINT) FROM m.t GROUP BY g;")
-              .find("must appear in the GROUP BY clause or be used in an aggregate function") != std::string::npos);
+              .find("must appear in a GROUP BY clause or be used in an aggregate function") != std::string::npos);
 }
 
 // E5: `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
@@ -416,11 +416,11 @@ TEST_CASE("integration::cpp::constant_aggregates::concat_and_md5") {
     CHECK(text("SELECT concat(1);") == "1");
     CHECK(text("SELECT concat('a');") == "a");
     CHECK(text("SELECT concat(1, 2);") == "12");
-    CHECK(text("SELECT 1 || 2;") == "12");
     CHECK(text("SELECT concat(1.5, 'x');") == "1.5x");
     CHECK(text("SELECT concat(DATE '2020-01-15');") == "2020-01-15");
     CHECK(text("SELECT concat(1, NULL);") == "1");
-    CHECK(is_null("SELECT 1 || NULL;"));
+    // Like PostgreSQL, || joins text: two integers have no || (use concat for those).
+    CHECK_FALSE(exec(d, "SELECT 1 || 2;")->is_success());
     CHECK(text("SELECT concat('a','b','c','d','e','f','g');") == "abcdefg");
     CHECK(text("SELECT concat('0','1','2','3','4','5','6','7','8','9','0','1','2','3','4','5','6','7','8','9');") ==
           "01234567890123456789");

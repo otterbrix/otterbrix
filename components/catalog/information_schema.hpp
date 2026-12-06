@@ -47,7 +47,7 @@ namespace components::catalog {
                                     oid_batch_t& oid_batch,
                                     const std::vector<bool>& include);
 
-    // pg_catalog's compatibility views Metabase reads: pg_tables, pg_views, pg_matviews.
+    // pg_catalog's PostgreSQL compatibility views: pg_tables, pg_views, pg_matviews (what PostgreSQL clients list tables from).
     struct pg_catalog_view_t {
         std::string name;
         std::size_t oid_offset;

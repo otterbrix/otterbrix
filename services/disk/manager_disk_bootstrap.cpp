@@ -577,7 +577,7 @@ namespace services::disk {
             }
         }
 
-        // pg_catalog compatibility views Metabase reads (pg_tables / pg_views / pg_matviews). Built like the
+        // pg_catalog PostgreSQL compatibility views (pg_tables / pg_views / pg_matviews). Built like the
         // information_schema views, and the same startup path adds them to older catalogs.
         auto catch_up_pg_catalog_views = [&]() -> core::error_t {
             const auto views = catalog::pg_catalog_views();

@@ -134,7 +134,7 @@ TEST_CASE("integration::cpp::constant_aggregates::count_of_null") {
     CHECK(col(d, "SELECT count(id) FROM m.n;") == L{"2"});
 }
 
-// E6: a comparison (or cast) over an aggregate is a post-aggregation expression (dbt's test wrapper uses it).
+// A comparison (or cast) over an aggregate is a post-aggregation expression (a count(*) != 0 test wrapper).
 TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggregate") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/comparison"));
     test_spaces space(config);
@@ -220,7 +220,7 @@ TEST_CASE("integration::cpp::constant_aggregates::comparison_and_cast_over_aggre
               .find("must appear in a GROUP BY clause or be used in an aggregate function") != std::string::npos);
 }
 
-// E5: `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
+// `||` (NULL-propagating), concat() (NULL-skipping) and md5(), self-contained.
 TEST_CASE("integration::cpp::constant_aggregates::posix_regex_operators") {
     auto config = test_helpers::make_test_config(integration_fixture_path("constant_aggregates/regex"));
     test_spaces space(config);
@@ -268,10 +268,10 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
         REQUIRE_FALSE(value.has_error());
         return value.value();
     };
-    CHECK(boolean("SELECT current_user = 'otterstax';"));
-    CHECK(boolean("SELECT has_schema_privilege('otterstax', 'public', 'usage');"));
-    CHECK(boolean("SELECT has_table_privilege('otterstax', 'local.public.t', 'select');"));
-    CHECK(boolean("SELECT has_any_column_privilege('otterstax', 'local.public.t', 'update');"));
+    CHECK(boolean("SELECT current_user = 'otterbrix';"));
+    CHECK(boolean("SELECT has_schema_privilege('otterbrix', 'public', 'usage');"));
+    CHECK(boolean("SELECT has_table_privilege('otterbrix', 'local.public.t', 'select');"));
+    CHECK(boolean("SELECT has_any_column_privilege('otterbrix', 'local.public.t', 'update');"));
     CHECK(boolean("SELECT lower('ABC') LIKE 'a%';"));
     CHECK(boolean("SELECT concat('a', 'b') LIKE 'ab%';"));
     REQUIRE(ok(d, "CREATE SCHEMA m;"));
@@ -285,6 +285,10 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
         CHECK(std::stoll(tables.front()) >= 0);
     }
     CHECK(col(d, "SELECT count(*) FROM pg_catalog.pg_matviews;") == L{"0"});
+    // The owner pg_tables reports is the role current_user names.
+    CHECK(col(d, "SELECT count(*) FROM pg_catalog.pg_tables WHERE tableowner <> current_user;") == L{"0"});
+    CHECK(col(d, "SELECT count(*) FROM pg_catalog.pg_tables WHERE tableowner = 'otterbrix';") ==
+          col(d, "SELECT count(*) FROM pg_catalog.pg_tables;"));
     auto null = exec(d, "SELECT pg_get_expr(1, 1) IS NULL;");
     REQUIRE(null);
     REQUIRE(null->is_success());

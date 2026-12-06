@@ -127,7 +127,7 @@ TEST_CASE("integration::cpp::information_schema::tables_lists_tables_and_views")
     CHECK(db.strings(session, "SELECT table_type" + of_s) == strings{"BASE TABLE", "VIEW"});
     CHECK(db.strings(session, "SELECT is_insertable_into" + of_s) == strings{"YES", "NO"});
     CHECK(db.strings(session, "SELECT table_catalog" + of_s) == strings{"main", "main"});
-    // dbt's catalog shape: tables joined with columns.
+    // Tables joined with their columns, as a catalog browser lists them.
     CHECK(db.strings(session,
                      "SELECT c.column_name FROM information_schema.tables t JOIN information_schema.columns c ON "
                      "c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE t.table_schema = 's' AND "

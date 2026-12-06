@@ -142,7 +142,7 @@ TEST_CASE("integration::cpp::window::empty_and_order_keys") {
           L{"1", "2", "2", "1"});
 }
 
-TEST_CASE("integration::cpp::window::nullif_used_by_the_metabase_shape") {
+TEST_CASE("integration::cpp::window::nullif_in_select_and_having") {
     auto config = test_helpers::make_test_config(integration_fixture_path("window/nullif"));
     test_spaces space(config);
     auto* d = space.dispatcher();

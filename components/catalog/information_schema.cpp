@@ -222,7 +222,8 @@ namespace components::catalog {
 
         std::string pg_tables_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS tablename, "
-                   "CAST('otterstax' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(false AS boolean) "
+                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(false AS boolean) "
                    "AS hasindexes, CAST(false AS boolean) AS hasrules, CAST(false AS boolean) AS hastriggers, "
                    "CAST(false AS boolean) AS rowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
                    "ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname NOT LIKE 'pg_%' AND "
@@ -231,14 +232,16 @@ namespace components::catalog {
 
         std::string pg_views_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS viewname, "
-                   "CAST('otterstax' AS text) AS viewowner, CAST(NULL AS text) AS definition FROM "
+                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS viewowner, CAST(NULL AS text) AS definition FROM "
                    "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
                    "c.relkind = 'v' AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
         }
 
         std::string pg_matviews_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS matviewname, "
-                   "CAST('otterstax' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(false AS "
+                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(false AS "
                    "boolean) AS hasindexes, CAST(false AS boolean) AS ispopulated, CAST(NULL AS text) AS definition "
                    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE false";
         }

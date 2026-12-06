@@ -1,4 +1,5 @@
 #include "../function.hpp"
+#include <components/catalog/catalog_oids.hpp>
 #include <components/vector/operations/apply_quantified.hpp>
 #include <components/vector/vector_buffer.hpp>
 
@@ -2310,7 +2311,7 @@ namespace {
 
     core::error_t vector_current_user(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
         for (uint64_t row = 0; row < inputs.size(); ++row) {
-            output.set_value(row, std::string_view{"otterstax"});
+            output.set_value(row, std::string_view{components::catalog::well_known_oid::default_role_name});
         }
         return core::error_t::no_error();
     }
@@ -2805,7 +2806,7 @@ namespace components::compute {
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries current_user (211) .. pg_get_expr (215);
     // this stage runs last, after register_array_construct.
-    void register_semantic_catalog_functions(function_registry_t& r) {
+    void register_pg_compat_functions(function_registry_t& r) {
         r.add_builtin(make_current_user_func(r.resource()));
         r.add_builtin(make_privilege_func(r.resource(), "has_schema_privilege"));
         r.add_builtin(make_privilege_func(r.resource(), "has_table_privilege"));

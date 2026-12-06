@@ -677,7 +677,7 @@ namespace components::compute {
     void register_comparison_functions(function_registry_t& registry);
     void register_enum_functions(function_registry_t& registry);
     void register_array_construct(function_registry_t& registry);
-    void register_semantic_catalog_functions(function_registry_t& registry);
+    void register_pg_compat_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

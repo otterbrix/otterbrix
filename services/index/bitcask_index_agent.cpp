@@ -179,7 +179,7 @@ namespace services::index {
         }
         {
             OTB_ZONE_N("bitcask_index_agent::stage_inserts");
-            append_key_batch(&pending_inserts_.try_emplace(txn_id, resource()).first->second, values, resource());
+            stage_(pending_inserts_, txn, values);
         }
         co_return core::error_t::no_error();
     }
@@ -201,9 +201,47 @@ namespace services::index {
         }
         {
             OTB_ZONE_N("bitcask_index_agent::stage_deletes");
-            append_key_batch(&pending_deletes_.try_emplace(txn_id, resource()).first->second, values, resource());
+            stage_(pending_deletes_, txn, values);
         }
         co_return core::error_t::no_error();
+    }
+
+    void bitcask_index_agent_t::stage_(pending_txn_map_t& buckets,
+                                       const components::table::transaction_data& txn,
+                                       const key_batch_t& values) {
+        if (values.empty()) {
+            return;
+        }
+        auto& parts = buckets.try_emplace(txn.transaction_id).first->second;
+        if (parts.empty() || parts.back().sub_id != txn.sub_id || parts.back().command_id != txn.command_id) {
+            parts.push_back(staged_part_t{txn.sub_id, txn.command_id, key_batch_t(resource())});
+        }
+        append_key_batch(&parts.back().values, values, resource());
+    }
+
+    void
+    bitcask_index_agent_t::revert_(pending_txn_map_t& buckets, uint64_t txn_id, components::table::revert_from_t from) {
+        auto it = buckets.find(txn_id);
+        if (it == buckets.end()) {
+            return;
+        }
+        auto& parts = it->second;
+        while (!parts.empty() && from.covers(parts.back().sub_id, parts.back().command_id)) {
+            parts.pop_back();
+        }
+        if (parts.empty()) {
+            buckets.erase(it);
+        }
+    }
+
+    key_batch_t& bitcask_index_agent_t::whole_batch_(staged_parts_t& parts, key_batch_t* merged) {
+        if (parts.size() == 1) {
+            return parts.front().values;
+        }
+        for (const auto& part : parts) {
+            append_key_batch(merged, part.values, resource());
+        }
+        return *merged;
     }
 
     // Merges once per commit, not at rotation time (N segments would pay N compactions mid-record).
@@ -220,7 +258,8 @@ namespace services::index {
     template<typename ApplyFn>
     core::error_t bitcask_index_agent_t::publish_buckets(pending_txn_map_t& buckets, uint64_t txn_id, ApplyFn&& apply) {
         if (auto it = buckets.find(txn_id); it != buckets.end()) {
-            RETURN_IF_ERROR(apply(it->second));
+            key_batch_t merged(resource());
+            RETURN_IF_ERROR(apply(whole_batch_(it->second, &merged)));
         }
         // Erased only after the flush succeeds; re-publishing a kept bucket is safe since insert/remove are idempotent.
         auto flush_error = store_.force_flush();
@@ -253,7 +292,8 @@ namespace services::index {
             core::error_t apply_error = core::error_t::no_error();
             {
                 OTB_ZONE_N("bitcask_index_agent::commit_inserts/apply_txn");
-                apply_error = store_.apply_txn_inserts(txn_id, commit_id, it->second);
+                key_batch_t merged(resource());
+                apply_error = store_.apply_txn_inserts(txn_id, commit_id, whole_batch_(it->second, &merged));
             }
             if (!apply_error.contains_error()) {
                 pending_inserts_.erase(txn_id);
@@ -299,7 +339,8 @@ namespace services::index {
             core::error_t apply_error = core::error_t::no_error();
             {
                 OTB_ZONE_N("bitcask_index_agent::commit_deletes/apply_txn");
-                apply_error = store_.apply_txn_deletes(txn_id, commit_id, it->second);
+                key_batch_t merged(resource());
+                apply_error = store_.apply_txn_deletes(txn_id, commit_id, whole_batch_(it->second, &merged));
             }
             if (!apply_error.contains_error()) {
                 pending_deletes_.erase(txn_id);
@@ -326,26 +367,22 @@ namespace services::index {
                 core::error_code_t::internal_error,
                 std::pmr::string{"bitcask_index_agent_t::revert_inserts: the index has been dropped", resource()}};
         }
-        if (!from.whole_transaction()) {
-            co_return core::error_t::no_error();
-        }
-        // No write-through before commit, so the abort is a bucket erase and touches no store.
-        pending_inserts_.erase(txn_id);
+        // No write-through before commit, so an undo touches only the bucket.
+        revert_(pending_inserts_, txn_id, from);
         co_return core::error_t::no_error();
     }
 
     bitcask_index_agent_t::unique_future<core::error_t>
     bitcask_index_agent_t::revert_deletes(session_id_t session,
                                           uint64_t txn_id,
-                                          components::table::revert_from_t /*from*/) {
+                                          components::table::revert_from_t from) {
         trace(log_, "bitcask_index_agent_t::revert_deletes, txn_id: {}, session: {}", txn_id, session.data());
         if (is_dropped_) {
             co_return core::error_t{
                 core::error_code_t::internal_error,
                 std::pmr::string{"bitcask_index_agent_t::revert_deletes: the index has been dropped", resource()}};
         }
-        // Erased for a partial undo too: deletes the table gave back must not reach the store
-        pending_deletes_.erase(txn_id);
+        revert_(pending_deletes_, txn_id, from);
         co_return core::error_t::no_error();
     }
 
@@ -402,18 +439,20 @@ namespace services::index {
 
         std::pmr::string key_buffer(resource());
 
-        const auto for_each_match = [&](const key_batch_t& bucket, auto&& on_match) -> core::error_t {
-            size_t offset = 0;
-            for (const auto& [keys, rows] : bucket.keys) {
-                const int64_t* ids = bucket.ids.data() + offset;
-                offset += rows;
-                RETURN_IF_ERROR(
-                    for_each_key_bytes(keys, rows, &key_buffer, [&](size_t row, std::string_view staged_key) {
-                        if (key_satisfies(staged_key, probe.bytes) != is_not_null_test) {
-                            on_match(ids[row]);
-                        }
-                        return core::error_t::no_error();
-                    }));
+        const auto for_each_match = [&](const staged_parts_t& parts, auto&& on_match) -> core::error_t {
+            for (const auto& part : parts) {
+                size_t offset = 0;
+                for (const auto& [keys, rows] : part.values.keys) {
+                    const int64_t* ids = part.values.ids.data() + offset;
+                    offset += rows;
+                    RETURN_IF_ERROR(
+                        for_each_key_bytes(keys, rows, &key_buffer, [&](size_t row, std::string_view staged_key) {
+                            if (key_satisfies(staged_key, probe.bytes) != is_not_null_test) {
+                                on_match(ids[row]);
+                            }
+                            return core::error_t::no_error();
+                        }));
+                }
             }
             return core::error_t::no_error();
         };

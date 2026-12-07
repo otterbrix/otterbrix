@@ -486,25 +486,6 @@ TEST_CASE("services::index::bitcask_index_agent_t buffers a transaction's own wr
         CHECK(read(txn1, val77).empty());
     }
 
-    SECTION("a statement's undo drops the staged deletes, earlier statements' too") {
-        const auto val42 = make_scalar(&resource, int64_t{42});
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 7}}))
-                .contains_error());
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
-
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(txn2, 0, 1), entries(&resource, {{42, 7}}))
-                .contains_error());
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::revert_deletes>(agent, session, txn2, components::table::revert_from_t{0, 2})
-                .contains_error());
-        REQUIRE_FALSE(
-            ask<&index_agent_contract::commit_deletes>(agent, session, txn2, commit_id_of(txn2)).contains_error());
-        CHECK(read(TRANSACTION_ID_START + 3, val42) == std::vector<int64_t>{7});
-    }
-
     std::filesystem::remove_all(path);
 }
 

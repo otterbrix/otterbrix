@@ -88,8 +88,7 @@ namespace services::index {
         stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
-        // A bucket keeps no sub-transactions or commands, so a partial undo leaves the index with extra entries, never
-        // missing ones: it keeps every staged insert and drops every staged delete.
+        // Drop the staged writes `from` covers: the newest parts of the transaction's bucket.
         unique_future<core::error_t>
         revert_inserts(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
         unique_future<core::error_t>
@@ -135,10 +134,23 @@ namespace services::index {
         bitcask_index_disk_t store_;
         bool is_dropped_{false};
 
-        // One staged batch per transaction
-        using pending_txn_map_t = std::pmr::unordered_map<uint64_t, key_batch_t>;
+        // The writes of one sub-transaction and command, in staging order
+        struct staged_part_t {
+            uint64_t sub_id;
+            uint64_t command_id;
+            key_batch_t values;
+        };
+        // Sub and command ids never decrease along it, so an undo takes a suffix
+        using staged_parts_t = std::pmr::vector<staged_part_t>;
+        using pending_txn_map_t = std::pmr::unordered_map<uint64_t, staged_parts_t>;
         pending_txn_map_t pending_inserts_;
         pending_txn_map_t pending_deletes_;
+
+        void
+        stage_(pending_txn_map_t& buckets, const components::table::transaction_data& txn, const key_batch_t& values);
+        void revert_(pending_txn_map_t& buckets, uint64_t txn_id, components::table::revert_from_t from);
+        // The bucket as one batch, for the commit's single txn-log frame; `merged` holds it when there are several parts.
+        [[nodiscard]] key_batch_t& whole_batch_(staged_parts_t& parts, key_batch_t* merged);
 
         // Publishes/erases the ({txn_id}, 0) pair; `apply` is the only difference between insert and delete.
         template<typename ApplyFn>

@@ -1,10 +1,11 @@
-// The ordered index filters its entries by the reader's transaction. index_scan rechecks every id against the table,
+// Both index families answer by the reader's transaction. index_scan rechecks every id against the table,
 // so an id the index wrongly ADDS is hidden downstream; each check here is one where a wrong index answer DROPS a row.
 // Rows sit past row_group_size (1024), as in test_index_delete_horizon.
 
 #include "integration_fixture_path.hpp"
 #include "test_config.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <components/cursor/cursor.hpp>
 
@@ -36,10 +37,11 @@ namespace {
         return cursor->size();
     }
 
-    void prepare(otterbrix::wrapper_dispatcher_t* dispatcher) {
+    // `method`: "" for the ordered family, " USING hash" for the hashed one.
+    void prepare(otterbrix::wrapper_dispatcher_t* dispatcher, const std::string& method) {
         REQUIRE(run(dispatcher, "CREATE SCHEMA mvcc;")->is_success());
         REQUIRE(run(dispatcher, "CREATE TABLE mvcc.t (id bigint, v bigint);")->is_success());
-        REQUIRE(run(dispatcher, "CREATE INDEX mvcc_t_id ON mvcc.t (id);")->is_success());
+        REQUIRE(run(dispatcher, "CREATE INDEX mvcc_t_id ON mvcc.t" + method + " (id);")->is_success());
         std::stringstream seed;
         seed << "INSERT INTO mvcc.t (id, v) VALUES ";
         for (unsigned row = 0; row < kSeedRows; ++row) {
@@ -62,12 +64,14 @@ namespace {
 } // namespace
 
 TEST_CASE("integration::cpp::index_mvcc::rollback_to") {
+    const std::string method = GENERATE(as<std::string>{}, "", " USING hash");
+    INFO("CREATE INDEX ..." << method);
     auto config = test_create_config(integration_fixture_path("test_index_mvcc/rollback_to"));
     test_clear_directory(config);
     config.log.level = log_t::level::off;
     test_spaces space(config);
     auto* dispatcher = space.dispatcher();
-    prepare(dispatcher);
+    prepare(dispatcher, method);
 
     auto session = otterbrix::session_id_t();
     REQUIRE(run(dispatcher, session, "BEGIN;")->is_success());
@@ -101,12 +105,14 @@ TEST_CASE("integration::cpp::index_mvcc::rollback_to") {
 // VACUUM's CHECKPOINT round rebuilds an index only for a table it compacts, and an open snapshot or writer keeps the
 // table's versions above the watermark: the sweep alone acts on the index here.
 TEST_CASE("integration::cpp::index_mvcc::vacuum") {
+    const std::string method = GENERATE(as<std::string>{}, "", " USING hash");
+    INFO("CREATE INDEX ..." << method);
     auto config = test_create_config(integration_fixture_path("test_index_mvcc/vacuum"));
     test_clear_directory(config);
     config.log.level = log_t::level::off;
     test_spaces space(config);
     auto* dispatcher = space.dispatcher();
-    prepare(dispatcher);
+    prepare(dispatcher, method);
 
     SECTION("an older snapshot") {
         auto reader = otterbrix::session_id_t();

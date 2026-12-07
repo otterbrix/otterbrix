@@ -227,17 +227,17 @@ namespace components::table {
         }
     }
 
-    void data_table_t::stamp_column_added(uint64_t position, uint64_t stamp, uint64_t sub_id) {
+    void data_table_t::stamp_column_added(uint64_t position, uint64_t stamp, uint64_t sub_id, uint64_t command_id) {
         assert(position < column_definitions_.size() && "stamp_column_added: no such column");
         column_definitions_[position].set_added_at(stamp);
-        column_definitions_[position].set_added_sub_id(sub_id);
+        column_definitions_[position].set_added_by(sub_id, command_id);
         mark_modified();
     }
 
-    void data_table_t::stamp_column_dropped(uint64_t position, uint64_t stamp, uint64_t sub_id) {
+    void data_table_t::stamp_column_dropped(uint64_t position, uint64_t stamp, uint64_t sub_id, uint64_t command_id) {
         assert(position < column_definitions_.size() && "stamp_column_dropped: no such column");
         column_definitions_[position].set_dropped_at(stamp);
-        column_definitions_[position].set_dropped_sub_id(sub_id);
+        column_definitions_[position].set_dropped_by(sub_id, command_id);
         mark_modified();
     }
 
@@ -254,7 +254,7 @@ namespace components::table {
             what += std::pmr::string{"\" contains null values", resource_};
             return core::error_t{core::error_code_t::not_null_violation, std::move(what)};
         }
-        column_definitions_[position].stamp_not_null(txn.transaction_id, txn.sub_id);
+        column_definitions_[position].stamp_not_null(txn.transaction_id, txn.sub_id, txn.command_id);
         mark_modified();
         return core::error_t::no_error();
     }
@@ -279,7 +279,7 @@ namespace components::table {
             }
             if (column.not_null_at() == txn_id) {
                 column.set_not_null(true);
-                column.stamp_not_null(NOT_DELETED_ID, 0);
+                column.stamp_not_null(NOT_DELETED_ID, 0, 0);
                 ++published;
             }
         }
@@ -289,23 +289,23 @@ namespace components::table {
         return published;
     }
 
-    uint64_t data_table_t::revert_column_stamps(uint64_t txn_id, uint64_t from_sub_id) {
+    uint64_t data_table_t::revert_column_stamps(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("data_table::revert_column_stamps");
         if (txn_id < TRANSACTION_ID_START) {
             return 0;
         }
         uint64_t reverted = 0;
         for (auto& column : column_definitions_) {
-            if (column.added_at() == txn_id && column.added_sub_id() >= from_sub_id) {
+            if (column.added_at() == txn_id && from.covers(column.added_sub_id(), column.added_command_id())) {
                 column.set_added_at(ABORTED_ID);
                 ++reverted;
             }
-            if (column.dropped_at() == txn_id && column.dropped_sub_id() >= from_sub_id) {
+            if (column.dropped_at() == txn_id && from.covers(column.dropped_sub_id(), column.dropped_command_id())) {
                 column.set_dropped_at(NOT_DELETED_ID);
                 ++reverted;
             }
-            if (column.not_null_at() == txn_id && column.not_null_sub_id() >= from_sub_id) {
-                column.stamp_not_null(NOT_DELETED_ID, 0);
+            if (column.not_null_at() == txn_id && from.covers(column.not_null_sub_id(), column.not_null_command_id())) {
+                column.stamp_not_null(NOT_DELETED_ID, 0, 0);
                 ++reverted;
             }
         }
@@ -994,9 +994,9 @@ namespace components::table {
         mark_modified();
     }
 
-    void data_table_t::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void data_table_t::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("data_table::revert_all_deletes");
-        row_groups_->revert_all_deletes(txn_id, from_sub_id);
+        row_groups_->revert_all_deletes(txn_id, from);
         mark_modified();
     }
 

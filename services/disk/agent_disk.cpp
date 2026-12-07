@@ -25,6 +25,7 @@ namespace services::disk {
 #ifdef DEV_MODE
     namespace {
         std::atomic<uint64_t> g_table_checkpoints{0};
+        std::atomic<uint64_t> g_table_compactions{0};
         std::atomic<uint64_t> g_publish_revert_misses{0};
         std::atomic<uint64_t> g_checkpoint_entries_deferred{0};
         std::atomic<uint64_t> g_checkpoint_entries_rewritten{0};
@@ -32,6 +33,8 @@ namespace services::disk {
 
     uint64_t table_checkpoints() noexcept { return g_table_checkpoints.load(std::memory_order_relaxed); }
     void reset_table_checkpoints() noexcept { g_table_checkpoints.store(0, std::memory_order_relaxed); }
+    uint64_t table_compactions() noexcept { return g_table_compactions.load(std::memory_order_relaxed); }
+    void reset_table_compactions() noexcept { g_table_compactions.store(0, std::memory_order_relaxed); }
     uint64_t publish_revert_misses() noexcept { return g_publish_revert_misses.load(std::memory_order_relaxed); }
     void reset_publish_revert_misses() noexcept { g_publish_revert_misses.store(0, std::memory_order_relaxed); }
     uint64_t checkpoint_entries_deferred() noexcept {
@@ -741,7 +744,7 @@ namespace services::disk {
 
     agent_disk_t::unique_future<void>
     agent_disk_t::storage_revert_deletes_inner(uint64_t txn_id,
-                                               uint64_t from_sub_id,
+                                               components::table::revert_from_t from,
                                                std::pmr::vector<components::catalog::oid_t> tables) {
         if (components::table::is_direct_write_txn(txn_id)) {
             co_return;
@@ -759,7 +762,7 @@ namespace services::disk {
                     report_publish_revert_miss(log_, pool_idx_, "storage_revert_deletes_inner", tbl_oid);
                     continue;
                 }
-                entry->storage->revert_all_deletes(txn_id, from_sub_id);
+                entry->storage->revert_all_deletes(txn_id, from);
             }
         }
         co_return;
@@ -2223,6 +2226,11 @@ namespace services::disk {
                         ++deferred;
                         continue;
                     }
+#ifdef DEV_MODE
+                    if (!skip_compact_this_round) {
+                        g_table_compactions.fetch_add(1, std::memory_order_relaxed);
+                    }
+#endif
 
                     trace(log_,
                           "agent_disk[{}]::checkpoint_inner checkpointing oid={}",
@@ -3378,7 +3386,7 @@ namespace services::disk {
         }
         // ADD appends, so the new column is the last one; nothing before it moves.
         const auto position = table.column_count() - 1;
-        table.stamp_column_added(position, ctx.txn.transaction_id, ctx.txn.sub_id);
+        table.stamp_column_added(position, ctx.txn.transaction_id, ctx.txn.sub_id, ctx.txn.command_id);
         trace(log_,
               "agent_disk[{}]::add_storage_column_inner: oid={} column='{}' position={} txn={}",
               pool_idx_,
@@ -3410,7 +3418,7 @@ namespace services::disk {
         }
         // The transaction's own id: its later statements stop seeing the column, every other snapshot
         // keeps it until this transaction commits and publish_column_stamps rewrites the stamp.
-        table.stamp_column_dropped(position, txn.transaction_id, txn.sub_id);
+        table.stamp_column_dropped(position, txn.transaction_id, txn.sub_id, txn.command_id);
         trace(log_,
               "agent_disk[{}]::stamp_column_dropped_inner: oid={} attoid={} position={} txn={}",
               pool_idx_,
@@ -3447,7 +3455,7 @@ namespace services::disk {
 
     agent_disk_t::unique_future<void>
     agent_disk_t::revert_column_stamps_inner(uint64_t txn_id,
-                                             uint64_t from_sub_id,
+                                             components::table::revert_from_t from,
                                              std::pmr::vector<components::catalog::oid_t> tables) {
         {
             OTB_ZONE_N("agent_disk::revert_column_stamps");
@@ -3457,7 +3465,7 @@ namespace services::disk {
                     report_publish_revert_miss(log_, pool_idx_, "revert_column_stamps_inner", table_oid);
                     continue;
                 }
-                auto reverted = it->second->table_storage.table().revert_column_stamps(txn_id, from_sub_id);
+                auto reverted = it->second->table_storage.table().revert_column_stamps(txn_id, from);
                 trace(log_,
                       "agent_disk[{}]::revert_column_stamps_inner: oid={} reverted={} stamp(s) of txn={}",
                       pool_idx_,

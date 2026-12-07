@@ -58,9 +58,11 @@ namespace services::index {
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
 
-        // Undoes this transaction's writes of sub-transaction from_sub_id and above (0: all of them).
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
+        // Undoes this transaction's writes that `from` covers.
+        unique_future<core::error_t>
+        revert_inserts(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
+        unique_future<core::error_t>
+        revert_deletes(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
 
         // One full reply, duplicates included, no cursor: the rows `txn` reads under the predicate.
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
@@ -105,7 +107,7 @@ namespace services::index {
                  index_agent_contract::session_id_t session,
                  uint64_t txn_id,
                  uint64_t commit_id,
-                 uint64_t from_sub_id,
+                 components::table::revert_from_t from,
                  components::table::transaction_data txn,
                  key_batch_t values,
                  components::vector::vector_t key,
@@ -122,9 +124,9 @@ namespace services::index {
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
         { agent.commit_deletes(session, txn_id, commit_id) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.revert_inserts(session, txn_id, from_sub_id) }
+        { agent.revert_inserts(session, txn_id, from) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
-        { agent.revert_deletes(session, txn_id, from_sub_id) }
+        { agent.revert_deletes(session, txn_id, from) }
         ->std::same_as<actor_zeta::unique_future<core::error_t>>;
         { agent.read_rows(session, components::expressions::compare_type::eq, key, txn) }
         ->std::same_as<actor_zeta::unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>>;

@@ -88,9 +88,12 @@ namespace services::index {
         stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
-        // A bucket keeps no sub-transactions: only a whole-transaction revert (from_sub_id 0) touches it.
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
+        // A bucket keeps no sub-transactions or commands, so a partial undo leaves the index with extra entries, never
+        // missing ones: it keeps every staged insert and drops every staged delete.
+        unique_future<core::error_t>
+        revert_inserts(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
+        unique_future<core::error_t>
+        revert_deletes(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
         read_rows(session_id_t session,
                   components::expressions::compare_type compare,

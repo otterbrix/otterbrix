@@ -188,8 +188,11 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
                           .contains_error());
     };
     auto commit = [&](uint64_t txn_id) { commit_writes(agent, session, txn_id, commit_id_of(txn_id)); };
+    auto revert_from = [&](uint64_t txn_id, components::table::revert_from_t from) {
+        REQUIRE_FALSE(ask<&index_agent_contract::revert_inserts>(agent, session, txn_id, from).contains_error());
+    };
     auto rollback_to = [&](uint64_t txn_id, uint64_t from_sub_id) {
-        REQUIRE_FALSE(ask<&index_agent_contract::revert_inserts>(agent, session, txn_id, from_sub_id).contains_error());
+        revert_from(txn_id, components::table::revert_from_t{from_sub_id, 0});
     };
 
     SECTION("a transaction sees its own staged insert, and nobody else does") {
@@ -214,7 +217,9 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
             ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 0}}))
                 .contains_error());
         REQUIRE(read(txn1, compare_type::eq).size() == 1);
-        REQUIRE_FALSE(ask<&index_agent_contract::revert_inserts>(agent, session, txn1, uint64_t{0}).contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::revert_inserts>(agent, session, txn1, components::table::revert_from_t{})
+                .contains_error());
         CHECK(read(txn1, compare_type::eq).empty());
         CHECK(read(txn2, compare_type::eq).empty());
     }
@@ -306,6 +311,24 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
 
         commit(txn1);
         CHECK(read(txn2, compare_type::eq) == std::vector<int64_t>{5});
+    }
+
+    SECTION("a statement's undo leaves the earlier statements of its sub-transaction") {
+        stage_inserts(txn_of(txn2), 7);
+        stage_inserts(txn_of(txn2), 8);
+        commit(txn2);
+
+        stage_inserts(txn_of(txn1, 0, 1), 1);
+        stage_deletes(txn_of(txn1, 0, 2), 7);
+        stage_inserts(txn_of(txn1, 0, 3), 2);
+        stage_deletes(txn_of(txn1, 0, 3), 8);
+        REQUIRE(read(txn1, compare_type::eq) == std::vector<int64_t>{1, 2});
+
+        revert_from(txn1, components::table::revert_from_t{0, 3});
+        CHECK(read(txn1, compare_type::eq) == std::vector<int64_t>{1, 8});
+
+        commit(txn1);
+        CHECK(read(TRANSACTION_ID_START + 3, compare_type::eq) == std::vector<int64_t>{1, 8});
     }
 
     SECTION("a portal reads its transaction's writes as of its DECLARE") {
@@ -457,8 +480,29 @@ TEST_CASE("services::index::bitcask_index_agent_t buffers a transaction's own wr
             ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{77, 9}}))
                 .contains_error());
         REQUIRE(read(txn1, val77).size() == 1);
-        REQUIRE_FALSE(ask<&index_agent_contract::revert_inserts>(agent, session, txn1, uint64_t{0}).contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::revert_inserts>(agent, session, txn1, components::table::revert_from_t{})
+                .contains_error());
         CHECK(read(txn1, val77).empty());
+    }
+
+    SECTION("a statement's undo drops the staged deletes, earlier statements' too") {
+        const auto val42 = make_scalar(&resource, int64_t{42});
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 7}}))
+                .contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1)).contains_error());
+
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(txn2, 0, 1), entries(&resource, {{42, 7}}))
+                .contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::revert_deletes>(agent, session, txn2, components::table::revert_from_t{0, 2})
+                .contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::commit_deletes>(agent, session, txn2, commit_id_of(txn2)).contains_error());
+        CHECK(read(TRANSACTION_ID_START + 3, val42) == std::vector<int64_t>{7});
     }
 
     std::filesystem::remove_all(path);

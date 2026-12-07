@@ -69,9 +69,17 @@ namespace components::table {
         [[nodiscard]] uint64_t dropped_at() const noexcept { return dropped_at_; }
         void set_dropped_at(uint64_t stamp) noexcept { dropped_at_ = stamp; }
         [[nodiscard]] uint64_t added_sub_id() const noexcept { return added_sub_id_; }
-        void set_added_sub_id(uint64_t sub_id) noexcept { added_sub_id_ = sub_id; }
+        [[nodiscard]] uint64_t added_command_id() const noexcept { return added_command_id_; }
+        void set_added_by(uint64_t sub_id, uint64_t command_id) noexcept {
+            added_sub_id_ = sub_id;
+            added_command_id_ = command_id;
+        }
         [[nodiscard]] uint64_t dropped_sub_id() const noexcept { return dropped_sub_id_; }
-        void set_dropped_sub_id(uint64_t sub_id) noexcept { dropped_sub_id_ = sub_id; }
+        [[nodiscard]] uint64_t dropped_command_id() const noexcept { return dropped_command_id_; }
+        void set_dropped_by(uint64_t sub_id, uint64_t command_id) noexcept {
+            dropped_sub_id_ = sub_id;
+            dropped_command_id_ = command_id;
+        }
 
         [[nodiscard]] bool visible_to(const transaction_data& txn) const noexcept {
             return version_visible(txn, added_at_, 0) && !version_visible(txn, dropped_at_, 0);
@@ -81,9 +89,11 @@ namespace components::table {
         // is_not_null().
         [[nodiscard]] uint64_t not_null_at() const noexcept { return not_null_at_; }
         [[nodiscard]] uint64_t not_null_sub_id() const noexcept { return not_null_sub_id_; }
-        void stamp_not_null(uint64_t stamp, uint64_t sub_id) noexcept {
+        [[nodiscard]] uint64_t not_null_command_id() const noexcept { return not_null_command_id_; }
+        void stamp_not_null(uint64_t stamp, uint64_t sub_id, uint64_t command_id) noexcept {
             not_null_at_ = stamp;
             not_null_sub_id_ = sub_id;
+            not_null_command_id_ = command_id;
         }
         [[nodiscard]] bool not_null_for(const transaction_data& txn) const noexcept {
             return not_null_ || version_visible(txn, not_null_at_, 0);
@@ -99,9 +109,12 @@ namespace components::table {
         uint64_t added_at_{0};
         uint64_t dropped_at_{NOT_DELETED_ID};
         uint64_t added_sub_id_{0};
+        uint64_t added_command_id_{0};
         uint64_t dropped_sub_id_{0};
+        uint64_t dropped_command_id_{0};
         uint64_t not_null_at_{NOT_DELETED_ID};
         uint64_t not_null_sub_id_{0};
+        uint64_t not_null_command_id_{0};
         bool not_null_{false};
         std::optional<vector::vector_t> default_value_;
         std::unordered_map<std::string, std::string> tags_;

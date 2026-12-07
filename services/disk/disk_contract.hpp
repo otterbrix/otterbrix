@@ -104,7 +104,7 @@ namespace services::disk {
         // Un-stamps ctx.txn's delete marks and column stamps on `tables`; its appended rows, DROP marks and created
         // storages go by undo_appends_and_storages.
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);
 
         // Takes the WHERE of a SELECT block of one table, or its GROUP BY of the reduce form (keys and arguments are

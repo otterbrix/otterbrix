@@ -573,11 +573,12 @@ namespace services::index {
         trace(log_, "manager_index_t::abort_transaction , txn_id : {}", drain.txn.transaction_id);
         const execution_context_t ctx{session, drain.txn, {}};
         // For ROLLBACK TO the tables are those written since the savepoint
+        const components::table::revert_from_t from{drain.from_sub_id, 0};
         for (auto table_oid : drain.base_append_tables) {
-            co_await revert_insert(ctx, table_oid, drain.from_sub_id);
+            co_await revert_insert(ctx, table_oid, from);
         }
         for (auto table_oid : drain.base_delete_tables) {
-            co_await revert_delete(ctx, table_oid, drain.from_sub_id);
+            co_await revert_delete(ctx, table_oid, from);
         }
         if (!drain.dropped_storage_oids.empty()) {
             forget_aborted_drops(drain.txn.transaction_id, drain.dropped_storage_oids);
@@ -1303,9 +1304,9 @@ namespace services::index {
 
     manager_index_t::unique_future<void> manager_index_t::revert_insert(execution_context_t ctx,
                                                                         components::catalog::oid_t table_oid,
-                                                                        uint64_t from_sub_id) {
+                                                                        components::table::revert_from_t from) {
         auto txn_id = ctx.txn.transaction_id;
-        if (from_sub_id == 0) {
+        if (from.whole_transaction()) {
             catchup_failures_.erase(txn_id);
             if (auto ledger = mirrored_ranges_.find(txn_id); ledger != mirrored_ranges_.end()) {
                 ledger->second.erase(table_oid);
@@ -1324,7 +1325,7 @@ namespace services::index {
             auto [needs_sched, f] = actor_zeta::otterbrix::send<&index_agent_contract::revert_inserts>(record.address,
                                                                                                        ctx.session,
                                                                                                        txn_id,
-                                                                                                       from_sub_id);
+                                                                                                       from);
             schedule_agent(record.address, needs_sched);
             futures.emplace_back(std::move(f));
         }
@@ -1339,9 +1340,9 @@ namespace services::index {
 
     manager_index_t::unique_future<void> manager_index_t::revert_delete(execution_context_t ctx,
                                                                         components::catalog::oid_t table_oid,
-                                                                        uint64_t from_sub_id) {
+                                                                        components::table::revert_from_t from) {
         auto txn_id = ctx.txn.transaction_id;
-        if (from_sub_id == 0) {
+        if (from.whole_transaction()) {
             catchup_failures_.erase(txn_id);
         }
         auto it = indexes_per_oid_.find(table_oid);
@@ -1354,7 +1355,7 @@ namespace services::index {
             auto [needs_sched, f] = actor_zeta::otterbrix::send<&index_agent_contract::revert_deletes>(record.address,
                                                                                                        ctx.session,
                                                                                                        txn_id,
-                                                                                                       from_sub_id);
+                                                                                                       from);
             schedule_agent(record.address, needs_sched);
             futures.emplace_back(std::move(f));
         }

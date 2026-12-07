@@ -182,10 +182,12 @@ namespace services::index {
         unique_future<core::error_t> publish_commit(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        unique_future<void>
-        revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
-        unique_future<void>
-        revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
+        unique_future<void> revert_insert(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
+        unique_future<void> revert_delete(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
         // watermark: compact_watermark(), commit-id space
         unique_future<core::error_t> cleanup_all_versions(session_id_t session, uint64_t watermark);
 

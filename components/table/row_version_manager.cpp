@@ -248,21 +248,27 @@ namespace components::table {
         }
     }
 
-    void chunk_vector_info::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void chunk_vector_info::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         // Reverses commit_all_deletes: un-stamps this txn's pending deletes back to NOT_DELETED_ID so an
         // aborted DELETE leaves rows visible again. any_deleted stays as-is — a conservative hint;
         // indexing/cleanup re-check each slot.
         if (!any_deleted) {
             return;
         }
-        if (from_sub_id != 0 && !deleted_sub_ids) {
+        // An absent array holds only 0s: no delete here was made at a later sub-transaction or command
+        if ((from.sub_id != 0 && !deleted_sub_ids) || (from.command_id != 0 && !deleted_command_ids)) {
             return;
         }
 #ifdef DEV_MODE
         g_version_slots_visited.fetch_add(vector::DEFAULT_VECTOR_CAPACITY, std::memory_order_relaxed);
 #endif
         for (uint64_t i = 0; i < vector::DEFAULT_VECTOR_CAPACITY; i++) {
-            if (deleted[i] == txn_id && (from_sub_id == 0 || deleted_sub_ids[i] >= from_sub_id)) {
+            if (deleted[i] != txn_id) {
+                continue;
+            }
+            const uint64_t sub_id = deleted_sub_ids ? deleted_sub_ids[i] : 0;
+            const uint64_t command_id = deleted_command_ids ? deleted_command_ids[i] : 0;
+            if (from.covers(sub_id, command_id)) {
                 deleted[i] = NOT_DELETED_ID;
             }
         }
@@ -680,11 +686,11 @@ namespace components::table {
         }
     }
 
-    void row_version_manager_t::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void row_version_manager_t::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("row_version_manager::revert_all_deletes");
         for (auto& info : vector_info_) {
             if (info && info->type == chunk_info_type::VECTOR_INFO) {
-                info->cast<chunk_vector_info>().revert_all_deletes(txn_id, from_sub_id);
+                info->cast<chunk_vector_info>().revert_all_deletes(txn_id, from);
             }
         }
     }

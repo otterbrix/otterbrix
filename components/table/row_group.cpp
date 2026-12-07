@@ -773,11 +773,11 @@ namespace components::table {
         }
     }
 
-    void row_group_t::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void row_group_t::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("row_group::revert_all_deletes");
         auto vinfo = version_info();
         if (vinfo) {
-            vinfo->revert_all_deletes(txn_id, from_sub_id);
+            vinfo->revert_all_deletes(txn_id, from);
         }
         // No current_version_ advance: unlike commit there is no new commit_id to publish.
     }

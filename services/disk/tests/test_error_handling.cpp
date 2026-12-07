@@ -816,7 +816,10 @@ TEST_CASE("services::disk::error::a_publish_or_revert_that_finds_no_storage_says
     {
         std::pmr::set<catalog::oid_t> tables{&fx.resource};
         tables.insert(nowhere);
-        auto aborted = fx.invoke(&manager_disk_t::abort_transaction, txn_ctx(), std::uint64_t{0}, std::move(tables));
+        auto aborted = fx.invoke(&manager_disk_t::abort_transaction,
+                                 txn_ctx(),
+                                 components::table::revert_from_t{},
+                                 std::move(tables));
         REQUIRE_FALSE(aborted.contains_error());
         REQUIRE(services::disk::publish_revert_misses() == 4);
     }

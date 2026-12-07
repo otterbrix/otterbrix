@@ -4381,6 +4381,8 @@ namespace services::collection::executor {
         auto revert_failed_txn = [this, session, resolve_txn, &session_ctx](
                                      [[maybe_unused]] executor_t* self,
                                      execute_result_t& exec_result) -> executor_t::unique_future<void> {
+            // In a block only this statement goes; outside one its command id is 0 and so is the whole transaction
+            const components::table::revert_from_t statement_writes{0, resolve_txn.command_id};
             std::vector<components::pg_catalog_append_range_t> revert_ranges;
             revert_ranges.reserve(exec_result.dml_appends.size() + exec_result.pg_catalog_appends.size());
             for (const auto& app : exec_result.dml_appends) {
@@ -4428,7 +4430,7 @@ namespace services::collection::executor {
                                                                   &services::index::manager_index_t::revert_insert,
                                                                   abort_ctx,
                                                                   oid,
-                                                                  uint64_t{0});
+                                                                  statement_writes);
                     revert_index_futures.push_back(std::move(rif));
                 }
                 for (auto oid : revert_delete_oids) {
@@ -4440,7 +4442,7 @@ namespace services::collection::executor {
                                                                   &services::index::manager_index_t::revert_delete,
                                                                   abort_ctx,
                                                                   oid,
-                                                                  uint64_t{0});
+                                                                  statement_writes);
                     revert_index_futures.push_back(std::move(rdf));
                 }
                 for (auto& rif : revert_index_futures) {
@@ -4467,7 +4469,7 @@ namespace services::collection::executor {
                 auto [_rd, rdf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::abort_transaction>(
                     components::table::storage_address_t{disk_address_, {}},
                     abort_ctx,
-                    uint64_t{0},
+                    statement_writes,
                     std::move(undone_tables));
                 if (const auto unstamped = co_await std::move(rdf); unstamped.contains_error()) {
                     ::error(log_, "executor: the statement's delete marks were not undone: {}", unstamped.what);
@@ -4484,7 +4486,7 @@ namespace services::collection::executor {
                 auto [_pa, paf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::abort_transaction>(
                     participant.address,
                     abort_ctx,
-                    uint64_t{0},
+                    statement_writes,
                     std::pmr::set<components::catalog::oid_t>{participant.tables.begin(),
                                                               participant.tables.end(),
                                                               resource()});

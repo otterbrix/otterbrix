@@ -263,7 +263,8 @@ TEST_CASE("services::index::manager::a catchup record the registry cannot place 
     }
 
     {
-        auto revert = manager->revert_insert(ctx_for(session, build_txn), kTableOid, uint64_t{0});
+        auto revert =
+            manager->revert_insert(ctx_for(session, build_txn), kTableOid, components::table::revert_from_t{});
         REQUIRE(revert.is_ready());
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
@@ -336,7 +337,8 @@ TEST_CASE("services::index::manager::a staging record naming an unregistered ind
     {
         auto agents = boot.owned_btree_agents_sync();
         REQUIRE(agents.size() == 1);
-        auto revert = manager->revert_insert(ctx_for(session, build_txn), kTableOid, uint64_t{0});
+        auto revert =
+            manager->revert_insert(ctx_for(session, build_txn), kTableOid, components::table::revert_from_t{});
         settle(revert, agents.front());
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);

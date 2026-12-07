@@ -109,7 +109,7 @@ namespace components::table {
                              uint64_t command_id);
         void commit_delete(uint64_t commit_id, uint64_t vector_idx, const delete_info& info);
         void commit_all_deletes(uint64_t txn_id, uint64_t commit_id);
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, revert_from_t from);
 
         uint64_t committed_row_count();
         bool has_version_above(uint64_t watermark);

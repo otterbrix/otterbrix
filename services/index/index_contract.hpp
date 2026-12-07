@@ -68,11 +68,13 @@ namespace services::index {
         unique_future<core::error_t> publish_commit(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        // Undo the transaction's writes of sub-transaction from_sub_id and above (0: all of them).
-        unique_future<void>
-        revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
-        unique_future<void>
-        revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t from_sub_id);
+        // Undo the transaction's writes that `from` covers.
+        unique_future<void> revert_insert(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
+        unique_future<void> revert_delete(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
         // VACUUM: every agent reclaims what no snapshot at or above `watermark` (compact_watermark()) reads.
         unique_future<core::error_t> cleanup_all_versions(session_id_t session, uint64_t watermark);
         // Excludes oids mid-GC (dropped_table_agents_); the vacuum operator repopulate_table's each.

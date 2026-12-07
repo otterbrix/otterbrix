@@ -209,6 +209,7 @@ namespace services::index {
                 RETURN_IF_ERROR(store_.insert_bulk_unchecked(as_item(record)));
                 if (writes != nullptr) {
                     writes->writes.push_back(staged_write_t{txn.sub_id,
+                                                            txn.command_id,
                                                             write_kind_t::insert,
                                                             writes->records.size(),
                                                             static_cast<uint32_t>(record.size())});
@@ -253,6 +254,7 @@ namespace services::index {
                 }
                 if (writes != nullptr) {
                     writes->writes.push_back(staged_write_t{txn.sub_id,
+                                                            txn.command_id,
                                                             write_kind_t::remove,
                                                             writes->records.size(),
                                                             static_cast<uint32_t>(deleted.size())});
@@ -311,14 +313,14 @@ namespace services::index {
         return store_.force_flush();
     }
 
-    core::error_t btree_index_agent_t::revert_writes_(uint64_t txn_id, uint64_t from_sub_id) {
+    core::error_t btree_index_agent_t::revert_writes_(uint64_t txn_id, components::table::revert_from_t from) {
         auto it = txn_writes_.find(txn_id);
         if (it == txn_writes_.end()) {
             return core::error_t::no_error();
         }
         auto& writes = it->second;
         // Newest first: a delete of an own insert gives the insert its record back before the insert is undone
-        while (!writes.writes.empty() && writes.writes.back().sub_id >= from_sub_id) {
+        while (!writes.writes.empty() && from.covers(writes.writes.back().sub_id, writes.writes.back().command_id)) {
             const auto write = writes.writes.back();
             bool ok = true;
             auto stamps = read_record_tail(item_data{writes.records.data() + write.offset, write.size}, &ok).stamps;
@@ -496,7 +498,7 @@ namespace services::index {
     }
 
     btree_index_agent_t::unique_future<core::error_t>
-    btree_index_agent_t::revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id) {
+    btree_index_agent_t::revert_inserts(session_id_t session, uint64_t txn_id, components::table::revert_from_t from) {
         trace(log_, "btree_index_agent_t::revert_inserts, txn_id: {}, session: {}", txn_id, session.data());
         if (is_dropped_) {
             co_return core::error_t{
@@ -506,13 +508,13 @@ namespace services::index {
         core::error_t revert_error = core::error_t::no_error();
         {
             OTB_ZONE_N("btree_index_agent::revert_inserts");
-            revert_error = revert_writes_(txn_id, from_sub_id);
+            revert_error = revert_writes_(txn_id, from);
         }
         co_return revert_error;
     }
 
     btree_index_agent_t::unique_future<core::error_t>
-    btree_index_agent_t::revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id) {
+    btree_index_agent_t::revert_deletes(session_id_t session, uint64_t txn_id, components::table::revert_from_t from) {
         trace(log_, "btree_index_agent_t::revert_deletes, txn_id: {}, session: {}", txn_id, session.data());
         if (is_dropped_) {
             co_return core::error_t{
@@ -522,7 +524,7 @@ namespace services::index {
         core::error_t revert_error = core::error_t::no_error();
         {
             OTB_ZONE_N("btree_index_agent::revert_deletes");
-            revert_error = revert_writes_(txn_id, from_sub_id);
+            revert_error = revert_writes_(txn_id, from);
         }
         co_return revert_error;
     }

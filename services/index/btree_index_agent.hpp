@@ -82,9 +82,11 @@ namespace services::index {
         // Either one stamps every write of txn_id with commit_id. Transaction 0's commit closes a rebuild (clear).
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
-        // Either one undoes every write of txn_id at from_sub_id and above.
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id, uint64_t from_sub_id);
+        // Either one undoes every write of txn_id that `from` covers.
+        unique_future<core::error_t>
+        revert_inserts(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
+        unique_future<core::error_t>
+        revert_deletes(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
         read_rows(session_id_t session,
                   components::expressions::compare_type compare,
@@ -129,6 +131,7 @@ namespace services::index {
         // A pending write, kept for its commit and rollback; reads never consult it.
         struct staged_write_t {
             uint64_t sub_id;
+            uint64_t command_id;
             write_kind_t kind;
             // The record as the tree holds it now, in txn_writes_t::records
             size_t offset;
@@ -140,7 +143,7 @@ namespace services::index {
                 : writes(resource)
                 , records(resource) {}
 
-            // In the order they were made: sub ids never decrease along it
+            // In the order they were made: sub ids and command ids never decrease along it
             std::pmr::vector<staged_write_t> writes;
             std::pmr::string records;
             // A clear() dropped the rows its deletes stamp; the rebuild's commit puts the stamps back.
@@ -154,7 +157,7 @@ namespace services::index {
         [[nodiscard]] core::error_t stage_delete_batch_(const components::table::transaction_data& txn,
                                                         const key_batch_t& values);
         [[nodiscard]] core::error_t commit_writes_(uint64_t txn_id, uint64_t commit_id);
-        [[nodiscard]] core::error_t revert_writes_(uint64_t txn_id, uint64_t from_sub_id);
+        [[nodiscard]] core::error_t revert_writes_(uint64_t txn_id, components::table::revert_from_t from);
         // After clear(): the records of the transactions' own inserts go back at once, their deletes of committed
         // rows wait for the rebuild to re-add those rows.
         [[nodiscard]] core::error_t restore_pending_after_clear_();

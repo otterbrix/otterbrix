@@ -85,7 +85,7 @@ namespace components::table {
         core::result_wrapper_t<bool> revert_append(int64_t row_start, uint64_t count);
         [[nodiscard]] core::error_t settle_unwind(std::pmr::vector<uint64_t> erased_blocks);
         void commit_all_deletes(uint64_t txn_id, uint64_t commit_id);
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, revert_from_t from);
         void cleanup_append(int64_t start, uint64_t count);
 
         void merge_storage(collection_t& data);

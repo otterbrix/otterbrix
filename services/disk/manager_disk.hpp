@@ -441,7 +441,7 @@ namespace services::disk {
         unique_future<void> storage_dropped_committed(session_id_t session, uint64_t txn_id, uint64_t commit_id);
 
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);
         unique_future<core::error_t> undo_appends_and_storages(session_id_t session,
                                                                components::table::txn_abort_drain_t drain);
@@ -585,10 +585,10 @@ namespace services::disk {
         unique_future<core::error_t> storage_revert_appends(execution_context_t ctx,
                                                             std::vector<components::pg_catalog_append_range_t> ranges);
         unique_future<void> storage_revert_deletes(execution_context_t ctx,
-                                                   uint64_t from_sub_id,
+                                                   components::table::revert_from_t from,
                                                    std::vector<components::catalog::oid_t> tables);
         unique_future<void> revert_column_stamps(execution_context_t ctx,
-                                                 uint64_t from_sub_id,
+                                                 components::table::revert_from_t from,
                                                  std::pmr::set<components::catalog::oid_t> tables);
         // The owning agent's entry for `table_oid`; nullptr when it holds none or there are no agents.
         [[nodiscard]] collection_storage_entry_t* boot_entry(const bootstrap_t& boot,

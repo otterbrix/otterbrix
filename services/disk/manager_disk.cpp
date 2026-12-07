@@ -826,17 +826,18 @@ namespace services::disk {
 
     manager_disk_t::unique_future<core::error_t>
     manager_disk_t::abort_transaction(execution_context_t ctx,
-                                      uint64_t from_sub_id,
+                                      components::table::revert_from_t from,
                                       std::pmr::set<components::catalog::oid_t> tables) {
         trace(log_,
-              "manager_disk::abort_transaction , txn_id : {} , from_sub_id : {}",
+              "manager_disk::abort_transaction , txn_id : {} , from_sub_id : {} , from_command_id : {}",
               ctx.txn.transaction_id,
-              from_sub_id);
+              from.sub_id,
+              from.command_id);
         if (tables.empty()) {
             co_return core::error_t::no_error();
         }
-        co_await storage_revert_deletes(ctx, from_sub_id, std::vector<catalog::oid_t>{tables.begin(), tables.end()});
-        co_await revert_column_stamps(ctx, from_sub_id, std::move(tables));
+        co_await storage_revert_deletes(ctx, from, std::vector<catalog::oid_t>{tables.begin(), tables.end()});
+        co_await revert_column_stamps(ctx, from, std::move(tables));
         co_return core::error_t::no_error();
     }
 

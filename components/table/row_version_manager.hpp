@@ -83,6 +83,19 @@ namespace components::table {
         // Commit snapshot only
         std::vector<uint64_t> committing;
     };
+
+    // Where an undo starts: the writes of sub-transaction sub_id and above, by command command_id and later.
+    // {0, 0}: the whole transaction; {s, 0}: ROLLBACK TO; {0, c}: one statement.
+    struct revert_from_t {
+        uint64_t sub_id{0};
+        uint64_t command_id{0};
+
+        [[nodiscard]] bool covers(uint64_t write_sub_id, uint64_t write_command_id) const noexcept {
+            return write_sub_id >= sub_id && write_command_id >= command_id;
+        }
+        [[nodiscard]] bool whole_transaction() const noexcept { return sub_id == 0 && command_id == 0; }
+    };
+
     // The one visibility rule of a version stamp, for the table and the indexes alike. `command`: the command id the
     // stamp was written by, read only when the stamp is txn's own; 0 when it was no command's write.
     [[nodiscard]] bool version_visible(const transaction_data& txn, uint64_t stamp, uint64_t command) noexcept;
@@ -186,7 +199,7 @@ namespace components::table {
         delete_rows(uint64_t transaction_id, uint64_t sub_id, uint64_t command_id, int64_t rows[], uint64_t count);
         void commit_delete(uint64_t commit_id, const delete_info& info);
         void commit_all_deletes(uint64_t txn_id, uint64_t commit_id);
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, revert_from_t from);
 
         bool has_deletes() const override;
 
@@ -260,7 +273,7 @@ namespace components::table {
                              uint64_t count);
         void commit_delete(uint64_t vector_idx, uint64_t commit_id, const delete_info& info);
         void commit_all_deletes(uint64_t txn_id, uint64_t commit_id);
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, revert_from_t from);
 
     private:
         chunk_info* get_chunk_info(uint64_t vector_idx);

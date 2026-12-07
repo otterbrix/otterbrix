@@ -435,10 +435,10 @@ namespace components::table {
         }
     }
 
-    void collection_t::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void collection_t::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("collection::revert_all_deletes");
         for (auto& rg : row_groups_->segments()) {
-            rg.revert_all_deletes(txn_id, from_sub_id);
+            rg.revert_all_deletes(txn_id, from);
         }
     }
 

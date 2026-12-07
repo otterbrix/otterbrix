@@ -36,6 +36,9 @@ namespace services::disk {
     // Counts checkpoint rounds, not tables; a round rewrites every table whole (O(data)).
     uint64_t table_checkpoints() noexcept;
     void reset_table_checkpoints() noexcept;
+    // Counts tables compact() rebuilt, so renumbered.
+    uint64_t table_compactions() noexcept;
+    void reset_table_compactions() noexcept;
 
     uint64_t publish_revert_misses() noexcept;
     void reset_publish_revert_misses() noexcept;
@@ -145,7 +148,7 @@ namespace services::disk {
 
         // Un-stamps back to NOT_DELETED_ID.
         unique_future<void> storage_revert_deletes_inner(uint64_t txn_id,
-                                                         uint64_t from_sub_id,
+                                                         components::table::revert_from_t from,
                                                          std::pmr::vector<components::catalog::oid_t> tables);
 
         unique_future<core::error_t>
@@ -314,7 +317,7 @@ namespace services::disk {
                                                         std::pmr::vector<components::catalog::oid_t> tables);
 
         unique_future<void> revert_column_stamps_inner(uint64_t txn_id,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::vector<components::catalog::oid_t> tables);
 
         unique_future<core::error_t> storage_prepare_inner(components::table::transaction_data txn,

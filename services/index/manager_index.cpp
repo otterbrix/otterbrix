@@ -739,7 +739,8 @@ namespace services::index {
                                                  index_oid,
                                                  btree_flush_threshold_,
                                                  btree_memory_limit_,
-                                                 log_);
+                                                 log_,
+                                                 std::move(commit_ids));
         if (agent.has_error()) {
             return agent.error();
         }

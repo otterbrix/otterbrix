@@ -460,6 +460,7 @@ namespace services::disk {
 
         unique_future<core::result_wrapper_t<std::pmr::vector<components::types::complex_logical_type>>>
         storage_types(session_id_t session, components::catalog::oid_t table_oid);
+        unique_future<core::error_t> persist_txn_id_reservation(session_id_t session, uint64_t bound);
         unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
                                                                            components::catalog::oid_t table_oid);
 
@@ -578,7 +579,8 @@ namespace services::disk {
                                                        &manager_disk_t::storage_dropped_committed,
                                                        &manager_disk_t::storage_compact_epoch,
                                                        &manager_disk_t::storage_set_not_null,
-                                                       &manager_disk_t::storage_types>;
+                                                       &manager_disk_t::storage_types,
+                                                       &manager_disk_t::persist_txn_id_reservation>;
 
     private:
         // The halves of a transaction's undo the messages above compose.

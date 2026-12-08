@@ -71,6 +71,37 @@ namespace services::index {
                 std::pmr::string{"btree_index_agent_t: a pending write's record is missing from the index", resource}};
         }
 
+        // Payload: [kind u8][size u32][record bytes] per write
+        enum class frame_kind_t : uint8_t
+        {
+            insert = 1,
+            remove = 2,
+        };
+
+        struct frame_write_t {
+            frame_kind_t kind;
+            std::string_view record;
+        };
+
+        bool read_frame_writes(std::string_view payload, std::pmr::vector<frame_write_t>* writes) {
+            size_t pos = 0;
+            while (pos < payload.size()) {
+                if (payload.size() - pos < sizeof(frame_kind_t) + sizeof(uint32_t)) {
+                    return false;
+                }
+                const auto kind = static_cast<frame_kind_t>(payload[pos]);
+                uint32_t size = 0;
+                std::memcpy(&size, payload.data() + pos + sizeof(frame_kind_t), sizeof(size));
+                pos += sizeof(frame_kind_t) + sizeof(uint32_t);
+                if ((kind != frame_kind_t::insert && kind != frame_kind_t::remove) || payload.size() - pos < size) {
+                    return false;
+                }
+                writes->push_back(frame_write_t{kind, payload.substr(pos, size)});
+                pos += size;
+            }
+            return true;
+        }
+
     } // namespace
 
     core::result_wrapper_t<btree_index_agent_t::agent_ptr_t>
@@ -80,15 +111,21 @@ namespace services::index {
                                 components::catalog::oid_t index_oid,
                                 uint64_t flush_threshold,
                                 uint64_t memory_limit,
-                                log_t& log) {
+                                log_t& log,
+                                std::pmr::set<uint64_t> commit_ids) {
         // Unlike bitcask, the tree opens in the ctor initializer list: btree_t::load() has no recoverable failure.
-        return actor_zeta::spawn<btree_index_agent_t>(resource,
-                                                      path_db,
-                                                      table_oid,
-                                                      index_oid,
-                                                      flush_threshold,
-                                                      memory_limit,
-                                                      log);
+        auto agent = actor_zeta::spawn<btree_index_agent_t>(resource,
+                                                            path_db,
+                                                            table_oid,
+                                                            index_oid,
+                                                            flush_threshold,
+                                                            memory_limit,
+                                                            log,
+                                                            std::move(commit_ids));
+        if (auto recover_error = agent->recover_log(); recover_error.contains_error()) {
+            return recover_error;
+        }
+        return agent;
     }
 
     btree_index_agent_t::btree_index_agent_t(std::pmr::memory_resource* resource,
@@ -97,12 +134,15 @@ namespace services::index {
                                              components::catalog::oid_t index_oid,
                                              uint64_t flush_threshold,
                                              uint64_t memory_limit,
-                                             log_t& log)
+                                             log_t& log,
+                                             std::pmr::set<uint64_t> commit_ids)
         : actor_zeta::basic_actor<btree_index_agent_t>(resource)
         , log_(log.clone())
         , table_oid_(table_oid)
         // Loaded in place; see the ctor comment in the header for why no deferred open.
         , store_(index_directory(path_db, table_oid, index_oid), resource, flush_threshold, memory_limit)
+        , txn_log_(index_directory(path_db, table_oid, index_oid), resource)
+        , commit_ids_(commit_ids.begin(), commit_ids.end(), resource)
         , txn_writes_(resource) {
 #ifdef DEV_MODE
         g_live_index_agents.fetch_add(1, std::memory_order_relaxed);
@@ -168,6 +208,8 @@ namespace services::index {
             OTB_ZONE_N("btree_index_agent::drop");
             store_.drop();
             txn_writes_.clear();
+            logged_txns_ = 0;
+            log_written_ = false;
             is_dropped_ = true;
         }
         co_return;
@@ -184,8 +226,16 @@ namespace services::index {
         {
             OTB_ZONE_N("btree_index_agent::clear");
             clear_error = store_.clear();
+            // The log went with the directory: unpublished frames are written again
+            log_written_ = false;
             if (!clear_error.contains_error()) {
                 clear_error = restore_pending_after_clear_();
+            }
+            for (auto entry = txn_writes_.begin(); entry != txn_writes_.end() && !clear_error.contains_error();
+                 ++entry) {
+                if (entry->second.logged) {
+                    clear_error = log_writes_(entry->first, entry->second);
+                }
             }
         }
         co_return clear_error;
@@ -309,8 +359,13 @@ namespace services::index {
             }
             RETURN_IF_ERROR(rewrite_(writes, *write, stamps));
         }
+        const bool logged = writes.logged;
         txn_writes_.erase(it);
-        return store_.force_flush();
+        if (logged) {
+            --logged_txns_;
+        }
+        RETURN_IF_ERROR(store_.force_flush());
+        return empty_log_if_done_();
     }
 
     core::error_t btree_index_agent_t::revert_writes_(uint64_t txn_id, components::table::revert_from_t from) {
@@ -338,9 +393,132 @@ namespace services::index {
             writes.writes.pop_back();
         }
         if (writes.writes.empty()) {
+            const bool logged = writes.logged;
             txn_writes_.erase(it);
+            // Refused after its frame: the WAL never holds that commit id
+            if (logged) {
+                --logged_txns_;
+                return empty_log_if_done_();
+            }
         }
         return core::error_t::no_error();
+    }
+
+    core::error_t btree_index_agent_t::log_writes_(uint64_t txn_id, const txn_writes_t& writes) {
+        std::pmr::string payload(resource());
+        payload.reserve(writes.records.size() + writes.writes.size() * (sizeof(frame_kind_t) + sizeof(uint32_t)));
+        for (const auto& write : writes.writes) {
+            payload.push_back(
+                static_cast<char>(write.kind == write_kind_t::insert ? frame_kind_t::insert : frame_kind_t::remove));
+            payload.append(reinterpret_cast<const char*>(&write.size), sizeof(write.size));
+            payload.append(writes.records.data() + write.offset, write.size);
+        }
+        RETURN_IF_ERROR(txn_log_.append(txn_id, writes.commit_id, payload));
+        log_written_ = true;
+        return core::error_t::no_error();
+    }
+
+    core::error_t btree_index_agent_t::empty_log_if_done_() {
+        if (logged_txns_ != 0 || !log_written_) {
+            return core::error_t::no_error();
+        }
+        RETURN_IF_ERROR(store_.force_flush());
+        RETURN_IF_ERROR(txn_log_.truncate());
+        log_written_ = false;
+        return core::error_t::no_error();
+    }
+
+    core::error_t btree_index_agent_t::apply_frame_(uint64_t txn_id, uint64_t commit_id, std::string_view payload) {
+        std::pmr::vector<frame_write_t> writes(resource());
+        if (!read_frame_writes(payload, &writes)) {
+            return core::error_t{
+                core::error_code_t::data_corruption,
+                std::pmr::string{"btree_index_agent_t: a committed txn-log frame does not decode", resource()}};
+        }
+        std::pmr::string committed(resource());
+        std::pmr::string live(resource());
+        // Newest first, as commit_writes_ walks the list
+        rewritten_inserts_t rewritten(resource());
+        for (auto write = writes.rbegin(); write != writes.rend(); ++write) {
+            const item_data written{const_cast<char*>(write->record.data()),
+                                    static_cast<uint32_t>(write->record.size())};
+            bool ok = true;
+            const auto tail = read_record_tail(written, &ok);
+            if (!ok) {
+                return core::error_t{
+                    core::error_code_t::data_corruption,
+                    std::pmr::string{"btree_index_agent_t: a txn-log record has no readable tail", resource()}};
+            }
+            auto stamps = tail.stamps;
+            const bool own_insert = stamps.insert_id == txn_id;
+            if (write->kind == frame_kind_t::remove && own_insert) {
+                rewritten.insert(undeleted(written, stamps, resource()));
+            } else if (write->kind == frame_kind_t::insert && rewritten.find(write->record) != rewritten.end()) {
+                continue;
+            }
+            if (stamps.insert_id == txn_id) {
+                stamps.insert_id = commit_id;
+                stamps.insert_command = 0;
+            }
+            if (stamps.delete_id == txn_id) {
+                stamps.delete_id = commit_id;
+                stamps.delete_command = 0;
+            }
+            committed.assign(write->record.data(), write->record.size());
+            write_record_stamps(committed.data(), committed.size(), stamps);
+            bool updated = false;
+            RETURN_IF_ERROR(store_.update(written, as_item(committed), &updated));
+            if (updated) {
+                continue;
+            }
+            // Already stamped on disk, or never flushed
+            if (write->kind == frame_kind_t::insert) {
+                RETURN_IF_ERROR(store_.insert_bulk_unchecked(as_item(committed)));
+                continue;
+            }
+            if (own_insert) {
+                // Inserted and deleted by one commit: no snapshot reads it
+                continue;
+            }
+            bool exists = false;
+            RETURN_IF_ERROR(store_.find_live_record(written,
+                                                    tail.row_id,
+                                                    components::table::transaction_data::committed(),
+                                                    &live,
+                                                    &exists));
+            if (!exists) {
+                continue;
+            }
+            committed = live;
+            auto live_stamps = read_record_tail(as_item(live), &ok).stamps;
+            live_stamps.delete_id = commit_id;
+            live_stamps.delete_command = 0;
+            write_record_stamps(committed.data(), committed.size(), live_stamps);
+            RETURN_IF_ERROR(store_.update(as_item(live), as_item(committed), &updated));
+            if (!updated) {
+                return missing_record(resource());
+            }
+        }
+        return core::error_t::no_error();
+    }
+
+    core::error_t btree_index_agent_t::recover_log() {
+        OTB_ZONE_N("btree_index_agent::recover_log");
+        bool replayed = false;
+        RETURN_IF_ERROR(
+            txn_log_.replay([this, &replayed](uint64_t txn_id, uint64_t commit_id, std::string_view payload) {
+                // Not in the WAL: refused, or the marker never landed
+                if (commit_id == 0 || commit_ids_.count(commit_id) == 0) {
+                    return core::error_t::no_error();
+                }
+                replayed = true;
+                return apply_frame_(txn_id, commit_id, payload);
+            }));
+        commit_ids_.clear();
+        if (replayed) {
+            RETURN_IF_ERROR(store_.force_flush());
+        }
+        return txn_log_.truncate();
     }
 
     core::error_t btree_index_agent_t::restore_pending_after_clear_() {
@@ -465,11 +643,17 @@ namespace services::index {
         core::error_t commit_error = core::error_t::no_error();
         {
             OTB_ZONE_N("btree_index_agent::commit_inserts");
-            // A transaction's writes stay pending until commit_deletes, sent after the WAL commit marker.
             if (txn_id == components::table::DIRECT_WRITE_TXN_ID) {
                 commit_error = restamp_deletes_after_rebuild_();
                 if (!commit_error.contains_error()) {
                     commit_error = store_.force_flush();
+                }
+            } else if (auto it = txn_writes_.find(txn_id); it != txn_writes_.end()) {
+                it->second.commit_id = commit_id;
+                commit_error = log_writes_(txn_id, it->second);
+                if (!commit_error.contains_error() && !it->second.logged) {
+                    it->second.logged = true;
+                    ++logged_txns_;
                 }
             }
         }

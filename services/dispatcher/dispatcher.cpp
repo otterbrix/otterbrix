@@ -14,6 +14,7 @@
 
 #include <services/collection/context_storage.hpp>
 #include <services/disk/manager_disk.hpp>
+#include <services/disk/oid_reservation.hpp>
 #include <services/dispatcher/validate_logical_plan.hpp>
 #include <services/index/manager_index.hpp>
 
@@ -115,6 +116,7 @@ namespace services::dispatcher {
         // INSERTs reusing already-published commit-ids (symptom: SSB q1-1 returned 0 rows on reopen).
         txn_manager_.restore_commit_clock(seed.commit_frontier);
         txn_manager_.seed_transaction_ids(seed.txn_id_high_water);
+        txn_id_reserved_until_ = seed.txn_id_reserved_until;
         trace(log_,
               "manager_dispatcher_t: commit frontier {} , transaction ids above {}",
               seed.commit_frontier,
@@ -787,6 +789,20 @@ namespace services::dispatcher {
             }
         }
 
+        // Extended while half a block remains
+        if (txn_manager_.next_transaction_id() + services::disk::TXN_ID_RESERVATION_BLOCK / 2 >=
+            txn_id_reserved_until_) {
+            const uint64_t bound = txn_manager_.next_transaction_id() + services::disk::TXN_ID_RESERVATION_BLOCK;
+            auto [_r, rf] = actor_zeta::otterbrix::send(disk_address_,
+                                                        &services::disk::manager_disk_t::persist_txn_id_reservation,
+                                                        session,
+                                                        bound);
+            if (auto reserve_error = co_await std::move(rf); reserve_error.contains_error()) {
+                co_return stamp_transaction_status_(session,
+                                                    components::cursor::make_cursor(resource(), reserve_error));
+            }
+            txn_id_reserved_until_ = bound;
+        }
         auto resolved = create_session_context(session, &executed, joins_held);
         if (resolved.has_error()) {
             co_return stamp_transaction_status_(session, components::cursor::make_cursor(resource(), resolved.error()));

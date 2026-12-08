@@ -30,4 +30,17 @@ namespace services::disk {
                                                         const std::filesystem::path& db_path,
                                                         components::catalog::oid_t bound);
 
+    inline constexpr uint64_t TXN_ID_RESERVATION_BLOCK = uint64_t{1} << 20;
+
+    // Every transaction id handed out is below this bound, so none is reused after a restart
+    std::filesystem::path txn_id_reservation_path(const std::filesystem::path& db_path);
+
+    // 0 when there is no file
+    [[nodiscard]] core::result_wrapper_t<uint64_t> read_txn_id_reservation(std::pmr::memory_resource* resource,
+                                                                           const std::filesystem::path& db_path);
+
+    [[nodiscard]] core::error_t persist_txn_id_reservation(std::pmr::memory_resource* resource,
+                                                           const std::filesystem::path& db_path,
+                                                           uint64_t bound);
+
 } // namespace services::disk

@@ -57,6 +57,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_index_scan_limit_cap.cpp
         test_index_delete_horizon.cpp
         test_index_mvcc.cpp
+        test_txn_id_reservation.cpp
         test_index_agent_owns_hash_storage.cpp
         test_index_ordered_read_through_agent.cpp
         test_index_rebuild_crash.cpp

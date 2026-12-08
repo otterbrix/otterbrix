@@ -153,11 +153,18 @@ namespace services::index {
         RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
         const auto& index = value;
         size_t count = db_->item_count(index);
+        if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+            return core::error_t{core::error_code_t::out_of_memory, shortfall_message(path_, shortfall, resource())};
+        }
         res.reserve(res.size() + count);
         for (size_t i = 0; i < count; i++) {
             bool ok = true;
             const auto tail = read_record_tail(db_->get_item(index, i), &ok);
             if (!ok) {
+                if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+                    return core::error_t{core::error_code_t::out_of_memory,
+                                         shortfall_message(path_, shortfall, resource())};
+                }
                 return unreadable_record(resource());
             }
             if (record_visible(txn, tail.stamps)) {
@@ -197,10 +204,18 @@ namespace services::index {
         if (compare != compare_type::eq) {
             const btree_t::index_t null_key;
             const size_t stored_nulls = db_->item_count(null_key);
+            if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+                return core::error_t{core::error_code_t::out_of_memory,
+                                     shortfall_message(path_, shortfall, resource())};
+            }
             for (size_t i = 0; i < stored_nulls; ++i) {
                 bool ok = true;
                 const auto tail = read_record_tail(db_->get_item(null_key, i), &ok);
                 if (!ok) {
+                    if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+                        return core::error_t{core::error_code_t::out_of_memory,
+                                             shortfall_message(path_, shortfall, resource())};
+                    }
                     return unreadable_record(resource());
                 }
                 if (record_visible(txn, tail.stamps)) {
@@ -245,6 +260,9 @@ namespace services::index {
                 assert(false && "btree_index_disk_t::scan_range: predicate is not a value comparison");
                 std::abort();
         }
+        if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+            return core::error_t{core::error_code_t::out_of_memory, shortfall_message(path_, shortfall, resource())};
+        }
         if (!reader.all_ok) {
             return unreadable_record(resource());
         }
@@ -262,11 +280,18 @@ namespace services::index {
         *found = false;
         const auto index = item_key_getter(probe);
         const size_t count = db_->item_count(index);
+        if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+            return core::error_t{core::error_code_t::out_of_memory, shortfall_message(path_, shortfall, resource())};
+        }
         for (size_t i = 0; i < count; ++i) {
             const auto item = db_->get_item(index, i);
             bool ok = true;
             const auto tail = read_record_tail(item, &ok);
             if (!ok) {
+                if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+                    return core::error_t{core::error_code_t::out_of_memory,
+                                         shortfall_message(path_, shortfall, resource())};
+                }
                 return unreadable_record(resource());
             }
             if (tail.row_id != row_id || tail.stamps.insert_id == components::table::ABORTED_ID ||
@@ -293,8 +318,7 @@ namespace services::index {
         RETURN_IF_ERROR(consult_failure_channel(*db_, path_, load_shortfall_, resource()));
         *updated = db_->update(old_record, new_record);
         if (!*updated) {
-            const auto shortfall = db_->take_memory_shortfall();
-            if (shortfall.needed != 0) {
+            if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
                 return core::error_t{core::error_code_t::out_of_memory,
                                      shortfall_message(path_, shortfall, resource())};
             }
@@ -380,6 +404,10 @@ namespace services::index {
                                 &batch,
                                 copy_record,
                                 to_sweep);
+            if (const auto shortfall = db_->take_memory_shortfall(); shortfall.needed != 0) {
+                return core::error_t{core::error_code_t::out_of_memory,
+                                     shortfall_message(path_, shortfall, resource())};
+            }
             if (!all_readable) {
                 return unreadable_record(resource());
             }

@@ -42,12 +42,13 @@ namespace components::table {
         return transaction_id == DIRECT_WRITE_TXN_ID;
     }
 
-    // RAW exists only for the CREATE INDEX backfill (it must read DELETED rows); an empty
-    // transaction_data is not RAW -- it means "everything COMMITTED".
+    // An empty transaction_data is not RAW: it means "everything COMMITTED".
+    // UNDELETED (CREATE INDEX backfill): RAW minus rolled-back inserts and the deletes the transaction sees.
     enum class fetch_visibility_t : uint8_t
     {
         SNAPSHOT = 0,
-        RAW = 1
+        RAW = 1,
+        UNDELETED = 2
     };
 
     struct transaction_data {
@@ -121,6 +122,8 @@ namespace components::table {
                                          vector::indexing_vector_t& indexing_vector,
                                          uint64_t max_count) = 0;
         virtual bool fetch(const transaction_data& transaction, int64_t row) = 0;
+        // Not rolled back, and not deleted for `transaction` (fetch_visibility_t::UNDELETED)
+        virtual bool fetch_undeleted(const transaction_data& transaction, int64_t row) = 0;
         virtual void commit_append(uint64_t commit_id, uint64_t start, uint64_t end) = 0;
         virtual uint64_t committed_deleted_count(uint64_t max_count) = 0;
         virtual bool has_version_above(uint64_t watermark, uint64_t max_count) const = 0;
@@ -154,6 +157,7 @@ namespace components::table {
                                  vector::indexing_vector_t& indexing_vector,
                                  uint64_t max_count) override;
         bool fetch(const transaction_data& transaction, int64_t row) override;
+        bool fetch_undeleted(const transaction_data& transaction, int64_t row) override;
         void commit_append(uint64_t commit_id, uint64_t start, uint64_t end) override;
         uint64_t committed_deleted_count(uint64_t max_count) override;
         bool has_version_above(uint64_t watermark, uint64_t max_count) const override;
@@ -188,6 +192,7 @@ namespace components::table {
                                  vector::indexing_vector_t& indexing_vector,
                                  uint64_t max_count) override;
         bool fetch(const transaction_data& transaction, int64_t row) override;
+        bool fetch_undeleted(const transaction_data& transaction, int64_t row) override;
         void commit_append(uint64_t commit_id, uint64_t start, uint64_t end) override;
         bool cleanup(uint64_t lowest_transaction, std::unique_ptr<chunk_info>& result) const override;
         uint64_t committed_deleted_count(uint64_t max_count) override;
@@ -253,6 +258,7 @@ namespace components::table {
                                  vector::indexing_vector_t& indexing_vector,
                                  uint64_t max_count);
         bool fetch(const transaction_data& transaction, uint64_t row);
+        bool fetch_undeleted(const transaction_data& transaction, uint64_t row);
         uint64_t delete_stamp(uint64_t row);
         void fill_stamps(uint64_t row, uint64_t count, uint64_t* inserted, uint64_t* deleted);
 

@@ -160,6 +160,9 @@ namespace components::table {
             if (visibility == fetch_visibility_t::SNAPSHOT && !row_group->is_visible(txn, row_id)) {
                 continue;
             }
+            if (visibility == fetch_visibility_t::UNDELETED && !row_group->is_undeleted(txn, row_id)) {
+                continue;
+            }
 #ifdef DEV_MODE
             note_gather_row_fetched();
 #endif

@@ -261,6 +261,9 @@ namespace services::disk {
         unique_future<core::result_wrapper_t<std::pmr::vector<components::types::complex_logical_type>>>
         storage_types(session_id_t session, components::catalog::oid_t table_oid);
 
+        // No transaction id handed out reaches `bound`
+        unique_future<core::error_t> persist_txn_id_reservation(session_id_t session, uint64_t bound);
+
         // The order IS the message-id space: storage_contract's prefix first, then the disk's own.
         using dispatch_traits = actor_zeta::dispatch_traits<&disk_contract::storage_fetch_next_batch,
                                                             &disk_contract::storage_close_cursor,
@@ -306,7 +309,8 @@ namespace services::disk {
                                                             &disk_contract::storage_dropped_committed,
                                                             &disk_contract::storage_compact_epoch,
                                                             &disk_contract::storage_set_not_null,
-                                                            &disk_contract::storage_types>;
+                                                            &disk_contract::storage_types,
+                                                            &disk_contract::persist_txn_id_reservation>;
 
         disk_contract() = delete;
     };

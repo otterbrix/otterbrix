@@ -85,6 +85,8 @@ namespace components::table {
 
         // Point-fetch visibility gate asked BEFORE fetch_row gathers; no version manager means every row is visible.
         bool is_visible(const transaction_data& txn, int64_t row_id);
+        // The same gate for fetch_visibility_t::UNDELETED
+        bool is_undeleted(const transaction_data& txn, int64_t row_id);
 
         uint64_t delete_stamp(int64_t row_id);
         void fill_stamps(int64_t row_id, uint64_t count, uint64_t* inserted, uint64_t* deleted);

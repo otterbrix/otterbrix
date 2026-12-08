@@ -3975,7 +3975,7 @@ TEST_CASE("core::b_plus_tree::a_tampered_leaf_header_is_refused_not_believed") {
     remove_directory(fs, testing_directory);
 }
 
-TEST_CASE("core::b_plus_tree::a_scan_survives_an_allocation_refusal_on_a_lazy_block") {
+TEST_CASE("core::b_plus_tree::reads_of_lazy_blocks_without_room") {
     auto upstream = core::pmr::otterbrix_resource();
     auto resource = core::pmr::budget_resource_t(&upstream, no_limit);
     path_t testing_directory = scratch_dir("btree_oom_lazy_block");
@@ -4011,11 +4011,25 @@ TEST_CASE("core::b_plus_tree::a_scan_survives_an_allocation_refusal_on_a_lazy_bl
     {
         REQUIRE(resource.set_limit(resource.used()));
         std::pmr::vector<uint64_t> starved;
-        REQUIRE(tree.full_scan(&starved, deserialize));
-        REQUIRE(resource.set_limit(no_limit));
+        REQUIRE_FALSE(tree.full_scan(&starved, deserialize));
         CHECK(starved.empty());
-        INFO("the refusal must be on the channel, not swallowed");
-        CHECK(tree.take_load_failure() == load_failure_t::out_of_memory);
+        INFO("the refusal must be reported, not swallowed, and must not poison the tree");
+        CHECK(tree.take_memory_shortfall().needed != 0);
+        CHECK(tree.load_failure() == load_failure_t::none);
+
+        const btree_t::index_t probe(uint64_t(items / 2));
+        CHECK(tree.item_count(probe) == 0);
+        CHECK(tree.take_memory_shortfall().needed != 0);
+
+        std::vector<char> old_item(item_size, 0);
+        write_unaligned<uint64_t>(reinterpret_cast<data_ptr_t>(old_item.data()), items / 2);
+        std::vector<char> new_item = old_item;
+        new_item.back() = 1;
+        CHECK_FALSE(tree.update({reinterpret_cast<data_ptr_t>(old_item.data()), item_size},
+                                {reinterpret_cast<data_ptr_t>(new_item.data()), item_size}));
+        CHECK(tree.take_memory_shortfall().needed != 0);
+        REQUIRE(resource.set_limit(no_limit));
+        CHECK(tree.item_count(probe) == 1);
     }
 
     {
@@ -4032,15 +4046,16 @@ TEST_CASE("core::b_plus_tree::a_scan_survives_an_allocation_refusal_on_a_lazy_bl
 
         REQUIRE(resource.set_limit(resource.used()));
         std::pmr::vector<uint64_t> starved;
-        REQUIRE(reloaded.scan_decending<uint64_t>(btree_t::index_t(uint64_t(0)),
-                                                  btree_t::index_t(uint64_t(items)),
-                                                  items * 2,
-                                                  &starved,
-                                                  deserialize,
-                                                  [](const auto&, const auto&) { return true; }));
+        REQUIRE_FALSE(reloaded.scan_decending<uint64_t>(btree_t::index_t(uint64_t(0)),
+                                                        btree_t::index_t(uint64_t(items)),
+                                                        items * 2,
+                                                        &starved,
+                                                        deserialize,
+                                                        [](const auto&, const auto&) { return true; }));
         REQUIRE(resource.set_limit(no_limit));
         CHECK(starved.empty());
-        CHECK(reloaded.take_load_failure() == load_failure_t::out_of_memory);
+        CHECK(reloaded.take_memory_shortfall().needed != 0);
+        CHECK(reloaded.load_failure() == load_failure_t::none);
     }
 
     remove_directory(fs, testing_directory);

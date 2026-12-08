@@ -160,7 +160,8 @@ TEST_CASE("services::index::btree_index_agent_t transaction visibility") {
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -394,7 +395,8 @@ TEST_CASE("services::index::btree_index_agent_t answers every predicate over sta
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -437,7 +439,7 @@ TEST_CASE("services::index::bitcask_index_agent_t buffers a transaction's own wr
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/100,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -569,7 +571,8 @@ TEST_CASE("services::index::btree_index_agent_t answers the null tests over NULL
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -590,7 +593,7 @@ TEST_CASE("services::index::bitcask_index_agent_t answers the null tests over NU
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/100,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -659,7 +662,8 @@ TEST_CASE("services::index::btree_index_agent_t matches no row to a NULL key in 
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -680,7 +684,7 @@ TEST_CASE("services::index::bitcask_index_agent_t matches no row to a NULL key i
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/100,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -700,7 +704,8 @@ TEST_CASE("services::index::a NULL key is indexed properly") {
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -745,7 +750,7 @@ TEST_CASE("services::index::bitcask_index_agent_t hands back the store's refusal
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/100,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -816,7 +821,7 @@ TEST_CASE("services::index::bitcask_index_agent_t reports a merge refusal in the
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/2,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 

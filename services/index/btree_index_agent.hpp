@@ -2,6 +2,7 @@
 
 #include "btree_index_disk.hpp"
 #include "btree_record_codec.hpp"
+#include "btree_txn_log.hpp"
 #include "index_agent_contract.hpp"
 
 #include <core/result_wrapper.hpp>
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <memory>
 #include <memory_resource>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -50,14 +52,15 @@ namespace services::index {
         // select_indexes (index_selection) gives lt/lte/gt/gte an index only when a non-hashed one covers the key.
         static constexpr bool supports_ordered_probe_v = true;
 
-        // This family owns no segments or txn log; on-disk directory is ${path_db}/${table_oid}/${index_oid}/.
+        // ${path_db}/${table_oid}/${index_oid}/; `commit_ids`: the commits the WAL holds
         [[nodiscard]] static core::result_wrapper_t<agent_ptr_t> create(std::pmr::memory_resource* resource,
                                                                         const path_t& path_db,
                                                                         components::catalog::oid_t table_oid,
                                                                         components::catalog::oid_t index_oid,
                                                                         uint64_t flush_threshold,
                                                                         uint64_t memory_limit,
-                                                                        log_t& log);
+                                                                        log_t& log,
+                                                                        std::pmr::set<uint64_t> commit_ids);
 
         // btree_t::load() is void and cannot fail, so the store opens directly in the initializer
         // list (no deferred open, unlike the hashed family). Public: actor_zeta::spawn placement-news the actor.
@@ -67,8 +70,12 @@ namespace services::index {
                             components::catalog::oid_t index_oid,
                             uint64_t flush_threshold,
                             uint64_t memory_limit,
-                            log_t& log);
+                            log_t& log,
+                            std::pmr::set<uint64_t> commit_ids);
         ~btree_index_agent_t();
+
+        // Replays the committed frames; run by create()
+        [[nodiscard]] core::error_t recover_log();
 
         [[nodiscard]] components::catalog::oid_t table_oid() const noexcept { return table_oid_; }
 
@@ -79,7 +86,7 @@ namespace services::index {
         stage_inserts(session_id_t session, components::table::transaction_data txn, key_batch_t values);
         unique_future<core::error_t>
         stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
-        // Either one stamps every write of txn_id with commit_id. Transaction 0's commit closes a rebuild (clear).
+        // commit_inserts journals (before the WAL marker), commit_deletes stamps (after it); txn 0 closes a rebuild
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         // Either one undoes every write of txn_id that `from` covers.
@@ -120,6 +127,12 @@ namespace services::index {
         components::catalog::oid_t table_oid_;
         // Fixed type at compile time keeps the ordered scan_range contract reachable without a runtime question.
         btree_index_disk_t store_;
+        btree_txn_log_t txn_log_;
+        // Read by recover_log() only
+        std::pmr::set<uint64_t> commit_ids_;
+        // Logged and not yet published
+        size_t logged_txns_{0};
+        bool log_written_{false};
         bool is_dropped_{false};
 
         enum class write_kind_t : uint8_t
@@ -148,6 +161,8 @@ namespace services::index {
             std::pmr::string records;
             // A clear() dropped the rows its deletes stamp; the rebuild's commit puts the stamps back.
             bool deletes_await_rebuild{false};
+            bool logged{false};
+            uint64_t commit_id{0};
         };
 
         std::pmr::unordered_map<uint64_t, txn_writes_t> txn_writes_;
@@ -165,6 +180,11 @@ namespace services::index {
         // Replaces a pending write's record in the tree and in its list; a missing record is a broken invariant.
         [[nodiscard]] core::error_t
         rewrite_(txn_writes_t& writes, const staged_write_t& write, const record_stamps_t& stamps);
+        [[nodiscard]] core::error_t log_writes_(uint64_t txn_id, const txn_writes_t& writes);
+        // Flushes and empties the log once no logged transaction is left
+        [[nodiscard]] core::error_t empty_log_if_done_();
+        // Stamps one committed frame's writes, as commit_writes_ would have; idempotent
+        [[nodiscard]] core::error_t apply_frame_(uint64_t txn_id, uint64_t commit_id, std::string_view payload);
     };
 
     // Catches a forgotten/mistyped/misordered handler here, not at the send site in manager_index.cpp.

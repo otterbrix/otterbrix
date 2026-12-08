@@ -88,6 +88,10 @@ namespace components::table {
                !use_version(transaction, delete_id, nullptr, 0);
     }
 
+    bool chunk_constant_info::fetch_undeleted(const transaction_data& transaction, int64_t) {
+        return insert_id != ABORTED_ID && !use_version(transaction, delete_id, nullptr, 0);
+    }
+
     void chunk_constant_info::commit_append(uint64_t commit_id, uint64_t start, uint64_t end) {
         assert((start == 0 && end == vector::DEFAULT_VECTOR_CAPACITY) &&
                "chunk_constant_info::commit_append does not cover whole range");
@@ -192,6 +196,11 @@ namespace components::table {
         const auto slot = static_cast<uint64_t>(row);
         return use_version(transaction, inserted[row], inserted_command_ids.get(), slot) &&
                !use_version(transaction, deleted[row], deleted_command_ids.get(), slot);
+    }
+
+    bool chunk_vector_info::fetch_undeleted(const transaction_data& transaction, int64_t row) {
+        const auto slot = static_cast<uint64_t>(row);
+        return inserted[row] != ABORTED_ID && !use_version(transaction, deleted[row], deleted_command_ids.get(), slot);
     }
 
     uint64_t chunk_vector_info::delete_rows(uint64_t transaction_id,
@@ -472,6 +481,18 @@ namespace components::table {
         }
         return info->fetch(transaction,
                            static_cast<int64_t>(local_row - vector_index * vector::DEFAULT_VECTOR_CAPACITY));
+    }
+
+    bool row_version_manager_t::fetch_undeleted(const transaction_data& transaction, uint64_t row) {
+        assert(row >= static_cast<uint64_t>(start_));
+        const uint64_t local_row = row - static_cast<uint64_t>(start_);
+        const uint64_t vector_index = local_row / vector::DEFAULT_VECTOR_CAPACITY;
+        auto* info = get_chunk_info(vector_index);
+        if (!info) {
+            return true;
+        }
+        return info->fetch_undeleted(transaction,
+                                     static_cast<int64_t>(local_row - vector_index * vector::DEFAULT_VECTOR_CAPACITY));
     }
 
     uint64_t row_version_manager_t::delete_stamp(uint64_t row) {

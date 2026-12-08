@@ -136,14 +136,7 @@ TEST_CASE("integration::cpp::create_index_backfill::backfill_after_delete_maps_c
 }
 
 TEST_CASE("integration::cpp::create_index_backfill::backfill_over_a_mid_batch_hole") {
-    // Pins WHY the backfill may hand its batch to the index by move instead of copying it. The batch's
-    // row ids are synthesized contiguously by the operator itself (fetch_ids[k] = base + k) and read
-    // back with fetch_visibility_t::RAW, which keeps tombstoned rows in the answer -- so a batch is
-    // ALWAYS one run, run_len == sz always holds, and the partial_copy leg is unreachable by
-    // construction rather than merely untested. This case punches holes in the MIDDLE of two fetch
-    // windows -- the shape that WOULD split a run if the fetch ever filtered -- and requires the
-    // partial-copy counter to stay at zero. If someone switches that fetch to a filtered visibility,
-    // this goes red and says so: the leg has become live and now needs coverage of its own.
+    // A deleted row mid-window splits the fetched batch: the partial_copy leg runs
     auto config = make_test_config(integration_fixture_path("test_create_index_backfill/mid_hole"));
     test_spaces space(config);
     auto* dispatcher = space.dispatcher();
@@ -162,9 +155,8 @@ TEST_CASE("integration::cpp::create_index_backfill::backfill_over_a_mid_batch_ho
     REQUIRE(exec(dispatcher, "CREATE INDEX idx_grp ON IdxDb.t (grp);")->is_success());
     const auto partials_after = components::operators::create_index_backfill_partial_copies();
 
-    INFO("RAW visibility keeps the deleted rows in the batch, so the ids stay contiguous and the "
-         "partial_copy leg stays unreachable -- if this fires, that leg went live and is untested");
-    REQUIRE(partials_after == partials_before);
+    INFO("each hole splits its window into two runs: without the partial_copy leg this case covers nothing");
+    REQUIRE(partials_after - partials_before == 4);
 
     // grp 0 is the even ids: 0, 2, ... 5998 -- 3000 of them, minus the two holes.
     constexpr unsigned kGrp0Alive = kRowCount / kGroups - 2;

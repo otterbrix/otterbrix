@@ -71,7 +71,8 @@ TEST_CASE("services::index::btree_index_agent_t refuses writes after its drop") 
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -171,7 +172,7 @@ TEST_CASE("services::index::bitcask_index_agent_t refuses writes after its drop"
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/100,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 

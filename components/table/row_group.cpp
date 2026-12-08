@@ -503,6 +503,14 @@ namespace components::table {
         return versions->fetch(txn, static_cast<uint64_t>(row_id));
     }
 
+    bool row_group_t::is_undeleted(const transaction_data& txn, int64_t row_id) {
+        auto* versions = version_info();
+        if (!versions) {
+            return true;
+        }
+        return versions->fetch_undeleted(txn, static_cast<uint64_t>(row_id));
+    }
+
     uint64_t row_group_t::delete_stamp(int64_t row_id) {
         auto* versions = version_info();
         if (!versions) {

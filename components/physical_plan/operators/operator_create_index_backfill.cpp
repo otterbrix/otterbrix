@@ -18,12 +18,16 @@ namespace components::operators {
     namespace {
         std::atomic<uint64_t> g_create_index_backfill_batches{0};
         std::atomic<uint64_t> g_create_index_backfill_partial_copies{0};
+        std::atomic<uint64_t> g_create_index_backfill_rows{0};
     } // namespace
     uint64_t create_index_backfill_batches() noexcept {
         return g_create_index_backfill_batches.load(std::memory_order_relaxed);
     }
     uint64_t create_index_backfill_partial_copies() noexcept {
         return g_create_index_backfill_partial_copies.load(std::memory_order_relaxed);
+    }
+    uint64_t create_index_backfill_rows() noexcept {
+        return g_create_index_backfill_rows.load(std::memory_order_relaxed);
     }
 #endif
 
@@ -104,8 +108,7 @@ namespace components::operators {
             co_return;
         };
 
-        // RAW read of every physical row at the coverage bound, deleted/uncommitted rows included —
-        // the index only needs a superset. Rows after the bound arrive via the DML mirror; no journal replay.
+        // Rows after the coverage bound arrive via the DML mirror
         if (ctx->disk_address != actor_zeta::address_t::empty_address()) {
             // Compact gate: a live cursor defers the owning agent's compact for this table (compact
             // renumbers ids stamped below); held, never advanced, across the whole read.
@@ -169,8 +172,8 @@ namespace components::operators {
                                                               table_oid_,
                                                               std::move(fetch_ids),
                                                               std::vector<size_t>{},
-                                                              components::table::transaction_data::committed(),
-                                                              components::table::fetch_visibility_t::RAW,
+                                                              ctx->txn,
+                                                              components::table::fetch_visibility_t::UNDELETED,
                                                               /*limit=*/int64_t{-1},
                                                               services::disk::k_fetch_epoch_unchecked);
                 auto fetch_result = co_await std::move(fbf);
@@ -181,6 +184,9 @@ namespace components::operators {
                 }
 #ifdef DEV_MODE
                 g_create_index_backfill_batches.fetch_add(1, std::memory_order_relaxed);
+                for (const auto& batch_chunk : fetch_result.value()) {
+                    g_create_index_backfill_rows.fetch_add(batch_chunk.size(), std::memory_order_relaxed);
+                }
 #endif
 
                 // Fed one run at a time by TRUE physical id; index-addressed so pre-existing indexes aren't re-staged.

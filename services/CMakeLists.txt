@@ -49,6 +49,7 @@ set(${PROJECT_NAME}_SOURCES
         index/btree_record_codec.cpp
         index/bitcask_index_agent.cpp
         index/btree_index_agent.cpp
+        index/btree_txn_log.cpp
         index/manager_index.cpp
         index/index_rebuild_driver.cpp
         index/index_types.cpp

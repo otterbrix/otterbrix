@@ -8,6 +8,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <components/cursor/cursor.hpp>
+#include <components/physical_plan/operators/operator_create_index_backfill.hpp>
 
 #include <sstream>
 #include <string>
@@ -37,18 +38,20 @@ namespace {
         return cursor->size();
     }
 
-    // `method`: "" for the ordered family, " USING hash" for the hashed one.
-    void prepare(otterbrix::wrapper_dispatcher_t* dispatcher, const std::string& method) {
-        REQUIRE(run(dispatcher, "CREATE SCHEMA mvcc;")->is_success());
-        REQUIRE(run(dispatcher, "CREATE TABLE mvcc.t (id bigint, v bigint);")->is_success());
-        REQUIRE(run(dispatcher, "CREATE INDEX mvcc_t_id ON mvcc.t" + method + " (id);")->is_success());
+    std::string create_index(const std::string& method) {
+        return "CREATE INDEX mvcc_t_id ON mvcc.t" + method + " (id);";
+    }
+
+    void seed_rows(otterbrix::wrapper_dispatcher_t* dispatcher) {
         std::stringstream seed;
         seed << "INSERT INTO mvcc.t (id, v) VALUES ";
         for (unsigned row = 0; row < kSeedRows; ++row) {
             seed << "(" << row << ", " << row << ")" << (row + 1 == kSeedRows ? ";" : ", ");
         }
         REQUIRE(run(dispatcher, seed.str())->is_success());
+    }
 
+    void require_index_scan(otterbrix::wrapper_dispatcher_t* dispatcher) {
         auto plan = run(dispatcher, "EXPLAIN " + by_id(1500));
         REQUIRE(plan->is_success());
         std::string text;
@@ -59,6 +62,15 @@ namespace {
         }
         INFO("every probe must read through the index:\n" << text);
         REQUIRE(text.find("Index Scan") != std::string::npos);
+    }
+
+    // `method`: "" for the ordered family, " USING hash" for the hashed one.
+    void prepare(otterbrix::wrapper_dispatcher_t* dispatcher, const std::string& method) {
+        REQUIRE(run(dispatcher, "CREATE SCHEMA mvcc;")->is_success());
+        REQUIRE(run(dispatcher, "CREATE TABLE mvcc.t (id bigint, v bigint);")->is_success());
+        REQUIRE(run(dispatcher, create_index(method))->is_success());
+        seed_rows(dispatcher);
+        require_index_scan(dispatcher);
     }
 
 } // namespace
@@ -143,5 +155,70 @@ TEST_CASE("integration::cpp::index_mvcc::vacuum") {
         REQUIRE(run(dispatcher, writer, "ROLLBACK;")->is_success());
         INFO("its pending delete is alive too: rolled back, the row must still be indexed");
         CHECK(rows_of(run(dispatcher, by_id(1600))) == 1);
+    }
+}
+
+// A reader of the new index starts after the builder: a delete the builder sees, every reader sees
+TEST_CASE("integration::cpp::index_mvcc::backfill") {
+    const std::string method = GENERATE(as<std::string>{}, "", " USING hash");
+    INFO("CREATE INDEX ..." << method);
+    auto config = test_create_config(integration_fixture_path("test_index_mvcc/backfill"));
+    test_clear_directory(config);
+    config.log.level = log_t::level::off;
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    REQUIRE(run(dispatcher, "CREATE SCHEMA mvcc;")->is_success());
+    REQUIRE(run(dispatcher, "CREATE TABLE mvcc.t (id bigint, v bigint);")->is_success());
+    seed_rows(dispatcher);
+    const std::string some_rows = "DELETE FROM mvcc.t WHERE id >= 1500 AND id < 1510;";
+    constexpr uint64_t kSomeRows = 10;
+    const auto fed_by = [&](otterbrix::session_id_t& session) {
+        const auto before = components::operators::create_index_backfill_rows();
+        REQUIRE(run(dispatcher, session, create_index(method))->is_success());
+        return components::operators::create_index_backfill_rows() - before;
+    };
+
+    SECTION("a committed delete") {
+        REQUIRE(run(dispatcher, some_rows)->is_success());
+        auto builder = otterbrix::session_id_t();
+        CHECK(fed_by(builder) == kSeedRows - kSomeRows);
+        require_index_scan(dispatcher);
+        CHECK(rows_of(run(dispatcher, by_id(1505))) == 0);
+        CHECK(rows_of(run(dispatcher, by_id(1510))) == 1);
+    }
+
+    SECTION("a rolled-back insert") {
+        auto writer = otterbrix::session_id_t();
+        REQUIRE(run(dispatcher, writer, "BEGIN;")->is_success());
+        REQUIRE(run(dispatcher, writer, "INSERT INTO mvcc.t (id, v) VALUES (5000, 5000), (5001, 5001);")->is_success());
+        REQUIRE(run(dispatcher, writer, "ROLLBACK;")->is_success());
+        auto builder = otterbrix::session_id_t();
+        CHECK(fed_by(builder) == kSeedRows);
+        require_index_scan(dispatcher);
+        CHECK(rows_of(run(dispatcher, by_id(5000))) == 0);
+    }
+
+    SECTION("the builder's own delete") {
+        auto builder = otterbrix::session_id_t();
+        REQUIRE(run(dispatcher, builder, "BEGIN;")->is_success());
+        REQUIRE(run(dispatcher, builder, some_rows)->is_success());
+        CHECK(fed_by(builder) == kSeedRows - kSomeRows);
+        CHECK(rows_of(run(dispatcher, builder, by_id(1505))) == 0);
+        CHECK(rows_of(run(dispatcher, builder, by_id(1510))) == 1);
+        REQUIRE(run(dispatcher, builder, "COMMIT;")->is_success());
+        require_index_scan(dispatcher);
+        CHECK(rows_of(run(dispatcher, by_id(1505))) == 0);
+    }
+
+    SECTION("another transaction's pending delete") {
+        auto writer = otterbrix::session_id_t();
+        REQUIRE(run(dispatcher, writer, "BEGIN;")->is_success());
+        REQUIRE(run(dispatcher, writer, some_rows)->is_success());
+        auto builder = otterbrix::session_id_t();
+        INFO("the delete may still roll back: the rows stay indexed");
+        CHECK(fed_by(builder) == kSeedRows);
+        REQUIRE(run(dispatcher, writer, "ROLLBACK;")->is_success());
+        require_index_scan(dispatcher);
+        CHECK(rows_of(run(dispatcher, by_id(1505))) == 1);
     }
 }

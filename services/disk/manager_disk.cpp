@@ -78,6 +78,7 @@ namespace services::disk {
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_prepare>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_release_prepared>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_set_not_null>,
+            actor_zeta::msg_id<manager_disk_t, &manager_disk_t::persist_txn_id_reservation>,
         };
 
         constexpr bool behavior_covers_all_implements() noexcept {
@@ -567,6 +568,10 @@ namespace services::disk {
             }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_set_not_null>: {
                 co_await actor_zeta::dispatch(this, &manager_disk_t::storage_set_not_null, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::persist_txn_id_reservation>: {
+                co_await actor_zeta::dispatch(this, &manager_disk_t::persist_txn_id_reservation, msg);
                 break;
             }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_offer>: {

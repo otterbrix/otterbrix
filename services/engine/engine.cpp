@@ -9,6 +9,7 @@
 #include <components/logical_plan/param_storage.hpp>
 #include <core/tracy/tracy.hpp>
 #include <services/disk/manager_disk.hpp>
+#include <services/disk/oid_reservation.hpp>
 #include <services/dispatcher/dispatcher.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
 #include <services/index/manager_index.hpp>
@@ -856,8 +857,14 @@ namespace services::engine {
             }
             seed.commit_frontier = reopen_frontier;
             // From every journaled record, not the committed ones: a rolled-back or interrupted transaction's id
-            // reissued here would let the new transaction's COMMIT marker commit the old records too.
+            // reissued here would let the new transaction's COMMIT marker commit the old records too. Nor below the
+            // reservation: index files can hold stamps the journal never saw.
             seed.txn_id_high_water = parts.txn_id_high_water;
+            VALUE_OR_RETURN(seed.txn_id_reserved_until,
+                            services::disk::read_txn_id_reservation(parts.resource, disk.path_db()));
+            if (seed.txn_id_reserved_until != 0 && seed.txn_id_reserved_until - 1 > seed.txn_id_high_water) {
+                seed.txn_id_high_water = seed.txn_id_reserved_until - 1;
+            }
 
             // Recovers pg_class rows tombstoned by a pre-crash DROP TABLE that never removed the .otbx.
             auto dropped_oids = disk.scan_dropped_oids_sync();

@@ -12,6 +12,7 @@ set(${PROJECT_NAME}_SOURCES
     test_index_agent_buffer.cpp
     test_index_agent_commit_retry.cpp
     test_index_agent_rollback_to.cpp
+    test_index_agent_txn_log.cpp
     test_index_registry.cpp
     test_index_delete_horizon.cpp
     test_index_catchup_delete_bucket.cpp

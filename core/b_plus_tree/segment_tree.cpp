@@ -100,6 +100,8 @@ namespace core::b_plus_tree {
         }
     }
 
+    size_t segment_tree_t::iterator::unloaded_bytes() const { return seg_tree_->unloaded_bytes_at_(metadata_); }
+
     segment_tree_t::r_iterator::r_iterator(segment_tree_t* seg_tree, segment_tree_t::block_metadata* metadata)
         : seg_tree_(seg_tree)
         , metadata_(metadata) {
@@ -138,6 +140,8 @@ namespace core::b_plus_tree {
             assert(false && "segment_tree::r_iterator: out of range");
         }
     }
+
+    size_t segment_tree_t::r_iterator::unloaded_bytes() const { return seg_tree_->unloaded_bytes_at_(metadata_); }
 
     segment_tree_t::segment_tree_t(core::pmr::budget_resource_t* resource,
                                    index_t (*func)(const item_data&),
@@ -1223,6 +1227,28 @@ namespace core::b_plus_tree {
             metadata++;
         }
         return result;
+    }
+
+    size_t segment_tree_t::unloaded_bytes(const index_t& index) const {
+        const metadata_range range = find_range_(index);
+        if (range.begin == metadata_end_) {
+            return 0;
+        }
+        // an empty range still reads the block at its begin
+        const block_metadata* last = range.begin == range.end ? range.begin + 1 : range.end;
+        size_t result = 0;
+        for (const block_metadata* metadata = range.begin; metadata != last; metadata++) {
+            result += unloaded_bytes_at_(metadata);
+        }
+        return result;
+    }
+
+    size_t segment_tree_t::unloaded_bytes_at_(const block_metadata* metadata) const noexcept {
+        assert(metadata >= metadata_begin_ && metadata < metadata_end_ &&
+               "segment_tree_t::unloaded_bytes_at_: the block is out of range");
+        const node_t& node = segments_[static_cast<size_t>(metadata - metadata_begin_)];
+        // a stand-in keeps its buffer; the reload asks for a new one
+        return !node.block || node.unreadable ? metadata->size : 0;
     }
 
     size_t segment_tree_t::evict() {

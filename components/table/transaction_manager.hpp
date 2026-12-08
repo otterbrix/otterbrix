@@ -64,6 +64,11 @@ namespace components::table {
         // Resumes txn ids above every id the journal still holds
         void seed_transaction_ids(uint64_t high_water);
 
+        // The id the next transaction gets
+        [[nodiscard]] uint64_t next_transaction_id() const noexcept {
+            return next_transaction_id_.load(std::memory_order_relaxed);
+        }
+
         std::pmr::memory_resource* resource() const noexcept { return resource_; }
 
     private:

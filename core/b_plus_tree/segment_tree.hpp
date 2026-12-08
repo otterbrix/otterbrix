@@ -181,6 +181,7 @@ namespace core::b_plus_tree {
                 load_block();
                 return block_;
             }
+            [[nodiscard]] size_t unloaded_bytes() const;
             inline const block_t& operator*() {
                 load_block();
                 return *block_;
@@ -266,6 +267,7 @@ namespace core::b_plus_tree {
                 load_block();
                 return block_;
             }
+            [[nodiscard]] size_t unloaded_bytes() const;
             inline const block_t& operator*() {
                 load_block();
                 return *block_;
@@ -415,6 +417,8 @@ namespace core::b_plus_tree {
         [[nodiscard]] bool view_keyed() const noexcept { return view_keyed_.load(std::memory_order_relaxed); }
         // What loading every block not in memory would allocate; caller holds the leaf.
         [[nodiscard]] size_t unloaded_bytes() const;
+        // The same, for the blocks a point read of `index` touches
+        [[nodiscard]] size_t unloaded_bytes(const index_t& index) const;
         // Every block a point read of `index` touches is in memory and readable: that read writes nothing.
         [[nodiscard]] bool resident(const index_t& index) const;
         // Writes and unloads every resident block; returns the bytes given back to the budget.
@@ -449,6 +453,8 @@ namespace core::b_plus_tree {
         bool append_(const index_t& index, item_data item);
         bool remove_(const index_t& index, item_data item);
         [[nodiscard]] bool range_resident_(metadata_range range) const noexcept;
+        // Bytes loading the block would allocate; 0 when resident
+        [[nodiscard]] size_t unloaded_bytes_at_(const block_metadata* metadata) const noexcept;
         // True = the read has to load and has started an operation; false = it only reads, so holders share the leaf.
         [[nodiscard]] bool begin_read_(metadata_range range) noexcept;
         // A caller taking items OUT of a block must ask BEFORE doing that, or a refusal destroys items already out.

@@ -56,6 +56,8 @@ namespace services::dispatcher {
     struct dispatcher_seed_t final {
         uint64_t commit_frontier{0};
         uint64_t txn_id_high_water{0};
+        // 0 when nothing was reserved
+        uint64_t txn_id_reserved_until{0};
         components::catalog::session_catalog_t settings{};
         bool disk_has_dropped{false};
         bool index_has_dropped{false};
@@ -325,6 +327,7 @@ namespace services::dispatcher {
 
         bool shutting_down_{false};
         bool disk_has_dropped_{false};
+        uint64_t txn_id_reserved_until_{0};
         bool index_has_dropped_{false};
         // A long-running concurrent txn can pin lowest_active, so this skips redundant re-broadcasts.
         uint64_t last_broadcast_horizon_{0};

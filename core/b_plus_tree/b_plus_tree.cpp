@@ -656,6 +656,13 @@ namespace core::b_plus_tree {
         }
         // the key stays, so the record stays in this leaf and its count of keys does not change: no split or merge
         leaf_node_t* leaf = find_leaf_node_exclusive_(index);
+        // finding the record loads the key's blocks
+        auto load_reservation = reserve_(leaf->unloaded_bytes(index), leaf);
+        if (!load_reservation) {
+            leaf->unlock_exclusive();
+            tree_mutex_.unlock();
+            return false;
+        }
         bool result = false;
         switch (leaf->update(index, old_item, new_item)) {
             case update_result_t::updated:
@@ -665,6 +672,8 @@ namespace core::b_plus_tree {
             case update_result_t::key_changed:
                 break;
             case update_result_t::no_room: {
+                // the key's blocks are in now; the estimate counts what is still out
+                load_reservation = {};
                 auto reservation = reserve_(append_estimate_(leaf, index, new_item), leaf);
                 result = reservation && leaf->relocate(index, old_item, new_item);
                 break;
@@ -1123,7 +1132,8 @@ namespace core::b_plus_tree {
     bool btree_t::contains_index(const index_t& index) {
         tree_mutex_.lock_shared();
         bool exclusive = false;
-        auto node = find_leaf_node_for_read_(index, &exclusive);
+        core::pmr::budget_resource_t::reservation_t reservation;
+        auto node = find_leaf_node_for_read_(index, &exclusive, &reservation);
         bool result = false;
         if (node) {
             result = node->contains_index(index);
@@ -1136,7 +1146,8 @@ namespace core::b_plus_tree {
     bool btree_t::contains(const index_t& index, item_data item) {
         tree_mutex_.lock_shared();
         bool exclusive = false;
-        auto node = find_leaf_node_for_read_(index, &exclusive);
+        core::pmr::budget_resource_t::reservation_t reservation;
+        auto node = find_leaf_node_for_read_(index, &exclusive, &reservation);
         bool result = false;
         if (node) {
             result = node->contains(index, item);
@@ -1149,7 +1160,8 @@ namespace core::b_plus_tree {
     size_t btree_t::item_count(const index_t& index) {
         tree_mutex_.lock_shared();
         bool exclusive = false;
-        auto node = find_leaf_node_for_read_(index, &exclusive);
+        core::pmr::budget_resource_t::reservation_t reservation;
+        auto node = find_leaf_node_for_read_(index, &exclusive, &reservation);
         size_t result = 0;
         if (node) {
             result = node->item_count(index);
@@ -1162,7 +1174,8 @@ namespace core::b_plus_tree {
     btree_t::item_data btree_t::get_item(const index_t& index, size_t position) {
         tree_mutex_.lock_shared();
         bool exclusive = false;
-        auto node = find_leaf_node_for_read_(index, &exclusive);
+        core::pmr::budget_resource_t::reservation_t reservation;
+        auto node = find_leaf_node_for_read_(index, &exclusive, &reservation);
         item_data result = {nullptr, 0};
         if (node) {
             result = node->get_item(index, position);
@@ -1175,7 +1188,8 @@ namespace core::b_plus_tree {
     void btree_t::get_items(std::vector<item_data>& result, const index_t& index) {
         tree_mutex_.lock_shared();
         bool exclusive = false;
-        auto node = find_leaf_node_for_read_(index, &exclusive);
+        core::pmr::budget_resource_t::reservation_t reservation;
+        auto node = find_leaf_node_for_read_(index, &exclusive, &reservation);
         if (node) {
             node->get_items(result, index);
             unlock_leaf_(node, exclusive);
@@ -1253,7 +1267,9 @@ namespace core::b_plus_tree {
         return static_cast<leaf_node_t*>(current_node);
     }
 
-    btree_t::leaf_node_t* btree_t::find_leaf_node_for_read_(const index_t& index, bool* exclusive) {
+    btree_t::leaf_node_t* btree_t::find_leaf_node_for_read_(const index_t& index,
+                                                            bool* exclusive,
+                                                            core::pmr::budget_resource_t::reservation_t* reservation) {
         *exclusive = false;
         leaf_node_t* leaf = find_leaf_node_(index);
         // the shared lock keeps it so: a load or an eviction needs the leaf exclusively
@@ -1263,7 +1279,13 @@ namespace core::b_plus_tree {
         leaf->unlock_shared();
         // a writer may split or merge the leaf between the two locks, so it is found again
         *exclusive = true;
-        return find_leaf_node_exclusive_(index);
+        leaf = find_leaf_node_exclusive_(index);
+        *reservation = reserve_(leaf->unloaded_bytes(index), leaf);
+        if (!*reservation) {
+            leaf->unlock_exclusive();
+            return nullptr;
+        }
+        return leaf;
     }
 
     void btree_t::unlock_leaf_(leaf_node_t* leaf, bool exclusive) {
@@ -1370,6 +1392,7 @@ namespace core::b_plus_tree {
     }
 
     void btree_t::record_shortfall_(size_t needed) noexcept {
+        std::lock_guard guard(shortfall_mutex_);
         shortfall_ = memory_shortfall_t{needed, resource_->used(), resource_->reserved(), resource_->limit()};
     }
 

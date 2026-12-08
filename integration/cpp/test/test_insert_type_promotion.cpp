@@ -517,3 +517,36 @@ TEST_CASE("integration::cpp::test_insert_type_promotion::insert_binding") {
         CHECK(insert.push(nullptr, std::move(chunk), out).contains_error());
     }
 }
+
+// INSERT ... SELECT over a backend: the validator gives the source the target column's type (an untyped
+// literal becomes TEXT) so the backend's answer conforms to it, while the binding still remembers the
+// literal's type. A column that arrives already in the target type is written, not refused: there is
+// nothing to cast. Main's strict check stays for every other type (the case above).
+TEST_CASE("integration::cpp::test_insert_type_promotion::insert_binding_accepts_the_target_type") {
+    using namespace components;
+    auto* resource = std::pmr::new_delete_resource();
+    operators::operator_insert insert(resource,
+                                      log_t{},
+                                      catalog::oid_t{16384},
+                                      table::storage_address_t{},
+                                      std::pmr::string{"t", resource},
+                                      std::pmr::vector<catalog::oid_t>{resource},
+                                      std::pmr::vector<operators::projected_column_t>{resource});
+    logical_plan::insert_column_bindings_t bindings(resource);
+    bindings.push_back(
+        logical_plan::insert_column_binding_t{.target_index = 0,
+                                              .target_name = std::pmr::string{"k", resource},
+                                              .target_type = types::complex_logical_type{types::logical_type::TEXT},
+                                              .source_type =
+                                                  types::complex_logical_type{types::logical_type::STRING_LITERAL},
+                                              .cast = {}});
+    insert.set_column_bindings(std::move(bindings));
+
+    std::pmr::vector<types::complex_logical_type> schema(resource);
+    schema.emplace_back(types::logical_type::TEXT);
+    vector::data_chunk_t chunk(resource, schema, 1);
+    chunk.set_cardinality(1);
+    chunk.data[0].set_value(0, std::string_view{"x"});
+    operators::chunks_vector_t out(resource);
+    CHECK_FALSE(insert.push(nullptr, std::move(chunk), out).contains_error());
+}

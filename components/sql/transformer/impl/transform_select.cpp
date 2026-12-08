@@ -814,7 +814,6 @@ namespace components::sql::transform {
         logical_plan::node_window_ptr window_node;
         std::string window_output;
         std::string window_alias;
-        bool window_with_aggregate = false;
         {
             for (auto target : node.targetList->lst) {
                 auto res = pg_ptr_cast<ResTarget>(target.data);
@@ -907,18 +906,7 @@ namespace components::sql::transform {
                             break;
                         }
                         RETURN_IF_ERROR(refuse_dropped_call_decorations(resource_, *func));
-                        if (func->agg_star || func->agg_distinct) {
-                            window_with_aggregate = true;
-                        }
                         VALUE_OR_RETURN(auto called, called_function(resource_, func->funcname));
-                        static const std::unordered_set<std::string> aggregate_names{
-                            "count", "sum", "avg", "min", "max", "every", "bool_and", "bool_or",
-                            "string_agg", "array_agg", "stddev", "stddev_pop", "stddev_samp",
-                            "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
-                            "percentile_cont", "percentile_disc", "mode"};
-                        if (aggregate_names.count(called.function.t) != 0) {
-                            window_with_aggregate = true;
-                        }
                         std::pmr::vector<param_storage> args{resource_};
                         args.reserve(func->args->lst.size());
                         for (const auto& arg : func->args->lst) {
@@ -1375,11 +1363,6 @@ namespace components::sql::transform {
                         core::error_code_t::unimplemented_yet,
                         std::pmr::string{"SELECT * with a window function is not supported yet", resource_});
                 }
-            }
-            if (window_with_aggregate) {
-                return core::error_t(
-                    core::error_code_t::unimplemented_yet,
-                    std::pmr::string{"window functions with aggregate functions are not supported yet", resource_});
             }
             if ((node.groupClause && !node.groupClause->lst.empty()) || node.havingClause ||
                 (node.distinctClause && !node.distinctClause->lst.empty())) {

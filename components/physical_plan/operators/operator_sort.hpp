@@ -41,6 +41,9 @@ namespace components::operators {
         void set_expected_output_count(size_t n) { expected_output_count_ = n; }
         void set_cap(logical_plan::row_cap_t cap) { cap_ = cap; }
         void set_keep_computed_keys(bool keep) { keep_computed_keys_ = keep; }
+        // Equal keys keep input order. The window relies on it for row_number, where the
+        // former per-row position key made every row distinct; a plain ORDER BY does not.
+        void set_stable(bool stable) { stable_ = stable; }
 
         // --- Push-based streaming pipeline (STEP 3 / phase C) ---
         // A sort is a blocking SINK: it must see the whole input before it can
@@ -70,6 +73,7 @@ namespace components::operators {
         std::unique_ptr<execution_dag::execution_dag_t> computed_graph_;
         size_t expected_output_count_{0};
         bool keep_computed_keys_{false};
+        bool stable_{false};
         logical_plan::row_cap_t cap_;
         chunks_vector_t buffered_input_{resource_};
 

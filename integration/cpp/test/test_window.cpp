@@ -30,6 +30,14 @@ namespace {
         return out;
     }
 
+    // result_wrapper_t::value() asserts (in builds without NDEBUG) that the error was checked
+    // first, so never call it on a bare get().
+    inline int64_t cell(const components::cursor::cursor_t_ptr& c, uint64_t column, uint64_t row) {
+        auto value = c->template get<int64_t>(column, row);
+        REQUIRE_FALSE(value.has_error());
+        return value.value();
+    }
+
     template<typename D>
     L text_col(D* d, const std::string& sql, uint64_t column = 0) {
         auto c = exec(d, sql);
@@ -104,9 +112,9 @@ TEST_CASE("integration::cpp::window::alias_and_duplicate_columns") {
     REQUIRE(duplicate);
     REQUIRE(duplicate->is_success());
     REQUIRE(duplicate->column_count() == 3);
-    CHECK(duplicate->get<int64_t>(0, 0).value() == 1);
-    CHECK(duplicate->get<int64_t>(1, 0).value() == 7);
-    CHECK(duplicate->get<int64_t>(2, 0).value() == 1);
+    CHECK(cell(duplicate, 0, 0) == 1);
+    CHECK(cell(duplicate, 1, 0) == 7);
+    CHECK(cell(duplicate, 2, 0) == 1);
 }
 
 TEST_CASE("integration::cpp::window::internal_name_does_not_collide") {
@@ -121,8 +129,8 @@ TEST_CASE("integration::cpp::window::internal_name_does_not_collide") {
     REQUIRE(c);
     REQUIRE(c->is_success());
     REQUIRE(c->column_count() == 3);
-    CHECK(c->get<int64_t>(1, 0).value() == 10);
-    CHECK(c->get<int64_t>(2, 1).value() == 2);
+    CHECK(cell(c, 1, 0) == 10);
+    CHECK(cell(c, 2, 1) == 2);
 }
 
 TEST_CASE("integration::cpp::window::empty_and_order_keys") {
@@ -150,6 +158,29 @@ TEST_CASE("integration::cpp::window::nullif_in_select_and_having") {
     CHECK(col(d, "SELECT nullif(id, 1) FROM m.t ORDER BY id;") == L{"NULL", "2", "3"});
     CHECK(text_col(d, "SELECT nullif('', '') FROM m.t LIMIT 1;") == L{"NULL"});
     CHECK(col(d, "SELECT g FROM m.t GROUP BY g HAVING nullif(sum(id), 0) > 0 ORDER BY g;") == L{"1", "2"});
+}
+
+TEST_CASE("integration::cpp::window::row_number_keeps_input_order_across_chunks") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("window/stable_chunks"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    seed(d);
+    REQUIRE(ok(d, "CREATE TABLE m.big (id BIGINT, g BIGINT);"));
+    REQUIRE(ok(d,
+               "INSERT INTO m.big (id, g) "
+               "SELECT i, 1 FROM generate_series(1, 2500) AS s(i);"));
+    // Every row ties on the window's only key, so row_number must keep the input order of
+    // the sorted stream, including where one source chunk ends and the next begins.
+    // SQL leaves the order of peers undefined; this pins otterbrix's own guarantee (stable sort
+    // over an in-order scan). A parallel or reordering scan must revisit this test.
+    auto c = exec(d, "SELECT id, row_number() OVER (ORDER BY g) AS rn FROM m.big ORDER BY id;");
+    REQUIRE(c);
+    REQUIRE(c->is_success());
+    REQUIRE(c->size() == 2500);
+    for (uint64_t row = 0; row < c->size(); ++row) {
+        CHECK(cell(c, 0, row) == static_cast<int64_t>(row + 1));
+        CHECK(cell(c, 1, row) == static_cast<int64_t>(row + 1));
+    }
 }
 
 TEST_CASE("integration::cpp::window::refusals") {

@@ -295,6 +295,21 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
     auto cell = null->get<bool>(0, 0);
     REQUIRE_FALSE(cell.has_error());
     CHECK(cell.value());
+
+    // No expression text is stored, so every input answers NULL; a TEXT expression is not
+    // passed through, because the engine cannot claim it is the deparsed catalog value.
+    auto text = exec(d, "SELECT pg_get_expr('now()'::text, 1);");
+    REQUIRE(text);
+    REQUIRE(text->is_success());
+    auto deparsed = text->is_null(0, 0);
+    REQUIRE_FALSE(deparsed.has_error());
+    CHECK(deparsed.value());
+    auto text_null = exec(d, "SELECT pg_get_expr(NULL::text, 1);");
+    REQUIRE(text_null);
+    REQUIRE(text_null->is_success());
+    auto text_null_cell = text_null->is_null(0, 0);
+    REQUIRE_FALSE(text_null_cell.has_error());
+    CHECK(text_null_cell.value());
 }
 
 TEST_CASE("integration::cpp::constant_aggregates::current_schemas_first") {

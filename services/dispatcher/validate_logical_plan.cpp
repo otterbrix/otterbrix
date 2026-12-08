@@ -1945,6 +1945,93 @@ namespace services::dispatcher {
         return core::error_t::no_error();
     }
 
+    // Whether any kernel registered under the call's name reduces. This is the catalog's
+    // answer, not a hardcoded name list: the transformer cannot know which functions exist.
+    class aggregate_probe_t final : public components::compute::function_visitor_with_result<bool> {
+    public:
+        aggregate_probe_t()
+            : function_visitor_with_result(false) {}
+        void visit(const components::compute::vector_function&) override {}
+        void visit(const components::compute::aggregate_function&) override { result = true; }
+        void visit(const components::compute::expand_function&) override {}
+    };
+
+    [[nodiscard]] static bool function_call_reduces(const function_expression_t& call,
+                                                    const components::compute::function_registry_t& registry) {
+        for (const auto uid : registry.find_functions(call.name())) {
+            const auto* function = registry.get_function(uid);
+            if (function == nullptr) {
+                continue;
+            }
+            aggregate_probe_t probe;
+            function->accept_visitor(probe);
+            if (probe.result) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] static bool expression_calls_aggregate(const expression_ptr& expression,
+                                                         const components::compute::function_registry_t& registry);
+
+    [[nodiscard]] static bool param_calls_aggregate(const param_storage& param,
+                                                    const components::compute::function_registry_t& registry) {
+        const auto* nested = std::get_if<expression_ptr>(&param);
+        return nested != nullptr && expression_calls_aggregate(*nested, registry);
+    }
+
+    [[nodiscard]] static bool expression_calls_aggregate(const expression_ptr& expression,
+                                                         const components::compute::function_registry_t& registry) {
+        if (!expression) {
+            return false;
+        }
+        switch (expression->group()) {
+            case expression_group::aggregate:
+                return true;
+            case expression_group::function: {
+                const auto* call = static_cast<const function_expression_t*>(expression.get());
+                if (function_call_reduces(*call, registry)) {
+                    return true;
+                }
+                for (const auto& argument : call->args()) {
+                    if (param_calls_aggregate(argument, registry)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case expression_group::scalar: {
+                const auto* scalar = static_cast<const scalar_expression_t*>(expression.get());
+                for (const auto& param : scalar->params()) {
+                    if (param_calls_aggregate(param, registry)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case expression_group::compare: {
+                const auto* comparison = static_cast<const compare_expression_t*>(expression.get());
+                for (const auto& child : comparison->children()) {
+                    if (expression_calls_aggregate(child, registry)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case expression_group::cast: {
+                const auto* cast = static_cast<const cast_expression_t*>(expression.get());
+                return param_calls_aggregate(cast->child(), registry);
+            }
+            case expression_group::sort: {
+                const auto* sort = static_cast<const sort_expression_t*>(expression.get());
+                return param_calls_aggregate(sort->operand(), registry);
+            }
+            default:
+                return false;
+        }
+    }
+
     [[nodiscard]] static core::result_wrapper_t<named_schema>
     validate_schema_impl(const validation::validation_context_t& context,
                          node_t* node,
@@ -1966,6 +2053,7 @@ namespace services::dispatcher {
                 node_select_t* node_select = nullptr;
                 node_having_t* node_having = nullptr;
                 node_t* node_data = nullptr;
+                bool has_window = false;
                 std::string window_output_name;
 
                 named_schema table_schema(resource);
@@ -1995,9 +2083,24 @@ namespace services::dispatcher {
                         default:
                             node_data = child.get();
                             if (child->type() == node_type::window_t) {
+                                has_window = true;
                                 window_output_name = child->result_alias();
                             }
                             break;
+                    }
+                }
+
+                // A window is numbered over its input; a reduction in the same SELECT would have
+                // to happen above it, which row_number cannot number. The registry says which
+                // calls reduce, so neither the transformer nor this file carries a name list.
+                if (has_window && node_select != nullptr) {
+                    for (const auto& expression : node_select->expressions()) {
+                        if (expression_calls_aggregate(expression, context.function_registry)) {
+                            return core::error_t(
+                                core::error_code_t::unimplemented_yet,
+                                std::pmr::string{"window functions with aggregate functions are not supported yet",
+                                                 resource});
+                        }
                     }
                 }
 
@@ -3969,11 +4072,16 @@ namespace services::dispatcher {
                         return core::error_t(core::error_code_t::unimplemented_yet,
                                              std::pmr::string{"a window PARTITION BY key must be a column", resource});
                     }
-                    const auto* scalar = static_cast<const scalar_expression_t*>(expression.get());
+                    auto* scalar = static_cast<scalar_expression_t*>(expression.get());
                     if (scalar->params().size() != 1 || !is_key(scalar->params().front())) {
                         return core::error_t(
                             core::error_code_t::unimplemented_yet,
                             std::pmr::string{"computed PARTITION BY keys are not supported yet: use a column", resource});
+                    }
+                    auto& key = as_key(scalar->params().front());
+                    if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
+                        paths.has_error()) {
+                        return paths.convert_error<named_schema>();
                     }
                 }
                 for (auto& expression : window->order_by()) {

@@ -2328,7 +2328,10 @@ namespace {
         return core::error_t::no_error();
     }
 
-    core::error_t vector_null_text(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+    // pg_get_expr deparses a stored expression tree. The engine keeps no such tree and no
+    // expression text: the catalogs PostgreSQL would deparse here (pg_attrdef, a partial
+    // index's indpred) have nothing to answer with, so the answer is NULL for every row.
+    core::error_t vector_pg_get_expr(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
         for (uint64_t row = 0; row < inputs.size(); ++row) {
             output.set_null(row, true);
         }
@@ -2376,7 +2379,11 @@ namespace {
     }
 
     core::pmr::polymorphic_unique_ptr<vector_function> make_pg_get_expr_func(std::pmr::memory_resource* resource) {
-        function_doc doc{resource, "pg_get_expr", "pg_get_expr(expr, relid) -> text; NULL in this engine", {"expr", "relid"}, false};
+        function_doc doc{resource,
+                         "pg_get_expr",
+                         "pg_get_expr(expr, relid) -> text; NULL: the engine stores no expression text",
+                         {"expr", "relid"},
+                         false};
         auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
                                                                       "pg_get_expr",
                                                                       arity::binary(),
@@ -2386,7 +2393,7 @@ namespace {
         kernel_signature_t sig(function_type_t::vector,
                                {parameter_type::variable(1), parameter_type::variable(2)},
                                {output_type::fixed(logical_type::TEXT)});
-        vector_kernel k(std::move(sig), vector_null_text);
+        vector_kernel k(std::move(sig), vector_pg_get_expr);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
         assert(!added.contains_error() && "pg_get_expr kernel must fit the declared slots and arity");
         return fn;

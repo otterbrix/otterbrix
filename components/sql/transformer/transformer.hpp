@@ -254,6 +254,11 @@ namespace components::sql::transform {
         core::result_wrapper_t<expressions::expression_ptr>
         transform_a_expr_func(FuncCall* node, const name_collection_t& names, logical_plan::execution_plan_t* plan);
 
+        // `(current_schemas(boolean))[1]`: the only subscript this engine can answer without array support.
+        // Returns null for any other indirection; refuses every other current_schemas subscript explicitly.
+        core::result_wrapper_t<expressions::expression_ptr>
+        lower_current_schemas_first(A_Indirection* node, logical_plan::execution_plan_t* plan);
+
         // Lower an aggregate FILTER (WHERE p) clause by wrapping each aggregate argument in a CASE:
         //   agg(x)   FILTER (WHERE p)  ->  agg(CASE WHEN p THEN x END)
         //   count(*) FILTER (WHERE p)  ->  count(CASE WHEN p THEN 1 END)

@@ -29,6 +29,20 @@
 namespace components::planner::optimizer {
 
     namespace {
+        bool contains_window(const logical_plan::node_t& node) {
+            if (node.type() == logical_plan::node_type::window_t) {
+                return true;
+            }
+            for (const auto& child : node.children()) {
+                if (child && contains_window(*child)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    } // namespace
+
+    namespace {
 
         using namespace components::expressions;
         using namespace components::logical_plan;
@@ -705,6 +719,9 @@ namespace components::planner::optimizer {
             }
 
             auto source = agg->children()[0];
+            if (contains_window(*source)) {
+                return node;
+            }
 
             if (source->type() == node_type::aggregate_t && !group_child && !sort_child) {
                 auto* source_agg = static_cast<node_aggregate_t*>(source.get());
@@ -1075,6 +1092,9 @@ namespace components::planner::optimizer {
                 return node;
             }
             auto* body = static_cast<node_aggregate_t*>(source.get());
+            if (contains_window(*body)) {
+                return node;
+            }
 
             // LIMIT, GROUP BY, HAVING and DISTINCT are hard stops; a bare SORT is fine (row-preserving).
             node_ptr body_select = nullptr;

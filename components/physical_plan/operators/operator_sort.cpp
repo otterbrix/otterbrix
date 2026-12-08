@@ -67,7 +67,11 @@ namespace components::operators {
         OTB_ZONE_N("op::sort::finalize");
         // Upstream is drained; run the Phase 1 / Phase 2 logic over the accumulated
         // buffer, writing into the pipeline sink `out`.
-        return sort_merge(ctx, buffered_input_, out);
+        auto error = sort_merge(ctx, buffered_input_, out);
+        // The sorted output holds its own copy of every row; release the input before the
+        // operator above runs its finalize (a window numbers the same rows next).
+        buffered_input_.clear();
+        return error;
     }
 
     core::error_t operator_sort_t::sort_merge(pipeline::context_t* pipeline_context,
@@ -140,7 +144,11 @@ namespace components::operators {
             std::vector<uint32_t> idx(chunk.size());
             std::iota(idx.begin(), idx.end(), uint32_t{0});
             sorter_.set_chunk(chunk);
-            std::sort(idx.begin(), idx.end(), std::ref(sorter_));
+            if (stable_) {
+                std::stable_sort(idx.begin(), idx.end(), std::ref(sorter_));
+            } else {
+                std::sort(idx.begin(), idx.end(), std::ref(sorter_));
+            }
             sorted_indices.emplace_back(std::move(idx));
         }
 

@@ -40,6 +40,7 @@ namespace components::catalog {
 
     // main's information_schema views
     inline constexpr oid_t FIRST_INFORMATION_SCHEMA_OID{12001};
+    inline constexpr oid_t FIRST_PG_CATALOG_VIEW_OID{14000};
 
     // Well-known OIDs — built-in objects assigned at bootstrap.
     namespace well_known_oid {
@@ -48,6 +49,9 @@ namespace components::catalog {
         // databases get OIDs from oid_generator (>= FIRST_USER_OID) via ddl_create_database.
         inline constexpr oid_t main_database{5};
         inline constexpr const char* main_database_name = "main";
+        // The one role: current_user, and the owner pg_tables / pg_views / pg_matviews report. Otterbrix has no roles,
+        // so every privilege check answers true (PostgreSQL's bootstrap superuser is "postgres").
+        inline constexpr const char* default_role_name = "otterbrix";
 
         // Namespaces (pg_namespace.oid). PostgreSQL assigns information_schema at initdb, from 12000 up.
         inline constexpr oid_t pg_catalog_namespace{11};

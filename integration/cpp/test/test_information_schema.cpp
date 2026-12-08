@@ -1,6 +1,8 @@
 #include "session_sql_fixture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <components/catalog/information_schema.hpp>
+#include <components/catalog/oid_batch.hpp>
 #include <components/catalog/system_table_schemas.hpp>
 
 #include <string>
@@ -20,7 +22,13 @@ namespace {
 TEST_CASE("integration::cpp::information_schema::views_are_in_pg_class") {
     session_sql::fixture_t db("test_information_schema/pg_class");
     const otterbrix::session_id_t session;
-    CHECK(db.strings(session, views_of_main) == strings{"columns", "schemata"});
+    CHECK(db.strings(session, views_of_main) == strings{"columns", "schemata", "tables"});
+    // Main's views take FIRST_INFORMATION_SCHEMA_OID + their position: a new view is appended, so the
+    // views an existing catalog already holds keep their OIDs.
+    CHECK(db.ints(session,
+                  "SELECT CAST(c.oid AS bigint) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = "
+                  "c.relnamespace WHERE n.nspname = 'information_schema' AND n.nspdatabase = 5 AND c.relkind = 'v' "
+                  "ORDER BY c.oid;") == ints{12001, 12012, 12060});
     CHECK(db.strings(session,
                      "SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = "
                      "a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspdatabase = 5 AND "
@@ -91,7 +99,55 @@ TEST_CASE("integration::cpp::information_schema::go_with_a_rolled_back_database"
     db.ok(session, "ROLLBACK;");
     CHECK(db.ints(session,
                   "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = "
-                  "c.relnamespace WHERE n.nspname = 'information_schema';") == ints{2});
+                  "c.relnamespace WHERE n.nspname = 'information_schema';") == ints{3});
+}
+
+TEST_CASE("integration::cpp::information_schema::build_information_schema_writes_refuses_a_short_include") {
+    core::pmr::otterbrix_resource resource;
+    components::catalog::oid_batch_t batch;
+    batch.oids.assign(components::catalog::information_schema_oid_demand(), components::catalog::INVALID_OID);
+    auto writes = components::catalog::build_information_schema_writes(&resource,
+                                                                       "main",
+                                                                       components::catalog::well_known_oid::main_database,
+                                                                       components::catalog::well_known_oid::information_schema_namespace,
+                                                                       batch,
+                                                                       std::vector<bool>{});
+    REQUIRE(writes.has_error());
+    CHECK(writes.error().type == core::error_code_t::invalid_parameter);
+}
+
+TEST_CASE("integration::cpp::information_schema::tables_lists_tables_and_views") {
+    session_sql::fixture_t db("test_information_schema/tables");
+    const otterbrix::session_id_t session;
+    db.ok(session, "CREATE SCHEMA s;");
+    db.ok(session, "CREATE TABLE s.items (id bigint, name text);");
+    db.ok(session, "CREATE VIEW s.items_v AS SELECT id FROM s.items;");
+    const std::string of_s = " FROM information_schema.tables WHERE table_schema = 's' ORDER BY table_name;";
+    CHECK(db.strings(session, "SELECT table_name" + of_s) == strings{"items", "items_v"});
+    CHECK(db.strings(session, "SELECT table_type" + of_s) == strings{"BASE TABLE", "VIEW"});
+    CHECK(db.strings(session, "SELECT is_insertable_into" + of_s) == strings{"YES", "NO"});
+    CHECK(db.strings(session, "SELECT table_catalog" + of_s) == strings{"main", "main"});
+    // Tables joined with their columns, as a catalog browser lists them.
+    CHECK(db.strings(session,
+                     "SELECT c.column_name FROM information_schema.tables t JOIN information_schema.columns c ON "
+                     "c.table_schema = t.table_schema AND c.table_name = t.table_name WHERE t.table_schema = 's' AND "
+                     "t.table_type = 'BASE TABLE' ORDER BY c.ordinal_position;") == strings{"id", "name"});
+    // A database's own view lists its own tables.
+    db.ok(session, "CREATE DATABASE d2;");
+    db.ok(session, "CREATE TABLE d2.public.in_d2 (b bigint);");
+    CHECK(db.strings(session, "SELECT table_name FROM d2.information_schema.tables WHERE table_schema = 'public';") ==
+          strings{"in_d2"});
+    CHECK(db.strings(session, "SELECT table_name FROM information_schema.tables WHERE table_name = 'in_d2';") ==
+          strings{});
+    // A computed table accepts INSERT and its dynamic columns are listed.
+    db.ok(session, "CREATE TABLE s.docs ();");
+    db.ok(session, "INSERT INTO s.docs (id, name) VALUES (1, 'x');");
+    CHECK(db.strings(session, "SELECT table_type FROM information_schema.tables WHERE table_schema = 's' AND "
+                              "table_name = 'docs';") == strings{"BASE TABLE"});
+    CHECK(db.strings(session, "SELECT is_insertable_into FROM information_schema.tables WHERE table_schema = 's' AND "
+                              "table_name = 'docs';") == strings{"YES"});
+    // Its dynamic columns live in pg_computed_column, not pg_attribute: `columns` lists none of them yet
+    // (review F5 reports the empty list; reading pg_computed_column there is a separate change).
 }
 
 TEST_CASE("integration::cpp::information_schema::survive_a_restart") {
@@ -101,7 +157,7 @@ TEST_CASE("integration::cpp::information_schema::survive_a_restart") {
     const std::string views = "SELECT CAST(c.oid AS text) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON "
                               "n.oid = c.relnamespace WHERE n.nspname = 'information_schema' ORDER BY c.oid;";
     const auto before = db.strings(session, views);
-    REQUIRE(before.size() == 4);
+    REQUIRE(before.size() == 6);
     db.restart();
     CHECK(db.strings(session, views) == before);
     CHECK(db.strings(session, "SELECT schema_name FROM d2.information_schema.schemata WHERE schema_name = 'public';") ==
@@ -116,7 +172,7 @@ TEST_CASE("integration::cpp::information_schema::declared_types_are_the_bodies")
     db.ok(session, "CREATE TABLE s.t (a bigint);");
     db.ok(session, "CREATE DATABASE d2;");
     for (const std::string database : {"main", "d2"}) {
-        for (const std::string view : {"schemata", "columns"}) {
+        for (const std::string view : {"schemata", "columns", "tables"}) {
             INFO(database << ".information_schema." << view);
             auto rows = db.ok(session, "SELECT * FROM " + database + ".information_schema." + view + ";");
             REQUIRE(rows->size() > 0);

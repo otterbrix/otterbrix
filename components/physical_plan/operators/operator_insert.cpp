@@ -104,6 +104,13 @@ namespace components::operators {
             const uint64_t bound = std::min<uint64_t>(input.column_count(), column_bindings_.size());
             for (uint64_t i = 0; i < bound; ++i) {
                 const auto& binding = column_bindings_[i];
+                // A source retyped to its target (INSERT ... SELECT over a backend: the validator gives the
+                // source the target column's type so the backend's answer conforms to it) arrives already
+                // cast; there is nothing left to convert.
+                if (input.data[i].type() == binding.target_type) {
+                    input.data[i].set_type_alias(std::string(binding.target_name));
+                    continue;
+                }
                 // The cast reads the bits of the type it was resolved from; another type would be reinterpreted.
                 if (input.data[i].type() != binding.source_type) {
                     return core::error_t(

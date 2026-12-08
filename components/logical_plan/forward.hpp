@@ -83,6 +83,8 @@ namespace components::logical_plan {
         prepare_t,
         execute_t,
         deallocate_t,
+        // A blocking window over its single child, before projection/ORDER BY: see node_window.hpp.
+        window_t,
         // A block a backend took (storage_offer), placed after optimize: see node_remote.hpp.
         remote_t,
         // DECLARE / FETCH and MOVE / CLOSE of a cursor: see node_cursor.hpp.

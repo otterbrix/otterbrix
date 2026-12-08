@@ -496,6 +496,25 @@ namespace components::catalog {
         return make_pg_class_row(resource, view_oid, name, namespace_oid, relkind, reltype);
     }
 
+    catalog_write_t build_view_rewrite_row(std::pmr::memory_resource* resource,
+                                           oid_t rule_oid,
+                                           const std::string& name,
+                                           oid_t view_oid,
+                                           char relkind,
+                                           const std::string& body_sql) {
+        const auto& def = system_table(pg_rewrite_oid);
+        const std::string relkind_str(1, relkind);
+        return make_write(pg_rewrite_oid,
+                          make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c,
+                                                                     std::pmr::memory_resource* r) {
+                              set_oid(c, 0, 0, rule_oid);
+                              set_str(c, 1, 0, name, r);
+                              set_oid(c, 2, 0, view_oid);
+                              set_str(c, 3, 0, relkind_str, r);
+                              set_str(c, 4, 0, body_sql, r);
+                          }));
+    }
+
     std::vector<catalog_write_t> build_view_body_writes(std::pmr::memory_resource* resource,
                                                         oid_t view_oid,
                                                         std::span<table::column_definition_t> columns,

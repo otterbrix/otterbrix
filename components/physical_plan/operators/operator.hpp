@@ -39,6 +39,7 @@ namespace components::operators {
         remove,
         update,
         sort,
+        window,
         select,
         // Whole-row dedup layered outermost (under limit); rendered "Unique", not "Filter".
         distinct,

@@ -117,7 +117,24 @@ namespace components::catalog {
                    "= a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t "
                    "ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace JOIN "
                    "pg_catalog.pg_database d ON d.oid = n.nspdatabase WHERE a.attnum > 0 AND a.attisdropped = false "
-                   "AND c.relkind IN ('r', 'v', 'm', 'f', 'p') AND " +
+                   "AND c.relkind IN ('r', 'g', 'v', 'm', 'f', 'p') AND " +
+                   shown.objects;
+        }
+
+        // PostgreSQL 18's tables view over the same rows: a table (relkind r, and otterbrix's computed g) is
+        // BASE TABLE, a view VIEW; a materialized view is not listed, as PostgreSQL lists none (pg_matviews
+        // names them). A table (r) and a computed table (g) take INSERT; a view does not.
+        std::string tables_body(const shown_t& shown) {
+            return "SELECT CAST(" + shown.catalog +
+                   " AS text) AS table_catalog, CAST(n.nspname AS text) AS table_schema, CAST(c.relname AS text) AS "
+                   "table_name, CAST(CASE WHEN c.relkind = 'v' THEN 'VIEW' ELSE 'BASE TABLE' END AS text) AS "
+                   "table_type, CAST(NULL AS text) AS self_referencing_column_name, CAST(NULL AS text) AS "
+                   "reference_generation, CAST(NULL AS text) AS user_defined_type_catalog, CAST(NULL AS text) AS "
+                   "user_defined_type_schema, CAST(NULL AS text) AS user_defined_type_name, CAST(CASE WHEN "
+                   "c.relkind IN ('r', 'g') THEN 'YES' ELSE 'NO' END AS text) AS is_insertable_into, CAST('NO' AS text) AS "
+                   "is_typed, CAST(NULL AS text) AS commit_action FROM pg_catalog.pg_class c JOIN "
+                   "pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_database d ON d.oid = "
+                   "n.nspdatabase WHERE c.relkind IN ('r', 'g', 'v') AND " +
                    shown.objects;
         }
 
@@ -184,6 +201,81 @@ namespace components::catalog {
                   well_known_oid::pg_type_table,
                   well_known_oid::pg_database_table},
                  &columns_body},
+                {"tables",
+                 {{"table_catalog", logical_type::TEXT},
+                  {"table_schema", logical_type::TEXT},
+                  {"table_name", logical_type::TEXT},
+                  {"table_type", logical_type::TEXT},
+                  {"self_referencing_column_name", logical_type::TEXT},
+                  {"reference_generation", logical_type::TEXT},
+                  {"user_defined_type_catalog", logical_type::TEXT},
+                  {"user_defined_type_schema", logical_type::TEXT},
+                  {"user_defined_type_name", logical_type::TEXT},
+                  {"is_insertable_into", logical_type::TEXT},
+                  {"is_typed", logical_type::TEXT},
+                  {"commit_action", logical_type::TEXT}},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table, well_known_oid::pg_database_table},
+                 &tables_body},
+            };
+            return views;
+        }
+
+        std::string pg_tables_body(const shown_t&) {
+            return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS tablename, "
+                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(false AS boolean) "
+                   "AS hasindexes, CAST(false AS boolean) AS hasrules, CAST(false AS boolean) AS hastriggers, "
+                   "CAST(false AS boolean) AS rowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                   "ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname NOT LIKE 'pg_%' AND "
+                   "n.nspname <> 'information_schema'";
+        }
+
+        std::string pg_views_body(const shown_t&) {
+            return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS viewname, "
+                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS viewowner, CAST(NULL AS text) AS definition FROM "
+                   "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
+                   "c.relkind = 'v' AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
+        }
+
+        std::string pg_matviews_body(const shown_t&) {
+            return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS matviewname, "
+                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(false AS "
+                   "boolean) AS hasindexes, CAST(false AS boolean) AS ispopulated, CAST(NULL AS text) AS definition "
+                   "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE false";
+        }
+
+        const std::vector<system_view_t>& pg_catalog_system_views() {
+            static const std::vector<system_view_t> views{
+                {"pg_tables",
+                 {{"schemaname", logical_type::TEXT},
+                  {"tablename", logical_type::TEXT},
+                  {"tableowner", logical_type::TEXT},
+                  {"tablespace", logical_type::TEXT},
+                  {"hasindexes", logical_type::BOOLEAN},
+                  {"hasrules", logical_type::BOOLEAN},
+                  {"hastriggers", logical_type::BOOLEAN},
+                  {"rowsecurity", logical_type::BOOLEAN}},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
+                 &pg_tables_body},
+                {"pg_views",
+                 {{"schemaname", logical_type::TEXT},
+                  {"viewname", logical_type::TEXT},
+                  {"viewowner", logical_type::TEXT},
+                  {"definition", logical_type::TEXT}},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
+                 &pg_views_body},
+                {"pg_matviews",
+                 {{"schemaname", logical_type::TEXT},
+                  {"matviewname", logical_type::TEXT},
+                  {"matviewowner", logical_type::TEXT},
+                  {"tablespace", logical_type::TEXT},
+                  {"hasindexes", logical_type::BOOLEAN},
+                  {"ispopulated", logical_type::BOOLEAN},
+                  {"definition", logical_type::TEXT}},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
+                 &pg_matviews_body},
             };
             return views;
         }
@@ -201,14 +293,70 @@ namespace components::catalog {
         return demand;
     }
 
+    std::vector<information_schema_view_t> information_schema_views() {
+        std::vector<information_schema_view_t> views;
+        std::size_t offset = 0;
+        for (const auto& view : system_views()) {
+            views.push_back({view.name, offset});
+            offset += oids_per_view + view.columns.size();
+        }
+        return views;
+    }
+
+    std::string information_schema_view_body(const std::string& database,
+                                             oid_t database_oid,
+                                             std::string_view view_name) {
+        const auto shown = shown_by(database, database_oid);
+        for (const auto& view : system_views()) {
+            if (view.name == view_name) {
+                return view.body(shown);
+            }
+        }
+        return {};
+    }
+
     std::vector<catalog_write_t> build_information_schema_writes(std::pmr::memory_resource* resource,
                                                                  const std::string& database,
                                                                  oid_t database_oid,
                                                                  oid_t namespace_oid,
                                                                  oid_batch_t& oid_batch) {
+        auto writes = build_information_schema_writes(resource,
+                                                      database,
+                                                      database_oid,
+                                                      namespace_oid,
+                                                      oid_batch,
+                                                      std::vector<bool>(system_views().size(), true));
+        // The full include always matches system_views(): the check is a guard for the caller that passes one.
+        if (writes.has_error()) {
+            return {};
+        }
+        return std::move(writes.value());
+    }
+
+    core::result_wrapper_t<std::vector<catalog_write_t>>
+    build_information_schema_writes(std::pmr::memory_resource* resource,
+                                    const std::string& database,
+                                    oid_t database_oid,
+                                    oid_t namespace_oid,
+                                    oid_batch_t& oid_batch,
+                                    const std::vector<bool>& include) {
+        if (include.size() != system_views().size()) {
+            return core::error_t{core::error_code_t::invalid_parameter,
+                                 std::pmr::string{"build_information_schema_writes: include has " +
+                                                      std::to_string(include.size()) + " flags for " +
+                                                      std::to_string(system_views().size()) + " views",
+                                                  resource}};
+        }
         const shown_t shown = shown_by(database, database_oid);
         std::vector<catalog_write_t> writes;
-        for (const auto& view : system_views()) {
+        for (std::size_t index = 0; index < system_views().size(); ++index) {
+            const auto& view = system_views()[index];
+            if (!include[index]) {
+                for (std::size_t skipped = 0; skipped < oids_per_view + view.columns.size(); ++skipped) {
+                    static_cast<void>(oid_batch.allocate());
+                }
+                continue;
+            }
             const oid_t view_oid = oid_batch.allocate();
             const oid_t row_type_oid = oid_batch.allocate();
             const oid_t row_array_oid = oid_batch.allocate();
@@ -245,6 +393,84 @@ namespace components::catalog {
                                                rule_oid,
                                                name,
                                                view.body(shown),
+                                               relkind::view,
+                                               oid_batch);
+            writes.insert(writes.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));
+        }
+        return writes;
+    }
+
+    std::size_t pg_catalog_view_oid_demand() {
+        std::size_t demand = 0;
+        for (const auto& view : pg_catalog_system_views()) {
+            demand += oids_per_view + view.columns.size();
+        }
+        return demand;
+    }
+
+    std::vector<pg_catalog_view_t> pg_catalog_views() {
+        std::vector<pg_catalog_view_t> views;
+        std::size_t offset = 0;
+        for (const auto& view : pg_catalog_system_views()) {
+            views.push_back({view.name, offset});
+            offset += oids_per_view + view.columns.size();
+        }
+        return views;
+    }
+
+    core::result_wrapper_t<std::vector<catalog_write_t>>
+    build_pg_catalog_views_writes(std::pmr::memory_resource* resource,
+                                  oid_t namespace_oid,
+                                  oid_batch_t& oid_batch,
+                                  const std::vector<bool>& include) {
+        if (include.size() != pg_catalog_system_views().size()) {
+            return core::error_t{core::error_code_t::invalid_parameter,
+                                 std::pmr::string{"build_pg_catalog_views_writes: include has " +
+                                                      std::to_string(include.size()) + " flags for " +
+                                                      std::to_string(pg_catalog_system_views().size()) + " views",
+                                                  resource}};
+        }
+        std::vector<catalog_write_t> writes;
+        for (std::size_t index = 0; index < pg_catalog_system_views().size(); ++index) {
+            const auto& view = pg_catalog_system_views()[index];
+            if (!include[index]) {
+                for (std::size_t skipped = 0; skipped < oids_per_view + view.columns.size(); ++skipped) {
+                    static_cast<void>(oid_batch.allocate());
+                }
+                continue;
+            }
+            const oid_t view_oid = oid_batch.allocate();
+            const oid_t row_type_oid = oid_batch.allocate();
+            const oid_t row_array_oid = oid_batch.allocate();
+            const oid_t rule_oid = oid_batch.allocate();
+            const std::string name{view.name};
+            writes.push_back(
+                build_view_class_row(resource, view_oid, name, namespace_oid, relkind::view, row_type_oid));
+            auto row_type = build_row_type_writes(resource, name, namespace_oid, view_oid, row_type_oid, row_array_oid);
+            writes.insert(writes.end(), std::make_move_iterator(row_type.begin()), std::make_move_iterator(row_type.end()));
+            std::vector<table::column_definition_t> columns;
+            columns.reserve(view.columns.size());
+            for (const auto& column : view.columns) {
+                columns.emplace_back(column.name, types::complex_logical_type{column.type});
+            }
+            std::vector<view_binding_t> bindings;
+            for (const auto read : view.reads) {
+                view_binding_t binding;
+                binding.refkind = view_refkind::relation;
+                binding.schema = core::schema_t{std::string{"pg_catalog"}};
+                binding.relname = core::relname_t{std::string{find_system_table(read)->name}};
+                binding.refobjid = read;
+                bindings.push_back(std::move(binding));
+            }
+            auto body = build_view_body_writes(resource,
+                                               view_oid,
+                                               columns,
+                                               bindings,
+                                               {},
+                                               namespace_oid,
+                                               rule_oid,
+                                               name,
+                                               view.body(shown_t{}),
                                                relkind::view,
                                                oid_batch);
             writes.insert(writes.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));

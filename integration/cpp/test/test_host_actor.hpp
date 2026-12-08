@@ -30,6 +30,7 @@
 #include <components/logical_plan/node_join.hpp>
 #include <components/logical_plan/node_limit.hpp>
 #include <components/logical_plan/node_match.hpp>
+#include <components/logical_plan/node_select.hpp>
 #include <components/logical_plan/node_update.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <services/disk/storage_contract.hpp>
@@ -921,7 +922,7 @@ namespace host_actor {
         unique_future<core::result_wrapper_t<std::pmr::vector<disk::block_take_t>>>
         storage_offer(execution_context_t,
                       components::logical_plan::detached_block_t block,
-                      components::vector::storage_parameters) {
+                      components::vector::storage_parameters parameters) {
             std::lock_guard<std::mutex> guard(state_mutex_);
             ++offers_;
             if (take_.refuse_offer) {
@@ -952,6 +953,10 @@ namespace host_actor {
                     const std::string request = "count " + name;
                     block_types_[request] =
                         std::vector<complex_logical_type>{node.output_types().begin(), node.output_types().end()};
+                    // A projected constant beside the count answers its value: the engine's INSERT ... SELECT
+                    // over a backend sends the literal to the storage like any other output.
+                    block_count_column_[request] = count_column_of(node);
+                    block_constants_[request] = constants_of(node, parameters);
                     takes.push_back(take_of(request, "Count: " + name));
                 }
                 if (take_.simple_modify && position == 0 &&
@@ -1025,7 +1030,7 @@ namespace host_actor {
             }
             const auto* table = find_by_name(text.substr(text.find(' ') + 1));
             const auto types = block_types_.find(text);
-            if (table == nullptr || types == block_types_.end() || types->second.size() != 1) {
+            if (table == nullptr || types == block_types_.end()) {
                 co_return core::error_t{core::error_code_t::invalid_parameter,
                                         std::pmr::string{"the test backend has no such block", resource_}};
             }
@@ -1033,16 +1038,48 @@ namespace host_actor {
             std::pmr::vector<complex_logical_type> chunk_types{types->second.begin(), types->second.end(), resource_};
             auto counted = std::make_unique<components::vector::data_chunk_t>(resource_, chunk_types, 1);
             const auto rows = static_cast<int64_t>(table->rows.size());
-            switch (chunk_types.front().type()) {
-                case logical_type::UBIGINT:
-                    counted->set_value(0, 0, static_cast<uint64_t>(rows));
-                    break;
-                case logical_type::INTEGER:
-                    counted->set_value(0, 0, static_cast<int32_t>(rows));
-                    break;
-                default:
-                    counted->set_value(0, 0, rows);
-                    break;
+            const auto count_column = block_count_column_[text];
+            for (std::size_t column = 0; column < chunk_types.size(); ++column) {
+                if (column == count_column) {
+                    switch (chunk_types[column].type()) {
+                        case logical_type::UBIGINT:
+                            counted->set_value(column, 0, static_cast<uint64_t>(rows));
+                            break;
+                        case logical_type::INTEGER:
+                            counted->set_value(column, 0, static_cast<int32_t>(rows));
+                            break;
+                        default:
+                            counted->set_value(column, 0, rows);
+                            break;
+                    }
+                    continue;
+                }
+                bool answered = false;
+                for (const auto& [position, value] : block_constants_[text]) {
+                    if (position != column) {
+                        continue;
+                    }
+                    switch (value.type().type()) {
+                        case logical_type::STRING_LITERAL:
+                        case logical_type::TEXT:
+                            counted->set_value(column, 0, value.get_value<std::string_view>(0));
+                            break;
+                        case logical_type::BIGINT:
+                            counted->set_value(column, 0, value.get_value<int64_t>(0));
+                            break;
+                        case logical_type::DOUBLE:
+                            counted->set_value(column, 0, value.get_value<double>(0));
+                            break;
+                        default:
+                            co_return core::error_t{
+                                core::error_code_t::unimplemented_yet,
+                                std::pmr::string{"the test backend cannot answer a constant of that type", resource_}};
+                    }
+                    answered = true;
+                }
+                if (!answered) {
+                    counted->data[column].validity().set_all_invalid(1);
+                }
             }
             counted->set_cardinality(1);
             const auto id = next_cursor_id_++;
@@ -1487,6 +1524,55 @@ namespace host_actor {
                                     std::pmr::vector<uint32_t>{resource_}};
             take.explain.emplace_back(explain);
             return take;
+        }
+
+        // The output position of a select block's count(*) aggregate (the one counts_rows found).
+        static std::size_t count_column_of(const components::logical_plan::node_t& root) {
+            using components::logical_plan::node_type;
+            for (const auto& child : root.children()) {
+                if (child->type() != node_type::select_t) {
+                    continue;
+                }
+                const auto& expressions = child->expressions();
+                for (std::size_t i = 0; i < expressions.size(); ++i) {
+                    if (expressions[i]->group() == components::expressions::expression_group::aggregate) {
+                        return i;
+                    }
+                }
+            }
+            return 0;
+        }
+
+        // The constants a select block projects beside its count, by output position: a taken count may carry
+        // a literal the engine's INSERT ... SELECT over a backend sends to it (INSERT INTO l SELECT 'x', count(*) ...).
+        static std::vector<std::pair<std::size_t, components::vector::vector_t>>
+        constants_of(const components::logical_plan::node_t& root,
+                     const components::vector::storage_parameters& parameters) {
+            using components::logical_plan::node_type;
+            std::vector<std::pair<std::size_t, components::vector::vector_t>> found;
+            for (const auto& child : root.children()) {
+                if (child->type() != node_type::select_t) {
+                    continue;
+                }
+                const auto& expressions = child->expressions();
+                for (std::size_t i = 0; i < expressions.size(); ++i) {
+                    const auto& expression = expressions[i];
+                    if (expression->group() != components::expressions::expression_group::scalar) {
+                        continue;
+                    }
+                    const auto& scalar = static_cast<const components::expressions::scalar_expression_t&>(*expression);
+                    if (scalar.type() != components::expressions::scalar_type::constant ||
+                        scalar.params().size() != 1) {
+                        continue;
+                    }
+                    const auto& param = scalar.params().front();
+                    if (!std::holds_alternative<core::parameter_id_t>(param)) {
+                        continue;
+                    }
+                    found.emplace_back(i, components::vector::vector_t{parameters.at(std::get<core::parameter_id_t>(param))});
+                }
+            }
+            return found;
         }
 
         // count(*) of the table, nothing else: one group of one count, no WHERE, no LIMIT.
@@ -2016,6 +2102,9 @@ namespace host_actor {
         std::map<uint64_t, block_cursor_t> block_cursors_;
         std::map<std::string, std::vector<complex_logical_type>> block_types_;
         std::map<std::string, std::vector<size_t>> block_columns_;
+        // A taken count(*) and the constants projected beside it (see constants_of).
+        std::map<std::string, size_t> block_count_column_;
+        std::map<std::string, std::vector<std::pair<size_t, components::vector::vector_t>>> block_constants_;
         int offers_{0};
         std::vector<std::string> offered_;
         std::vector<std::string> taken_requests_;

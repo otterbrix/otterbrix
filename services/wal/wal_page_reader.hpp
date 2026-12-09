@@ -27,15 +27,6 @@ namespace services::wal {
         /// a verified page does not parse into the records its header describes.
         core::result_wrapper_t<std::vector<record_t>> read_all_records(id_t after_id);
 
-        /// read_all_records' walk and refusals, keeping each record's header and where it lies (tagged with
-        /// \p segment, the caller's index for this file) instead of decoding it.
-        core::result_wrapper_t<std::vector<record_header_t>> read_all_headers(uint32_t segment);
-
-        /// The bytes of the record at \p location (its segment field is the caller's), copied across the data areas
-        /// of the pages it spans. Pages are not re-verified: the record's own CRC, checked when it is decoded, covers
-        /// these bytes.
-        core::error_t read_record_bytes(const record_location_t& location, std::pmr::vector<char>& out);
-
         /// Page 0 is the file header, data pages start at index 1. TEST-ONLY OBSERVER: answers
         /// zeros for an unreadable page; production code must use read_verified_page_header.
         wal_page_header_t read_page_header(size_t page_index);
@@ -66,6 +57,18 @@ namespace services::wal {
 
         segment_scan_t scan_pages();
 
+        /// read_all_records' walk and refusals, keeping each record's header and where it lies (tagged with
+        /// \p segment, the caller's index for this file) instead of decoding it. With \p scan_out, the same read
+        /// also answers scan_pages: pages past a break are still verified (and an unreadable one counts as broken
+        /// there, as in scan_pages), though no record is read from them.
+        core::result_wrapper_t<std::vector<record_header_t>> read_all_headers(uint32_t segment,
+                                                                              segment_scan_t* scan_out = nullptr);
+
+        /// The bytes of the record at \p location (its segment field is the caller's), copied across the data areas
+        /// of the pages it spans. Pages are not re-verified: the record's own CRC, checked when it is decoded, covers
+        /// these bytes.
+        core::error_t read_record_bytes(const record_location_t& location, std::pmr::vector<char>& out);
+
         bool verify_chain();
 
         bool verify_page_checksum(size_t page_index);
@@ -75,9 +78,12 @@ namespace services::wal {
 
     private:
         // Calls visit(bytes, size, page, offset) for every whole record in page order; visit answers false for a
-        // record that does not decode, which refuses the segment as malformed.
+        // record that does not decode, which refuses the segment as malformed. Stops at the first page that fails its
+        // checksum (STOP-A); with \p scan, verifies the rest for it instead.
         template<typename visit_t>
-        core::error_t walk_records(visit_t&& visit);
+        core::error_t walk_records(visit_t&& visit, segment_scan_t* scan);
+
+        static void note_page(segment_scan_t& scan, size_t page, const wal_page_header_t* verified);
 
         bool read_page(size_t page_index, char* buf);
         [[nodiscard]] core::error_t malformed(size_t page_index, const char* what) const;

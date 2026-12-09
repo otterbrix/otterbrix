@@ -219,9 +219,15 @@ namespace services::wal {
                 return reader.open_error();
             }
 
-            // read_all_headers still returns every record up to the break (STOP-A); if pages verify
-            // past it, committed transactions sit beyond replay's reach — logged at error, not warn.
-            const auto scan = reader.scan_pages();
+            // One read of the segment: the headers up to the break (STOP-A), and the scan of every page; if pages
+            // verify past the break, committed transactions sit beyond replay's reach — logged at error, not warn.
+            const auto segment = static_cast<uint32_t>(journal.segments_.size());
+            journal.segments_.push_back(seg_path);
+            wal_page_reader_t::segment_scan_t scan;
+            auto seg_headers = reader.read_all_headers(segment, &scan);
+            if (seg_headers.has_error()) {
+                return seg_headers.error();
+            }
             const bool chain_ok = scan.chain_intact;
             if (!chain_ok && scan.verified_pages_after_break > 0) {
                 error(log_,
@@ -240,12 +246,6 @@ namespace services::wal {
                      scan.first_broken_page);
             }
 
-            const auto segment = static_cast<uint32_t>(journal.segments_.size());
-            journal.segments_.push_back(seg_path);
-            auto seg_headers = reader.read_all_headers(segment);
-            if (seg_headers.has_error()) {
-                return seg_headers.error();
-            }
             for (auto& header : seg_headers.value()) {
                 if (txn_id_high_water_out != nullptr && header.is_valid() &&
                     header.transaction_id > *txn_id_high_water_out) {

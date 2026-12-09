@@ -88,6 +88,33 @@ namespace services::wal {
         return read_verified_page_header(page_index, ignored);
     }
 
+    // One data page's part in a segment scan, \p verified null for a page that failed its checksum or could not be
+    // read. scan_pages and the record walk both record their pages here, so the two cannot disagree.
+    void wal_page_reader_t::note_page(segment_scan_t& scan, size_t page, const wal_page_header_t* verified) {
+        if (verified == nullptr) {
+            scan.chain_intact = false;
+            if (scan.first_broken_page == 0) {
+                scan.first_broken_page = page;
+            }
+            return;
+        }
+
+        // The page vouches for its own header, so page_end_lsn is usable — and it is
+        // usable whether or not an earlier page failed.
+        if (scan.first_broken_page != 0) {
+            ++scan.verified_pages_after_break;
+            if (scan.first_verified_lsn_after_break == 0) {
+                scan.first_verified_lsn_after_break = verified->page_lsn;
+            }
+        }
+        if (scan.first_verified_page_lsn == 0) {
+            scan.first_verified_page_lsn = verified->page_lsn;
+        }
+        if (verified->page_end_lsn > scan.highest_page_end_lsn) {
+            scan.highest_page_end_lsn = verified->page_end_lsn;
+        }
+    }
+
     wal_page_reader_t::segment_scan_t wal_page_reader_t::scan_pages() {
         OTB_ZONE_N("wal::page_reader::scan_pages");
         segment_scan_t scan;
@@ -103,28 +130,7 @@ namespace services::wal {
             if (readable) {
                 std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
             }
-            if (!readable || !hdr.verify_checksum(page_buf)) {
-                scan.chain_intact = false;
-                if (scan.first_broken_page == 0) {
-                    scan.first_broken_page = pi;
-                }
-                continue;
-            }
-
-            // The page vouches for its own header, so page_end_lsn is usable — and it is
-            // usable whether or not an earlier page failed.
-            if (scan.first_broken_page != 0) {
-                ++scan.verified_pages_after_break;
-                if (scan.first_verified_lsn_after_break == 0) {
-                    scan.first_verified_lsn_after_break = hdr.page_lsn;
-                }
-            }
-            if (scan.first_verified_page_lsn == 0) {
-                scan.first_verified_page_lsn = hdr.page_lsn;
-            }
-            if (hdr.page_end_lsn > scan.highest_page_end_lsn) {
-                scan.highest_page_end_lsn = hdr.page_end_lsn;
-            }
+            note_page(scan, pi, readable && hdr.verify_checksum(page_buf) ? &hdr : nullptr);
         }
         return scan;
     }
@@ -149,7 +155,7 @@ namespace services::wal {
     // one, so a page continues the previous one exactly when that page spills and this page's page_lsn names the
     // spilled record (ids are unique, and a page appended after a restart starts past every id already written).
     template<typename visit_t>
-    core::error_t wal_page_reader_t::walk_records(visit_t&& visit) {
+    core::error_t wal_page_reader_t::walk_records(visit_t&& visit, segment_scan_t* scan) {
         // AN UNREADABLE SEGMENT IS NOT AN EMPTY ONE. Returning {} here is what made every
         // committed transaction living in this segment disappear from startup replay in
         // silence; the caller now has to look at the refusal before it looks at the rows.
@@ -167,7 +173,18 @@ namespace services::wal {
 
         alignas(4096) char page_buf[PAGE_SIZE];
 
+        bool stopped = false;
         for (size_t pi = 1; pi <= count; ++pi) {
+            // Past the break no record is read: the pages are only verified, for the scan.
+            if (stopped) {
+                wal_page_header_t hdr{};
+                const bool readable = read_page(pi, page_buf);
+                if (readable) {
+                    std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
+                }
+                note_page(*scan, pi, readable && hdr.verify_checksum(page_buf) ? &hdr : nullptr);
+                continue;
+            }
             // Every page below page_count() lies inside the file: a failed read is an I/O error, and the
             // records on and after this page are not a shorter journal.
             if (!read_page(pi, page_buf)) {
@@ -182,7 +199,15 @@ namespace services::wal {
             wal_page_header_t hdr;
             std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
             if (!hdr.verify_checksum(page_buf)) {
-                break; // STOP-A
+                if (scan == nullptr) {
+                    break; // STOP-A
+                }
+                note_page(*scan, pi, nullptr);
+                stopped = true;
+                continue;
+            }
+            if (scan != nullptr) {
+                note_page(*scan, pi, &hdr);
             }
             if (hdr.data_size > PAGE_DATA_SIZE || (hdr.flags & ~(PAGE_PARTIAL_CONT | PAGE_PARTIAL_END)) != 0) {
                 return malformed(pi, "its header is out of range");
@@ -284,7 +309,7 @@ namespace services::wal {
     core::result_wrapper_t<std::vector<record_t>> wal_page_reader_t::read_all_records(id_t after_id) {
         OTB_ZONE_N("wal::page_reader::read_all_records");
         std::vector<record_t> records;
-        auto walked = walk_records([&](const char* rec, size_t size, size_t, uint32_t) {
+        const auto decode = [&](const char* rec, size_t size, size_t, uint32_t) {
             auto record = decode_record(rec, size, resource_);
             if (!record.is_valid()) {
                 return false;
@@ -293,17 +318,19 @@ namespace services::wal {
                 records.push_back(std::move(record));
             }
             return true;
-        });
+        };
+        auto walked = walk_records(decode, nullptr);
         if (walked.contains_error()) {
             return walked;
         }
         return records;
     }
 
-    core::result_wrapper_t<std::vector<record_header_t>> wal_page_reader_t::read_all_headers(uint32_t segment) {
+    core::result_wrapper_t<std::vector<record_header_t>> wal_page_reader_t::read_all_headers(uint32_t segment,
+                                                                                             segment_scan_t* scan_out) {
         OTB_ZONE_N("wal::page_reader::read_all_headers");
         std::vector<record_header_t> headers;
-        auto walked = walk_records([&](const char* rec, size_t size, size_t page, uint32_t at) {
+        const auto keep_header = [&](const char* rec, size_t size, size_t page, uint32_t at) {
             auto header = decode_record_header(rec, size, resource_);
             if (!header.is_valid()) {
                 return false;
@@ -311,7 +338,8 @@ namespace services::wal {
             header.locations.push_back(record_location_t{segment, page, at, size});
             headers.push_back(std::move(header));
             return true;
-        });
+        };
+        auto walked = walk_records(keep_header, scan_out);
         if (walked.contains_error()) {
             return walked;
         }

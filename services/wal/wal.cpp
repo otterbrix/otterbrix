@@ -61,7 +61,8 @@ namespace services::wal {
     wal_worker_t::wal_worker_t(std::pmr::memory_resource* resource,
                                log_t& log,
                                configuration::config_wal config,
-                               components::catalog::oid_t database_oid)
+                               components::catalog::oid_t database_oid,
+                               const journal_end_t& end)
         : actor_zeta::actor::basic_actor<wal_worker_t>(resource)
         , log_(log.clone())
         , config_(std::move(config))
@@ -81,7 +82,7 @@ namespace services::wal {
                                    std::pmr::string{"wal_worker: the journal directory " + database_dir_.string() +
                                                         " could not be created: " + dir_ec.message(),
                                                     this->resource()})
-                   : recover_from_disk();
+                   : resume_from(end);
         if (recovery_error_.contains_error()) {
             error(log_,
                   "wal_worker::create , db_oid={} , the journal could not be read at startup , "
@@ -621,8 +622,9 @@ namespace services::wal {
         return next_verified_lsn > answered_through + 1;
     }
 
-    // Contract: the whole window or a refusal. Unlike wal_reader_t (a prefix) or recover_from_disk (ignores breaks),
-    // this asks whether the window is whole, since its only caller (CREATE INDEX backfill) trusts whatever it gets.
+    // Contract: the whole window or a refusal. Unlike wal_reader_t's replay (a prefix) or its journal end (ignores
+    // breaks), this asks whether the window is whole, since its only caller (CREATE INDEX backfill) trusts whatever it
+    // gets.
     wal_worker_t::unique_future<core::result_wrapper_t<std::vector<record_t>>>
     wal_worker_t::load(session_id_t session, wal::id_t after_wal_id) {
         trace(log_, "wal_worker::load , session : {} , after_wal_id : {}", session.data(), after_wal_id);
@@ -836,115 +838,38 @@ namespace services::wal {
         }
     }
 
-    // A CRC break here does not truncate anything, only bounds the high-water mark; replay stops at the break (STOP-A).
-    core::error_t wal_worker_t::recover_from_disk() {
-        OTB_ZONE_N("wal::recover_from_disk");
-        VALUE_OR_RETURN(auto segments, discover_segments());
-        if (segments.empty()) {
-            trace(log_,
-                  "wal_worker::recover , no existing segments for db_oid={}",
-                  static_cast<unsigned>(database_oid_));
-            return core::error_t::no_error();
-        }
-
-        // Taken from the file names, not the scan loop, which stops at the first CRC break.
-        uint32_t max_seg_index = 0;
-        for (const auto& seg_path : segments) {
-            uint32_t seg_idx = parse_segment_index(seg_path, database_dir_name_);
-            if (seg_idx != static_cast<uint32_t>(-1) && seg_idx > max_seg_index) {
-                max_seg_index = seg_idx;
-            }
-        }
-
-        wal::id_t max_wal_id = 0;       // high-water mark over the files -- bounds the allocator
-        wal::id_t last_readable_id = 0; // highest id that could actually be decoded
-        crc32_t recovered_crc = 0;
-        bool resume_segment_broken = false;
-
-        for (const auto& seg_path : segments) {
-            OTB_ZONE_N("wal::recover_from_disk/segment");
-            wal_page_reader_t reader(this->resource(), seg_path);
-            OTB_ZONE_VALUE(reader.page_count());
-
-            // An unopenable segment can't fold into the same branch as a CRC break: a break still lets intact pages
-            // vouch for their page_end_lsn, but an unopened segment yields nothing, so max_wal_id would land below
-            // ids already written.
-            if (!reader.is_open()) {
-                return reader.open_error();
-            }
-
-            const auto scan = reader.scan_pages();
-            if (scan.highest_page_end_lsn > max_wal_id) {
-                max_wal_id = scan.highest_page_end_lsn;
-            }
-
-            if (!scan.chain_intact) {
-                const uint32_t seg_idx = parse_segment_index(seg_path, database_dir_name_);
-                if (seg_idx == max_seg_index) {
-                    resume_segment_broken = true;
-                }
-                if (scan.verified_pages_after_break > 0) {
-                    error(log_,
-                          "wal_worker::recover , db_oid={} , CRC chain broken in segment '{}' at data page {} , "
-                          "{} later page(s) still verify , REPLAY STOPS AT THE BREAK and the committed "
-                          "transactions after it are NOT re-applied , their ids (up to {}) stay reserved so a "
-                          "restored segment can still be replayed",
-                          static_cast<unsigned>(database_oid_),
-                          seg_path.filename().string(),
-                          scan.first_broken_page,
-                          scan.verified_pages_after_break,
-                          scan.highest_page_end_lsn);
-                } else {
-                    warn(log_,
-                         "wal_worker::recover , db_oid={} , CRC chain broken in segment '{}' at data page {} , "
-                         "nothing verifies after it , replay stops there and loses no whole page",
-                         static_cast<unsigned>(database_oid_),
-                         seg_path.filename().string(),
-                         scan.first_broken_page);
-                }
-            }
-
-            // No reader validates last_crc_: it's the crc of the last record actually decoded, not one past a break.
-            auto records = reader.read_all_records(0);
-            if (records.has_error()) {
-                return records.error();
-            }
-            // >=: the parts of one operation share its id, and the chain ends at the last of them.
-            for (const auto& r : records.value()) {
-                if (r.is_valid() && r.id >= last_readable_id) {
-                    last_readable_id = r.id;
-                    recovered_crc = r.crc32;
-                }
-            }
-        }
-
-        id_.store(max_wal_id, std::memory_order_relaxed);
-        last_crc_ = recovered_crc;
+    // The startup scan (wal_reader_t) found where this journal ends; a CRC break there only bounds the high-water
+    // mark, and replay stopped at it (STOP-A).
+    core::error_t wal_worker_t::resume_from(const journal_end_t& end) {
+        RETURN_IF_ERROR(end.recovery_error);
+        id_.store(end.max_wal_id, std::memory_order_relaxed);
+        last_crc_ = end.last_crc;
 
         // Appending into a broken chain lands behind the corruption point, durable but never handed back.
-        const bool rotate_away = resume_segment_broken && max_seg_index != std::numeric_limits<uint32_t>::max();
-        current_segment_index_ = rotate_away ? max_seg_index + 1 : max_seg_index;
+        const bool rotate_away =
+            end.resume_segment_broken && end.max_segment_index != std::numeric_limits<uint32_t>::max();
+        current_segment_index_ = rotate_away ? end.max_segment_index + 1 : end.max_segment_index;
         if (rotate_away) {
             warn(log_,
                  "wal_worker::recover , db_oid={} , segment {} has a broken chain , writing continues in a NEW "
                  "segment {} rather than behind the corruption point",
                  static_cast<unsigned>(database_oid_),
-                 max_seg_index,
+                 end.max_segment_index,
                  current_segment_index_);
-        } else if (resume_segment_broken) {
+        } else if (end.resume_segment_broken) {
             // Opening is still right even with the index space exhausted, but appends now land behind the break.
             error(log_,
                   "wal_worker::recover , db_oid={} , segment {} has a broken chain and the segment index space "
                   "is exhausted , writes continue BEHIND the corruption point and will not be readable back",
                   static_cast<unsigned>(database_oid_),
-                  max_seg_index);
+                  end.max_segment_index);
         }
 
         trace(log_,
               "wal_worker::recover , db_oid={} , max_wal_id : {} , last readable id : {} , segment_index : {}",
               static_cast<unsigned>(database_oid_),
-              max_wal_id,
-              last_readable_id,
+              end.max_wal_id,
+              end.last_readable_id,
               current_segment_index_);
         return core::error_t::no_error();
     }

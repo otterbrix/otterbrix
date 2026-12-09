@@ -65,13 +65,16 @@ namespace services::wal {
         };
 
         // disk/index feed auto-checkpoint; the dispatcher's mailbox arrives later via set_manager_dispatcher_sync.
+        // journal_ends: where the startup scan (wal_reader_t::scan_committed_records) found each database's journal
+        // ends; the manager reads no segment itself.
         manager_wal_replicate_t(std::pmr::memory_resource* resource,
                                 actor_zeta::scheduler_raw scheduler,
                                 configuration::config_wal config,
                                 log_t& log,
                                 actor_zeta::address_t disk_address,
                                 actor_zeta::address_t index_address,
-                                configuration::pump_intervals_t pump);
+                                configuration::pump_intervals_t pump,
+                                const journal_ends_t& journal_ends);
         ~manager_wal_replicate_t();
         // Joins the loop thread and keeps its suspended coroutines: a neighbour's loop must not
         // resume against them while they are torn down. Idempotent; the destructor calls it too.
@@ -205,6 +208,7 @@ namespace services::wal {
         void set_manager_dispatcher_sync(actor_zeta::address_t address);
 
         wal_worker_t* get_or_create_worker(components::catalog::oid_t database_oid);
+        wal_worker_t* spawn_worker(const journal_end_t& end);
 #ifdef DEV_MODE
         unique_future<void> dev_park_round_(session_id_t session, auto_checkpoint_point_t point);
 #endif

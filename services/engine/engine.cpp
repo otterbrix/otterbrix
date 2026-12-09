@@ -321,7 +321,8 @@ namespace services::engine {
                                                                                   own_log,
                                                                                   parts.disk->address(),
                                                                                   parts.index->address(),
-                                                                                  config.execution.pump);
+                                                                                  config.execution.pump,
+                                                                                  parts.wal_journal.ends());
             if (parts.wal->construction_error().contains_error()) {
                 return core::error_on(resource, parts.wal->construction_error());
             }

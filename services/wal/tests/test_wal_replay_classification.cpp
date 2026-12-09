@@ -29,6 +29,7 @@
 #include <components/log/test/test_log.hpp>
 #include <core/tests/skip_under_root.hpp>
 #include <core/tests/wait_ready.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 // A directory name that doesn't round-trip through to_string(oid) is foreign and must be skipped by both
 // manager_wal_replicate_t's classification and wal_reader_t's replay, or its ids escape next_wal_id()
@@ -70,13 +71,15 @@ namespace {
                 configuration::config_wal c(path);
                 return c;
             }())
-            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                                  scheduler_.get(),
-                                                                  config_,
-                                                                  log_,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{})) {
+            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(
+                  &resource_,
+                  scheduler_.get(),
+                  config_,
+                  log_,
+                  components::pipeline::no_mailbox(),
+                  components::pipeline::no_mailbox(),
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource_, config_, log_))) {
             scheduler_->start();
         }
 

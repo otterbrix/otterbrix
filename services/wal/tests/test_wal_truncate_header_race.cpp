@@ -29,6 +29,7 @@
 #include <services/wal/wal_page_reader.hpp>
 #include <components/log/test/test_log.hpp>
 #include <core/tests/wait_ready.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 // ONE PAGE, ONE READ: deciding a segment's fate from TWO reads of the same page (verify, then a
 // second read_page_header that swallows its own failure into a zeroed header) lets a read that
@@ -164,13 +165,15 @@ namespace {
             , log_(make_test_log())
             , scheduler_(new actor_zeta::shared_work(2, 1000))
             , config_(make_config(path, max_segment_size))
-            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                                  scheduler_.get(),
-                                                                  config_,
-                                                                  log_,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{})) {
+            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(
+                  &resource_,
+                  scheduler_.get(),
+                  config_,
+                  log_,
+                  components::pipeline::no_mailbox(),
+                  components::pipeline::no_mailbox(),
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource_, config_, log_))) {
             scheduler_->start();
         }
 

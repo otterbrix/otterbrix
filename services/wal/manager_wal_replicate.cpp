@@ -75,7 +75,8 @@ namespace services::wal {
                                                      log_t& log,
                                                      actor_zeta::address_t disk_address,
                                                      actor_zeta::address_t index_address,
-                                                     configuration::pump_intervals_t pump)
+                                                     configuration::pump_intervals_t pump,
+                                                     const journal_ends_t& journal_ends)
         : actor_zeta::actor::actor_mixin<manager_wal_replicate_t>()
         , resource_(resource)
         , scheduler_(scheduler)
@@ -100,77 +101,25 @@ namespace services::wal {
             error(log_, "{}", construction_error_.what);
             return;
         }
-        if (!config_.path.empty()) {
-            wal::id_t max_recovered_id = 0;
-            auto listed = core::filesystem::list_dir(resource_, config_.path);
-            if (listed.has_error()) {
-                recovery_error_ = listed.error();
-                error(log_, "manager_wal_replicate: {}", recovery_error_.what);
+        // The startup scan read the journal; every database holding a segment gets its worker here, resuming from
+        // where the scan found its journal ends.
+        wal::id_t max_recovered_id = 0;
+        for (const auto& end : journal_ends) {
+            if (end.max_wal_id > max_recovered_id) {
+                max_recovered_id = end.max_wal_id;
             }
-            const auto entries = listed.has_error() ? std::pmr::vector<core::filesystem::dir_entry_t>(resource_)
-                                                    : std::move(listed.value());
-            for (const auto& entry : entries) {
-                if (entry.kind != std::filesystem::file_type::directory) {
-                    continue;
-                }
-                auto db_dir_name = entry.path.filename().string();
-                // parse_database_dir_name, not std::stoul+catch (half-parses "9zz"->9), matches wal_reader_t's walk.
-                components::catalog::oid_t db_oid;
-                if (!parse_database_dir_name(db_dir_name, db_oid)) {
-                    warn(log_,
-                         "manager_wal_replicate: '{}' under the WAL root is not a database oid directory , "
-                         "skipping it (the engine never writes this name)",
-                         db_dir_name);
-                    continue;
-                }
-                trace(log_, "manager_wal_replicate: recovering database_oid={}", static_cast<unsigned>(db_oid));
-
-                // Same wal_ prefix as wal_reader_t, else a stray file could poison the allocator.
-                auto segments = find_wal_segments(resource_, entry.path, "wal_");
-                if (segments.has_error()) {
-                    recovery_error_ = segments.error();
-                    error(log_, "manager_wal_replicate: {}", recovery_error_.what);
-                    break;
-                }
-                const bool has_wal_segment = !segments.value().empty();
-
-                for (const auto& seg_path : segments.value()) {
-                    wal_page_reader_t reader(resource_, seg_path);
-                    if (!reader.is_open()) {
-                        // This scan sets global_id_; an unread segment's ids get reissued, so the refusal
-                        // latches every write/commit/truncate below.
-                        recovery_error_ = reader.open_error();
-                        error(log_,
-                              "manager_wal_replicate: segment '{}' could not be read at startup , the WAL "
-                              "REFUSES every write until it can be: {}",
-                              seg_path.filename().string(),
-                              recovery_error_.what);
-                        break;
-                    }
-
-                    // scan_pages(), not read_all_records(0), which stops at the first broken page (STOP-A) and
-                    // hides later ids.
-                    const auto scan = reader.scan_pages();
-                    if (scan.highest_page_end_lsn > max_recovered_id) {
-                        max_recovered_id = scan.highest_page_end_lsn;
-                    }
-                }
-                if (recovery_error_.contains_error()) {
-                    break;
-                }
-
-                if (!has_wal_segment) {
-                    trace(log_,
-                          "manager_wal_replicate: '{}' under the WAL root holds no wal segment — a storage "
-                          "namespace directory, not a database; no worker spawned",
-                          db_dir_name);
-                    continue;
-                }
-
-                get_or_create_worker(db_oid);
+            // A journal not read in full may hold ids above max_wal_id, and every database shares the allocator.
+            if (end.recovery_error.contains_error() && !recovery_error_.contains_error()) {
+                recovery_error_ = end.recovery_error;
+                error(log_,
+                      "manager_wal_replicate: the journal of database_oid={} was not read in full at startup , the WAL "
+                      "REFUSES every write until it can be: {}",
+                      static_cast<unsigned>(end.database_oid),
+                      recovery_error_.what);
             }
-            global_id_.store(max_recovered_id, std::memory_order_relaxed);
+            spawn_worker(end);
         }
+        global_id_.store(max_recovered_id, std::memory_order_relaxed);
         trace(log_, "manager_wal_replicate finish");
 
         // The loop starts only after recovery above finishes, so it never races the single-threaded scan.
@@ -352,12 +301,20 @@ namespace services::wal {
         if (it != wal_actors_.end()) {
             return it->second.get();
         }
+        // Every database holding a segment got its worker at construction: this one starts an empty journal.
+        journal_end_t empty;
+        empty.database_oid = database_oid;
+        return spawn_worker(empty);
+    }
 
+    wal_worker_t* manager_wal_replicate_t::spawn_worker(const journal_end_t& end) {
         OTB_ZONE_N("wal_manager::spawn_worker");
-        trace(log_, "manager_wal_replicate: spawning worker for database_oid={}", static_cast<unsigned>(database_oid));
-        auto worker = actor_zeta::spawn<wal_worker_t>(resource_, log_, config_, database_oid);
+        trace(log_,
+              "manager_wal_replicate: spawning worker for database_oid={}",
+              static_cast<unsigned>(end.database_oid));
+        auto worker = actor_zeta::spawn<wal_worker_t>(resource_, log_, config_, end.database_oid, end);
         auto* ptr = worker.get();
-        wal_actors_.emplace(database_oid, std::move(worker));
+        wal_actors_.emplace(end.database_oid, std::move(worker));
         return ptr;
     }
 

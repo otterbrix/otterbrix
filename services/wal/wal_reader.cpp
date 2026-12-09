@@ -66,6 +66,7 @@ namespace services::wal {
 
     wal_journal_t::wal_journal_t(std::pmr::memory_resource* resource)
         : resource_(resource)
+        , ends_(resource)
         , bytes_(resource) {}
 
     wal_journal_t::wal_journal_t(wal_journal_t&&) noexcept = default;
@@ -76,6 +77,7 @@ namespace services::wal {
         records_.clear();
         records_.shrink_to_fit();
         segments_.clear();
+        ends_.clear();
         reader_.reset();
         bytes_.clear();
         bytes_.shrink_to_fit();
@@ -179,7 +181,7 @@ namespace services::wal {
             }
             trace(log_, "wal_reader::scan_committed_records , scanning database '{}'", db_name);
 
-            RETURN_IF_ERROR(scan_database_segments(entry.path, journal, committed_out, txn_id_high_water_out));
+            RETURN_IF_ERROR(scan_database_segments(entry.path, db_oid, journal, committed_out, txn_id_high_water_out));
         }
 
         std::sort(journal.records_.begin(),
@@ -191,6 +193,7 @@ namespace services::wal {
     }
 
     core::error_t wal_reader_t::scan_database_segments(const std::filesystem::path& db_dir,
+                                                       components::catalog::oid_t db_oid,
                                                        wal_journal_t& journal,
                                                        std::set<std::uint64_t>* committed_out,
                                                        std::uint64_t* txn_id_high_water_out) {
@@ -201,7 +204,25 @@ namespace services::wal {
             return found.error();
         }
         const auto& segments = found.value();
+        if (segments.empty()) {
+            return core::error_t::no_error();
+        }
 
+        const auto db_dir_name = db_dir.filename().string();
+        journal_end_t end;
+        end.database_oid = db_oid;
+        for (const auto& seg_path : segments) {
+            const uint32_t index = wal_worker_t::parse_segment_index(seg_path, db_dir_name);
+            if (index != static_cast<uint32_t>(-1) && index > end.max_segment_index) {
+                end.max_segment_index = index;
+            }
+        }
+
+        // Replay stops at the first break (STOP-A); the walk goes on to find where the journal ends, and a segment
+        // behind the break that cannot be read latches the worker instead of refusing the open.
+        bool replaying = true;
+        record_location_t last_location{};
+        bool has_last = false;
         std::vector<record_header_t> all_headers;
         for (const auto& seg_path : segments) {
             OTB_ZONE_N("wal::reader::segment");
@@ -212,28 +233,48 @@ namespace services::wal {
             // while later ones open fine, opening a HOLE if replay continued; refuse instead.
             if (!reader.is_open()) {
                 error(log_,
-                      "wal_reader , segment '{}' could not be opened , replay refuses rather than coming up "
-                      "without the transactions it holds: {}",
+                      "wal_reader , segment '{}' could not be opened , {}: {}",
                       seg_path.filename().string(),
+                      replaying ? "replay refuses rather than coming up without the transactions it holds"
+                                : "the journal REFUSES every write until it can be read",
                       reader.open_error().what);
-                return reader.open_error();
+                if (replaying) {
+                    return reader.open_error();
+                }
+                end.recovery_error = reader.open_error();
+                break;
             }
 
-            // One read of the segment: the headers up to the break (STOP-A), and the scan of every page; if pages
-            // verify past the break, committed transactions sit beyond replay's reach — logged at error, not warn.
+            // One read of the segment: the headers up to the break, and the scan of every page; if pages verify past
+            // the break, committed transactions sit beyond replay's reach — logged at error, not warn.
             const auto segment = static_cast<uint32_t>(journal.segments_.size());
             journal.segments_.push_back(seg_path);
             wal_page_reader_t::segment_scan_t scan;
             auto seg_headers = reader.read_all_headers(segment, &scan);
             if (seg_headers.has_error()) {
-                return seg_headers.error();
+                if (replaying) {
+                    return seg_headers.error();
+                }
+                error(log_,
+                      "wal_reader , segment '{}' behind a replay break does not read , the journal REFUSES every "
+                      "write until it can be: {}",
+                      seg_path.filename().string(),
+                      seg_headers.error().what);
+                end.recovery_error = seg_headers.error();
+                break;
+            }
+            if (scan.highest_page_end_lsn > end.max_wal_id) {
+                end.max_wal_id = scan.highest_page_end_lsn;
             }
             const bool chain_ok = scan.chain_intact;
+            if (!chain_ok && wal_worker_t::parse_segment_index(seg_path, db_dir_name) == end.max_segment_index) {
+                end.resume_segment_broken = true;
+            }
             if (!chain_ok && scan.verified_pages_after_break > 0) {
                 error(log_,
                       "wal_reader , CRC chain broken in segment '{}' at data page {} , {} later page(s) still "
                       "verify , REPLAY STOPS HERE and the committed transactions after the break (ids up to {}) "
-                      "are NOT re-applied , restore or repair the segment to replay them",
+                      "are NOT re-applied , their ids stay reserved , restore or repair the segment to replay them",
                       seg_path.filename().string(),
                       scan.first_broken_page,
                       scan.verified_pages_after_break,
@@ -251,13 +292,44 @@ namespace services::wal {
                     header.transaction_id > *txn_id_high_water_out) {
                     *txn_id_high_water_out = header.transaction_id;
                 }
-                all_headers.push_back(std::move(header));
+                // >=: the parts of one operation share its id, and the chain ends at the last of them.
+                if (header.is_valid() && header.id >= end.last_readable_id) {
+                    end.last_readable_id = header.id;
+                    end.last_crc = header.crc32;
+                    last_location = header.locations.front();
+                    has_last = true;
+                }
+                if (replaying) {
+                    all_headers.push_back(std::move(header));
+                }
             }
 
             if (!chain_ok) {
-                break;
+                replaying = false;
             }
         }
+
+        // The walk checks only markers' CRCs; the record the chain continues from is decoded, so its CRC is checked.
+        if (has_last && !end.recovery_error.contains_error()) {
+            wal_page_reader_t reader(resource_, journal.segments_.at(last_location.segment));
+            std::pmr::vector<char> bytes(resource_);
+            auto read = reader.read_record_bytes(last_location, bytes);
+            if (read.contains_error()) {
+                end.recovery_error = read;
+            } else if (auto last = decode_record(bytes.data(), bytes.size(), resource_);
+                       !last.is_valid() || last.crc32 != end.last_crc) {
+                end.recovery_error =
+                    core::error_t(core::error_code_t::data_corruption,
+                                  std::pmr::string{"wal_reader: the last record of " + db_dir.string() + " (id " +
+                                                       std::to_string(end.last_readable_id) +
+                                                       ") does not decode, so the journal cannot continue from it",
+                                                   resource_});
+            }
+            if (end.recovery_error.contains_error()) {
+                error(log_, "wal_reader , {} , the journal REFUSES every write", end.recovery_error.what);
+            }
+        }
+        journal.ends_.push_back(std::move(end));
 
         auto combined = combine_header_parts(std::move(all_headers));
         if (combined.dropped_groups > 0) {

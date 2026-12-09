@@ -105,10 +105,13 @@ namespace services::wal {
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
 
+        /// \p end is where the startup scan found this database's journal ends; a database with no segment at
+        /// startup starts from an empty one.
         wal_worker_t(std::pmr::memory_resource* resource,
                      log_t& log,
                      configuration::config_wal config,
-                     components::catalog::oid_t database_oid);
+                     components::catalog::oid_t database_oid,
+                     const journal_end_t& end);
 
         ~wal_worker_t();
 
@@ -205,8 +208,8 @@ namespace services::wal {
                                                             &wal_worker_t::write_physical_add_column>;
 
     private:
-        /// Refuses when a segment can't be opened -- skipping one breaks the CRC chain and page_lsn ordering.
-        [[nodiscard]] core::error_t recover_from_disk();
+        /// Continues the journal from \p end without reading it; refuses with the error the scan latched for it.
+        [[nodiscard]] core::error_t resume_from(const journal_end_t& end);
 
         /// Build a segment file path for the given segment index.
         std::filesystem::path segment_path(uint32_t seg_index) const;
@@ -235,7 +238,7 @@ namespace services::wal {
 
         std::unique_ptr<wal_page_writer_t> writer_;
 
-        /// Set when the journal cannot be trusted: recover_from_disk() failed, no segment opens, or a refused COMMIT
+        /// Set when the journal cannot be trusted: the startup scan could not read it in full, no segment opens, or a refused COMMIT
         /// marker could not be taken out. While set, every write and truncate REFUSES.
         core::error_t recovery_error_;
 

@@ -27,6 +27,15 @@ namespace services::wal {
         /// a verified page does not parse into the records its header describes.
         core::result_wrapper_t<std::vector<record_t>> read_all_records(id_t after_id);
 
+        /// read_all_records' walk and refusals, keeping each record's header and where it lies (tagged with
+        /// \p segment, the caller's index for this file) instead of decoding it.
+        core::result_wrapper_t<std::vector<record_header_t>> read_all_headers(uint32_t segment);
+
+        /// The bytes of the record at \p location (its segment field is the caller's), copied across the data areas
+        /// of the pages it spans. Pages are not re-verified: the record's own CRC, checked when it is decoded, covers
+        /// these bytes.
+        core::error_t read_record_bytes(const record_location_t& location, std::pmr::vector<char>& out);
+
         /// Page 0 is the file header, data pages start at index 1. TEST-ONLY OBSERVER: answers
         /// zeros for an unreadable page; production code must use read_verified_page_header.
         wal_page_header_t read_page_header(size_t page_index);
@@ -65,6 +74,11 @@ namespace services::wal {
         size_t page_count() const;
 
     private:
+        // Calls visit(bytes, size, page, offset) for every whole record in page order; visit answers false for a
+        // record that does not decode, which refuses the segment as malformed.
+        template<typename visit_t>
+        core::error_t walk_records(visit_t&& visit);
+
         bool read_page(size_t page_index, char* buf);
         [[nodiscard]] core::error_t malformed(size_t page_index, const char* what) const;
 

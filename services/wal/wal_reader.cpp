@@ -64,18 +64,95 @@ namespace services::wal {
         return refusal;
     }
 
+    wal_journal_t::wal_journal_t(std::pmr::memory_resource* resource)
+        : resource_(resource)
+        , bytes_(resource) {}
+
+    wal_journal_t::wal_journal_t(wal_journal_t&&) noexcept = default;
+    wal_journal_t& wal_journal_t::operator=(wal_journal_t&&) noexcept = default;
+    wal_journal_t::~wal_journal_t() = default;
+
+    void wal_journal_t::clear() {
+        records_.clear();
+        records_.shrink_to_fit();
+        segments_.clear();
+        reader_.reset();
+        bytes_.clear();
+        bytes_.shrink_to_fit();
+    }
+
+    core::error_t wal_journal_t::open_segment(uint32_t segment) {
+        if (reader_ != nullptr && open_segment_ == segment) {
+            return core::error_t::no_error();
+        }
+        reader_ = std::make_unique<wal_page_reader_t>(resource_, segments_.at(segment));
+        open_segment_ = segment;
+        if (!reader_->is_open()) {
+            auto refusal = reader_->open_error();
+            reader_.reset();
+            return refusal;
+        }
+        return core::error_t::no_error();
+    }
+
+    core::result_wrapper_t<record_t> wal_journal_t::load(const record_header_t& header) {
+        OTB_ZONE_N("wal::journal::load");
+        std::vector<record_t> parts;
+        parts.reserve(header.locations.size());
+        for (const auto& location : header.locations) {
+            RETURN_IF_ERROR(open_segment(location.segment));
+            RETURN_IF_ERROR(reader_->read_record_bytes(location, bytes_));
+            auto part = decode_record(bytes_.data(), bytes_.size(), resource_);
+            if (!part.is_valid() || part.id != header.id || part.transaction_id != header.transaction_id) {
+                return core::error_t(core::error_code_t::data_corruption,
+                                     std::pmr::string{"wal: the record with id " + std::to_string(header.id) +
+                                                          " in segment " + segments_.at(location.segment).string() +
+                                                          " does not decode",
+                                                      resource_});
+            }
+            parts.push_back(std::move(part));
+        }
+        if (parts.size() == 1) {
+            parts.front().commit_id = header.commit_id;
+            return std::move(parts.front());
+        }
+        auto combined = combine_record_parts(std::move(parts));
+        if (combined.records.size() != 1) {
+            record_t dropped{resource_};
+            dropped.is_corrupt = true;
+            return dropped;
+        }
+        combined.records.front().commit_id = header.commit_id;
+        return std::move(combined.records.front());
+    }
+
     core::result_wrapper_t<std::vector<record_t>>
     wal_reader_t::read_committed_records(std::set<std::uint64_t>* committed_out, std::uint64_t* txn_id_high_water_out) {
         OTB_ZONE_N("wal::reader::read_committed_records");
-        std::vector<record_t> merged;
+        VALUE_OR_RETURN(auto journal, scan_committed_records(committed_out, txn_id_high_water_out));
+        std::vector<record_t> records;
+        records.reserve(journal.records().size());
+        for (const auto& header : journal.records()) {
+            VALUE_OR_RETURN(auto record, journal.load(header));
+            if (record.is_valid()) {
+                records.push_back(std::move(record));
+            }
+        }
+        return records;
+    }
+
+    core::result_wrapper_t<wal_journal_t> wal_reader_t::scan_committed_records(std::set<std::uint64_t>* committed_out,
+                                                                               std::uint64_t* txn_id_high_water_out) {
+        OTB_ZONE_N("wal::reader::scan_committed_records");
+        wal_journal_t journal(resource_);
 
         std::error_code ec;
         if (!std::filesystem::exists(config_.path, ec)) {
             if (ec) {
                 return listing_refused(config_.path, ec);
             }
-            trace(log_, "wal_reader::read_committed_records , WAL path does not exist : {}", config_.path.string());
-            return merged;
+            trace(log_, "wal_reader::scan_committed_records , WAL path does not exist : {}", config_.path.string());
+            return journal;
         }
 
         auto listed = core::filesystem::list_dir(resource_, config_.path);
@@ -95,33 +172,29 @@ namespace services::wal {
             components::catalog::oid_t db_oid;
             if (!parse_database_dir_name(db_name, db_oid)) {
                 warn(log_,
-                     "wal_reader::read_committed_records , '{}' under the WAL root is not a database oid "
+                     "wal_reader::scan_committed_records , '{}' under the WAL root is not a database oid "
                      "directory , skipping it (the engine never writes this name)",
                      db_name);
                 continue;
             }
-            trace(log_, "wal_reader::read_committed_records , scanning database '{}'", db_name);
+            trace(log_, "wal_reader::scan_committed_records , scanning database '{}'", db_name);
 
-            auto db_records = read_database_segments(entry.path, committed_out, txn_id_high_water_out);
-            if (db_records.has_error()) {
-                return db_records.error();
-            }
-            for (auto& r : db_records.value()) {
-                merged.push_back(std::move(r));
-            }
+            RETURN_IF_ERROR(scan_database_segments(entry.path, journal, committed_out, txn_id_high_water_out));
         }
 
-        std::sort(merged.begin(), merged.end(), [](const record_t& a, const record_t& b) { return a.id < b.id; });
+        std::sort(journal.records_.begin(),
+                  journal.records_.end(),
+                  [](const record_header_t& a, const record_header_t& b) { return a.id < b.id; });
 
-        trace(log_, "wal_reader::read_committed_records , total committed records : {}", merged.size());
-        return merged;
+        trace(log_, "wal_reader::scan_committed_records , total committed records : {}", journal.records_.size());
+        return journal;
     }
 
-    core::result_wrapper_t<std::vector<record_t>>
-    wal_reader_t::read_database_segments(const std::filesystem::path& db_dir,
-                                         std::set<std::uint64_t>* committed_out,
-                                         std::uint64_t* txn_id_high_water_out) {
-        OTB_ZONE_N("wal::reader::read_database_segments");
+    core::error_t wal_reader_t::scan_database_segments(const std::filesystem::path& db_dir,
+                                                       wal_journal_t& journal,
+                                                       std::set<std::uint64_t>* committed_out,
+                                                       std::uint64_t* txn_id_high_water_out) {
+        OTB_ZONE_N("wal::reader::scan_database_segments");
         auto found = find_wal_segments(resource_, db_dir, "wal_");
         if (found.has_error()) {
             error(log_, "wal_reader: {}", found.error().what);
@@ -129,8 +202,7 @@ namespace services::wal {
         }
         const auto& segments = found.value();
 
-        std::vector<record_t> all_records;
-
+        std::vector<record_header_t> all_headers;
         for (const auto& seg_path : segments) {
             OTB_ZONE_N("wal::reader::segment");
             wal_page_reader_t reader(resource_, seg_path);
@@ -147,7 +219,7 @@ namespace services::wal {
                 return reader.open_error();
             }
 
-            // read_all_records still returns every record up to the break (STOP-A); if pages verify
+            // read_all_headers still returns every record up to the break (STOP-A); if pages verify
             // past it, committed transactions sit beyond replay's reach — logged at error, not warn.
             const auto scan = reader.scan_pages();
             const bool chain_ok = scan.chain_intact;
@@ -168,15 +240,18 @@ namespace services::wal {
                      scan.first_broken_page);
             }
 
-            auto seg_records = reader.read_all_records(id_t{0});
-            if (seg_records.has_error()) {
-                return seg_records.error();
+            const auto segment = static_cast<uint32_t>(journal.segments_.size());
+            journal.segments_.push_back(seg_path);
+            auto seg_headers = reader.read_all_headers(segment);
+            if (seg_headers.has_error()) {
+                return seg_headers.error();
             }
-            for (auto& r : seg_records.value()) {
-                if (txn_id_high_water_out != nullptr && r.is_valid() && r.transaction_id > *txn_id_high_water_out) {
-                    *txn_id_high_water_out = r.transaction_id;
+            for (auto& header : seg_headers.value()) {
+                if (txn_id_high_water_out != nullptr && header.is_valid() &&
+                    header.transaction_id > *txn_id_high_water_out) {
+                    *txn_id_high_water_out = header.transaction_id;
                 }
-                all_records.push_back(std::move(r));
+                all_headers.push_back(std::move(header));
             }
 
             if (!chain_ok) {
@@ -184,7 +259,7 @@ namespace services::wal {
             }
         }
 
-        auto combined = combine_record_parts(std::move(all_records));
+        auto combined = combine_header_parts(std::move(all_headers));
         if (combined.dropped_groups > 0) {
             error(log_,
                   "wal_reader , database '{}' holds {} operation(s) whose parts did not all reach the journal , "
@@ -199,13 +274,16 @@ namespace services::wal {
 
         // COMMIT IDS, issued once and never 0.
         if (committed_out != nullptr) {
-            for (const auto& r : committed) {
-                if (r.is_commit_marker() && r.commit_id != 0) {
-                    committed_out->insert(r.commit_id);
+            for (const auto& header : committed) {
+                if (header.is_commit_marker() && header.commit_id != 0) {
+                    committed_out->insert(header.commit_id);
                 }
             }
         }
-        return committed;
+        for (auto& header : committed) {
+            journal.records_.push_back(std::move(header));
+        }
+        return core::error_t::no_error();
     }
 
 } // namespace services::wal

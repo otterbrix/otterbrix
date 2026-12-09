@@ -115,6 +115,7 @@ namespace services::engine {
                 : resource(resource)
                 , log(log.clone())
                 , lock(std::move(lock))
+                , wal_journal(resource)
                 , dispatcher(nullptr, actor_zeta::pmr::deleter_t(resource))
                 , disk(nullptr, actor_zeta::pmr::deleter_t(resource))
                 , wal(nullptr, actor_zeta::pmr::deleter_t(resource))
@@ -143,7 +144,8 @@ namespace services::engine {
             log_t log;
             // Declared before the managers: released only after every one of them is gone.
             directory_lock_t lock;
-            std::vector<wal::record_t> wal_records;
+            // The committed WAL records as headers; replay loads the payloads it applies.
+            wal::wal_journal_t wal_journal;
             // Index txn-log frames are durable before the WAL commit marker, so uncommitted entries need this set.
             std::set<std::uint64_t> commit_ids;
             // The highest transaction id the journal holds, committed or not.
@@ -265,7 +267,7 @@ namespace services::engine {
             auto parts = std::make_unique<engine_parts_t>(resource, log, std::move(lock));
 
             services::wal::wal_reader_t wal_reader(resource, config.wal, parts->log);
-            auto wal_records_result = wal_reader.read_committed_records(&parts->commit_ids, &parts->txn_id_high_water);
+            auto wal_records_result = wal_reader.scan_committed_records(&parts->commit_ids, &parts->txn_id_high_water);
             // Refuses rather than allocating IDs below what's already on disk; writes/deletes nothing.
             if (wal_records_result.has_error()) {
                 error(parts->log,
@@ -276,8 +278,8 @@ namespace services::engine {
                                      "WAL replay could not read a segment, refusing to start: " +
                                          std::string(wal_records_result.error().what.c_str()));
             }
-            parts->wal_records = std::move(wal_records_result.value());
-            trace(parts->log, "engine::prepare - {} WAL records", parts->wal_records.size());
+            parts->wal_journal = std::move(wal_records_result.value());
+            trace(parts->log, "engine::prepare - {} WAL records", parts->wal_journal.records().size());
             return parts;
         }
 
@@ -565,10 +567,12 @@ namespace services::engine {
             disk.set_manager_wal_sync(parts.wal->address());
 
             // System-table records mutate the catalog user-table restore depends on.
-            if (!parts.wal_records.empty()) {
+            if (!parts.wal_journal.records().empty()) {
                 OTB_ZONE_N("engine::replay_wal");
-                std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_t*>> system_by_oid;
-                std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_t*>> user_by_oid;
+                std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_header_t*>>
+                    system_by_oid;
+                std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_header_t*>>
+                    user_by_oid;
                 std::unordered_map<components::catalog::oid_t, components::catalog::oid_t> ns_cache;
                 auto ns_for = [&](components::catalog::oid_t oid) {
                     auto [it, inserted] = ns_cache.try_emplace(oid);
@@ -608,7 +612,7 @@ namespace services::engine {
                 };
                 {
                     OTB_ZONE_N("engine::replay_wal/partition");
-                    for (auto& record : parts.wal_records) {
+                    for (auto& record : parts.wal_journal.records()) {
                         if (!record.is_physical())
                             continue;
                         if (record.table_oid == components::catalog::INVALID_OID) {
@@ -631,12 +635,13 @@ namespace services::engine {
 
                 // Legal only pre-scheduler-start (a running engine would corrupt snapshots); synthesis
                 // mutates manager_disk_t::storages_ with no lock, and a parallel variant TSan-confirmed raced on it.
-                auto replay_one = [&disk, &log](components::catalog::oid_t table_oid,
-                                                components::catalog::oid_t ns_oid,
-                                                std::vector<services::wal::record_t*>& records) {
+                auto replay_one = [&disk, &log, &journal = parts.wal_journal](
+                                      components::catalog::oid_t table_oid,
+                                      components::catalog::oid_t ns_oid,
+                                      std::vector<services::wal::record_header_t*>& headers) -> core::error_t {
                     OTB_ZONE_N("engine::replay_wal/table");
                     OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
-                    OTB_ZONE_VALUE(records.size());
+                    OTB_ZONE_VALUE(headers.size());
                     std::map<std::uint64_t, std::uint64_t> pending_delete_commits;
                     auto commit_delete_group =
                         [&disk, &log](components::catalog::oid_t oid, std::uint64_t txn_id, std::uint64_t commit_id) {
@@ -655,13 +660,23 @@ namespace services::engine {
                                 pending_delete_commits.erase(it);
                             }
                         };
-                    for (auto* r : records) {
+                    for (auto* header : headers) {
+                        VALUE_OR_RETURN(auto loaded, journal.load(*header));
+                        if (!loaded.is_valid()) {
+                            error(log,
+                                  "engine::replay: the operation with WAL id {} for table oid={} has parts that "
+                                  "disagree , it is not replayed",
+                                  header->id,
+                                  static_cast<unsigned>(table_oid));
+                            continue;
+                        }
+                        auto* r = &loaded;
                         switch (r->record_type) {
                             case services::wal::wal_record_type::PHYSICAL_INSERT:
                                 if (!r->physical_data.empty()) {
                                     if (ensure_replay_storage(disk, log, table_oid, ns_oid, *r) ==
                                         replay_storage_t::refused) {
-                                        return;
+                                        return core::error_t::no_error();
                                     }
                                     for (auto& chunk : r->physical_data) {
                                         const auto chunk_count = static_cast<uint64_t>(chunk.size());
@@ -703,7 +718,7 @@ namespace services::engine {
                                 if (!r->physical_data.empty()) {
                                     const auto storage = ensure_replay_storage(disk, log, table_oid, ns_oid, *r);
                                     if (storage == replay_storage_t::refused) {
-                                        return;
+                                        return core::error_t::no_error();
                                     }
                                     // A storage synthesised from this record already has the added column.
                                     if (storage == replay_storage_t::created) {
@@ -812,12 +827,13 @@ namespace services::engine {
                     for (const auto& [txn_id, commit_id] : pending_delete_commits) {
                         commit_delete_group(table_oid, txn_id, commit_id);
                     }
+                    return core::error_t::no_error();
                 };
 
                 {
                     OTB_ZONE_N("engine::replay_wal/system_tables");
                     for (auto& [oid, records] : system_by_oid) {
-                        replay_one(oid, ns_for(oid), records);
+                        RETURN_IF_ERROR(replay_one(oid, ns_for(oid), records));
                     }
                 }
 
@@ -842,7 +858,7 @@ namespace services::engine {
                 {
                     OTB_ZONE_N("engine::replay_wal/user_tables");
                     for (auto& [oid, records] : user_by_oid) {
-                        replay_one(oid, ns_for(oid), records);
+                        RETURN_IF_ERROR(replay_one(oid, ns_for(oid), records));
                     }
                 }
 
@@ -869,7 +885,7 @@ namespace services::engine {
 
             // Both commit-clock halves are raised together, from one frontier, so they never disagree.
             VALUE_OR_RETURN(uint64_t reopen_frontier, disk.max_persisted_commit_id_sync());
-            for (const auto& r : parts.wal_records) {
+            for (const auto& r : parts.wal_journal.records()) {
                 if (r.is_commit_marker() && r.commit_id > reopen_frontier) {
                     reopen_frontier = r.commit_id;
                 }
@@ -936,7 +952,7 @@ namespace services::engine {
         // Only replay needs them; the running engine never reads the journal back.
         {
             OTB_ZONE_N("engine::release_wal_records");
-            parts->wal_records.clear();
+            parts->wal_journal.clear();
             parts->commit_ids.clear();
         }
         {

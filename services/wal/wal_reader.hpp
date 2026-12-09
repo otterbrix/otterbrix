@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -14,6 +15,40 @@
 #include <services/wal/record.hpp>
 
 namespace services::wal {
+
+    class wal_page_reader_t;
+
+    /// The committed records of the journal as headers, sorted by wal_id ascending, and the segments they lie in.
+    /// A record's payload is read back and decoded only by load.
+    class wal_journal_t {
+    public:
+        explicit wal_journal_t(std::pmr::memory_resource* resource);
+        wal_journal_t(wal_journal_t&&) noexcept;
+        wal_journal_t& operator=(wal_journal_t&&) noexcept;
+        ~wal_journal_t();
+
+        [[nodiscard]] std::vector<record_header_t>& records() noexcept { return records_; }
+        [[nodiscard]] const std::vector<record_header_t>& records() const noexcept { return records_; }
+
+        /// The record \p header names, decoded, its parts joined and its commit id filled in. Refuses when it cannot
+        /// be read or does not decode (its CRC included). A part group whose decoded parts disagree is answered as an
+        /// invalid record, which is not replayed: the same group the readers drop.
+        core::result_wrapper_t<record_t> load(const record_header_t& header);
+
+        void clear();
+
+    private:
+        friend class wal_reader_t;
+
+        core::error_t open_segment(uint32_t segment);
+
+        std::pmr::memory_resource* resource_;
+        std::vector<record_header_t> records_;
+        std::vector<std::filesystem::path> segments_;
+        std::unique_ptr<wal_page_reader_t> reader_;
+        uint32_t open_segment_{0};
+        std::pmr::vector<char> bytes_;
+    };
 
     /// Standalone, non-actor WAL reader: used by base_spaces.cpp during startup recovery, before
     /// the actor system is running.
@@ -39,14 +74,21 @@ namespace services::wal {
         read_committed_records(std::set<std::uint64_t>* committed_out = nullptr,
                                std::uint64_t* txn_id_high_water_out = nullptr);
 
+        /// read_committed_records without decoding: the same records, same refusals and same out-parameters, as
+        /// headers whose payloads wal_journal_t::load reads back.
+        core::result_wrapper_t<wal_journal_t> scan_committed_records(std::set<std::uint64_t>* committed_out = nullptr,
+                                                                     std::uint64_t* txn_id_high_water_out = nullptr);
+
     private:
         core::error_t listing_refused(const std::filesystem::path& dir, const std::error_code& ec);
 
-        /// committed_out, when non-null, receives this database's committed COMMIT IDS; txn_id_high_water_out, when
-        /// non-null, is raised to the highest transaction id of any record read.
-        core::result_wrapper_t<std::vector<record_t>> read_database_segments(const std::filesystem::path& db_dir,
-                                                                             std::set<std::uint64_t>* committed_out,
-                                                                             std::uint64_t* txn_id_high_water_out);
+        /// Appends this database's segments and committed headers to \p journal. committed_out, when non-null,
+        /// receives this database's committed COMMIT IDS; txn_id_high_water_out, when non-null, is raised to the
+        /// highest transaction id of any record read.
+        core::error_t scan_database_segments(const std::filesystem::path& db_dir,
+                                             wal_journal_t& journal,
+                                             std::set<std::uint64_t>* committed_out,
+                                             std::uint64_t* txn_id_high_water_out);
 
         std::pmr::memory_resource* resource_;
         configuration::config_wal config_;

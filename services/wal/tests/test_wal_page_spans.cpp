@@ -171,6 +171,25 @@ namespace {
                 }
             }
         }
+
+        // The header walk finds the same records, and each location reads back exactly the bytes written.
+        auto headers = reader.read_all_headers(7);
+        if (headers.has_error()) {
+            FAIL("read_all_headers refused: " << headers.error().what);
+        }
+        REQUIRE(headers.value().size() == expected.size());
+        std::pmr::vector<char> bytes(&resource);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto& e = expected[i];
+            const auto& header = headers.value()[i];
+            INFO("header " << i << " id " << e.id << " size " << e.bytes.size());
+            REQUIRE(header.id == e.id);
+            REQUIRE(static_cast<size_t>(header.size) == e.bytes.size());
+            REQUIRE(header.locations.size() == 1);
+            REQUIRE(header.locations.front().segment == 7);
+            REQUIRE_FALSE(reader.read_record_bytes(header.locations.front(), bytes).contains_error());
+            REQUIRE(std::vector<char>(bytes.begin(), bytes.end()) == e.bytes);
+        }
     }
 
     template<typename Edit>

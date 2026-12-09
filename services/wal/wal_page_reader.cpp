@@ -148,8 +148,8 @@ namespace services::wal {
     // fit spills into the next page. PARTIAL_CONT alone cannot say whether a page starts with a spill or ends with
     // one, so a page continues the previous one exactly when that page spills and this page's page_lsn names the
     // spilled record (ids are unique, and a page appended after a restart starts past every id already written).
-    core::result_wrapper_t<std::vector<record_t>> wal_page_reader_t::read_all_records(id_t after_id) {
-        OTB_ZONE_N("wal::page_reader::read_all_records");
+    template<typename visit_t>
+    core::error_t wal_page_reader_t::walk_records(visit_t&& visit) {
         // AN UNREADABLE SEGMENT IS NOT AN EMPTY ONE. Returning {} here is what made every
         // committed transaction living in this segment disappear from startup replay in
         // silence; the caller now has to look at the refusal before it looks at the rows.
@@ -157,8 +157,9 @@ namespace services::wal {
             return open_error_;
         }
 
-        std::vector<record_t> records;
         const size_t count = page_count();
+        size_t span_page = 0;
+        uint32_t span_offset = 0;
 
         std::pmr::vector<char> span(resource_);
         bool prev_spills = false;
@@ -193,13 +194,9 @@ namespace services::wal {
             const bool ends_span = (hdr.flags & PAGE_PARTIAL_END) != 0;
             const bool continues = prev_spills && hdr.page_lsn == prev_end_lsn;
 
-            auto take = [&](const char* rec, size_t size) -> core::error_t {
-                auto r = decode_record(rec, size, resource_);
-                if (!r.is_valid()) {
+            auto take = [&](const char* rec, size_t size, size_t page, uint32_t at) -> core::error_t {
+                if (!visit(rec, size, page, at)) {
                     return malformed(pi, "holds a record that does not decode");
-                }
-                if (r.id > after_id) {
-                    records.push_back(std::move(r));
                 }
                 return core::error_t::no_error();
             };
@@ -212,6 +209,11 @@ namespace services::wal {
                 // A crash cut the spilled record short and this page was appended after the restart.
                 span.clear();
             } else {
+                // A page filled exactly yet flagged as spilling: the next record starts here, through this path.
+                if (span.empty()) {
+                    span_page = pi;
+                    span_offset = 0;
+                }
                 if (span.size() < sizeof(uint32_t)) {
                     offset = std::min(sizeof(uint32_t) - span.size(), data_size);
                     span.insert(span.end(), data, data + offset);
@@ -227,7 +229,7 @@ namespace services::wal {
                         if (!ends_span) {
                             return malformed(pi, "completes a spilled record without PARTIAL_END");
                         }
-                        if (auto err = take(span.data(), total); err.contains_error()) {
+                        if (auto err = take(span.data(), total, span_page, span_offset); err.contains_error()) {
                             return err;
                         }
                         span.clear();
@@ -255,7 +257,7 @@ namespace services::wal {
                 if (total > data_size - offset) {
                     break;
                 }
-                if (auto err = take(data + offset, total); err.contains_error()) {
+                if (auto err = take(data + offset, total, pi, static_cast<uint32_t>(offset)); err.contains_error()) {
                     return err;
                 }
                 ++whole;
@@ -269,12 +271,84 @@ namespace services::wal {
                     return malformed(pi, "has bytes after its last whole record and does not spill");
                 }
                 span.assign(data + offset, data + data_size);
+                span_page = pi;
+                span_offset = static_cast<uint32_t>(offset);
             }
             prev_spills = spills;
             prev_end_lsn = hdr.page_end_lsn;
         }
 
+        return core::error_t::no_error();
+    }
+
+    core::result_wrapper_t<std::vector<record_t>> wal_page_reader_t::read_all_records(id_t after_id) {
+        OTB_ZONE_N("wal::page_reader::read_all_records");
+        std::vector<record_t> records;
+        auto walked = walk_records([&](const char* rec, size_t size, size_t, uint32_t) {
+            auto record = decode_record(rec, size, resource_);
+            if (!record.is_valid()) {
+                return false;
+            }
+            if (record.id > after_id) {
+                records.push_back(std::move(record));
+            }
+            return true;
+        });
+        if (walked.contains_error()) {
+            return walked;
+        }
         return records;
+    }
+
+    core::result_wrapper_t<std::vector<record_header_t>> wal_page_reader_t::read_all_headers(uint32_t segment) {
+        OTB_ZONE_N("wal::page_reader::read_all_headers");
+        std::vector<record_header_t> headers;
+        auto walked = walk_records([&](const char* rec, size_t size, size_t page, uint32_t at) {
+            auto header = decode_record_header(rec, size, resource_);
+            if (!header.is_valid()) {
+                return false;
+            }
+            header.locations.push_back(record_location_t{segment, page, at, size});
+            headers.push_back(std::move(header));
+            return true;
+        });
+        if (walked.contains_error()) {
+            return walked;
+        }
+        return headers;
+    }
+
+    core::error_t wal_page_reader_t::read_record_bytes(const record_location_t& location, std::pmr::vector<char>& out) {
+        if (!is_open()) {
+            return open_error_;
+        }
+        out.clear();
+        out.reserve(location.size);
+        alignas(4096) char page_buf[PAGE_SIZE];
+        size_t page = location.page;
+        size_t offset = location.offset;
+        while (out.size() < location.size) {
+            if (page == 0 || page > page_count() || !read_page(page, page_buf)) {
+                std::pmr::string message{resource_};
+                message.append("wal segment ");
+                message.append(path_.string());
+                message.append(", data page ");
+                message.append(std::to_string(page));
+                message.append(" could not be read back for a record the scan found on it");
+                return core::error_t(core::error_code_t::io_error, std::move(message));
+            }
+            wal_page_header_t hdr;
+            std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
+            if (hdr.data_size > PAGE_DATA_SIZE || offset >= hdr.data_size) {
+                return malformed(page, "no longer holds a record the scan found on it");
+            }
+            const size_t take = std::min<size_t>(location.size - out.size(), hdr.data_size - offset);
+            const char* data = page_buf + PAGE_HEADER_SIZE + offset;
+            out.insert(out.end(), data, data + take);
+            ++page;
+            offset = 0;
+        }
+        return core::error_t::no_error();
     }
 
 } // namespace services::wal

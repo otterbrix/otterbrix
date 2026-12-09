@@ -738,74 +738,114 @@ namespace services::wal {
         return rec;
     }
 
-    combined_records_t combine_record_parts(std::vector<record_t>&& records) {
-        using group_key_t = std::tuple<id_t, uint64_t, uint32_t, uint8_t>;
-        const auto key_of = [](const record_t& record) {
-            return group_key_t{record.id,
-                               record.transaction_id,
-                               static_cast<uint32_t>(record.table_oid),
-                               static_cast<uint8_t>(record.record_type)};
-        };
-        std::map<group_key_t, std::vector<std::size_t>> groups;
-        for (std::size_t index = 0; index < records.size(); ++index) {
-            if (records[index].is_part()) {
-                groups[key_of(records[index])].push_back(index);
-            }
+    record_header_t decode_record_header(const char* data, size_t len, std::pmr::memory_resource* resource) {
+        record_header_t header{resource};
+
+        // Minimum valid record is a COMMIT at 37 bytes.
+        if (len < 37) {
+            header.is_corrupt = true;
+            return header;
         }
 
-        // Whole: as many parts as each names, every index once, all valid and of one shape.
-        const auto whole = [&records](std::vector<std::size_t>& members) {
-            const auto& first = records[members.front()];
-            if (members.size() != first.part_count) {
-                return false;
-            }
-            std::sort(members.begin(), members.end(), [&records](std::size_t left, std::size_t right) {
-                return records[left].part_index < records[right].part_index;
-            });
-            for (std::size_t position = 0; position < members.size(); ++position) {
-                const auto& part = records[members[position]];
-                if (!part.is_valid() || part.part_index != position || part.part_count != first.part_count ||
-                    part.sub_id != first.sub_id || part.physical_attoids != first.physical_attoids) {
-                    return false;
-                }
-            }
-            return true;
-        };
+        const char* ptr = data;
+        const uint32_t body_size = read_le32(ptr);
+        ptr += 4;
+        if (4 + size_t{body_size} + 4 > len) {
+            header.is_corrupt = true;
+            return header;
+        }
+        header.size = static_cast<size_tt>(4 + body_size + 4);
+        header.crc32 = read_le32(ptr + body_size);
 
-        combined_records_t combined;
-        combined.records.reserve(records.size());
-        for (std::size_t index = 0; index < records.size(); ++index) {
-            if (!records[index].is_part()) {
-                combined.records.push_back(std::move(records[index]));
-                continue;
+        ptr += 4; // last_crc32
+        header.id = read_le64(ptr);
+        ptr += 8;
+        header.transaction_id = read_le64(ptr);
+        ptr += 8;
+        header.record_type = static_cast<wal_record_type>(*reinterpret_cast<const uint8_t*>(ptr));
+        ptr += 1;
+
+        if (header.is_commit_marker() || header.is_rollback_to_marker()) {
+            if (header.crc32 != compute_crc(data + 4, body_size)) {
+                header.is_corrupt = true;
+                return header;
             }
-            auto group = groups.find(key_of(records[index]));
-            if (group == groups.end()) {
-                continue; // already joined, or dropped, at its first part
+            const uint64_t value = read_le64(ptr);
+            if (header.is_commit_marker()) {
+                header.commit_id = value;
+            } else {
+                header.sub_id = value;
             }
-            auto members = std::move(group->second);
-            groups.erase(group);
-            if (!whole(members)) {
-                ++combined.dropped_groups;
-                continue;
+            return header;
+        }
+
+        switch (whole_record_type(header.record_type)) {
+            case wal_record_type::PHYSICAL_INSERT:
+            case wal_record_type::PHYSICAL_ADD_COLUMN:
+            case wal_record_type::PHYSICAL_DELETE:
+            case wal_record_type::PHYSICAL_UPDATE:
+                break;
+            default:
+                header.is_corrupt = true;
+                return header;
+        }
+        if (static_cast<size_t>(body_size) < DML_FIXED_HEADER) {
+            header.is_corrupt = true;
+            return header;
+        }
+
+        header.table_oid = components::catalog::oid_t{read_le32(ptr)};
+        ptr += 4;
+        header.sub_id = read_le64(ptr);
+        ptr += 8;
+        header.physical_row_start = read_le64(ptr);
+        ptr += 8;
+        header.physical_row_count = read_le64(ptr);
+        ptr += 8;
+        const uint32_t payload_size = read_le32(ptr);
+        ptr += 4;
+        if (static_cast<size_t>(DML_FIXED_HEADER + payload_size) != body_size) {
+            header.is_corrupt = true;
+            return header;
+        }
+
+        if (header.is_part()) {
+            if (payload_size < PART_PREFIX_BYTES) {
+                header.is_corrupt = true;
+                return header;
             }
-            record_t joined = std::move(records[members.front()]);
-            for (std::size_t position = 1; position < members.size(); ++position) {
-                auto& part = records[members[position]];
+            header.part_index = read_le32(ptr);
+            header.part_count = read_le32(ptr + 4);
+            if (header.part_count < 2 || header.part_index >= header.part_count) {
+                header.is_corrupt = true;
+                return header;
+            }
+        }
+        return header;
+    }
+
+    combined_records_t combine_record_parts(std::vector<record_t>&& records) {
+        return combine_parts(
+            std::move(records),
+            [](const record_t& first, const record_t& part) { return part.physical_attoids == first.physical_attoids; },
+            [](record_t& joined, record_t& part) {
                 for (auto& chunk : part.physical_data) {
                     joined.physical_data.push_back(std::move(chunk));
                 }
                 joined.physical_row_ids.insert(joined.physical_row_ids.end(),
                                                part.physical_row_ids.begin(),
                                                part.physical_row_ids.end());
-                joined.physical_row_count += part.physical_row_count;
-            }
-            joined.record_type = whole_record_type(joined.record_type);
-            joined.part_index = 0;
-            joined.part_count = 1;
-            combined.records.push_back(std::move(joined));
-        }
-        return combined;
+            });
+    }
+
+    // The column ids are payload; load compares them when it joins the decoded parts.
+    combined_headers_t combine_header_parts(std::vector<record_header_t>&& headers) {
+        return combine_parts(
+            std::move(headers),
+            [](const record_header_t&, const record_header_t&) { return true; },
+            [](record_header_t& joined, record_header_t& part) {
+                joined.locations.insert(joined.locations.end(), part.locations.begin(), part.locations.end());
+            });
     }
 
     crc32_t extract_crc(const buffer_t& buffer) { return extract_crc(buffer.data(), buffer.size()); }

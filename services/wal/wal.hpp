@@ -35,7 +35,9 @@ namespace services::wal {
     // apart once): a record is committed only when a COMMIT marker for the same txn sits at a
     // STRICTLY GREATER wal id. That is sound only because no txn id the journal still holds is issued
     // again: startup seeds the id counter past every journaled record (wal_reader_t's txn_id_high_water_out).
-    [[nodiscard]] inline std::vector<record_t> filter_committed_records(std::vector<record_t>&& records) {
+    // record_type is record_t or record_header_t.
+    template<typename record_type>
+    [[nodiscard]] std::vector<record_type> filter_committed_records(std::vector<record_type>&& records) {
         struct commit_marker_t {
             id_t wal_id;
             std::uint64_t commit_id;
@@ -54,7 +56,7 @@ namespace services::wal {
                 rollbacks_by_txn[r.transaction_id].push_back(rollback_to_marker_t{r.id, r.sub_id});
             }
         }
-        const auto rolled_back = [&rollbacks_by_txn](const record_t& r, id_t commit_wal_id) {
+        const auto rolled_back = [&rollbacks_by_txn](const record_type& r, id_t commit_wal_id) {
             const auto it = rollbacks_by_txn.find(r.transaction_id);
             if (it == rollbacks_by_txn.end()) {
                 return false;
@@ -71,7 +73,7 @@ namespace services::wal {
                       [](const commit_marker_t& lhs, const commit_marker_t& rhs) { return lhs.wal_id < rhs.wal_id; });
         }
 
-        std::vector<record_t> result;
+        std::vector<record_type> result;
         result.reserve(records.size());
         for (auto& r : records) {
             if (!r.is_valid() || r.is_rollback_to_marker()) {

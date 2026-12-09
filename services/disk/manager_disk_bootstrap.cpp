@@ -163,6 +163,8 @@ namespace services::disk {
 
         auto bootstrap_one = [&](const components::catalog::system_table_def_t& def) -> core::result_wrapper_t<bool> {
             const auto tbl_oid = def.relation_oid;
+            OTB_ZONE_N("disk::bootstrap::system_table");
+            OTB_ZONE_VALUE(static_cast<unsigned>(tbl_oid));
             if (boot_entry(boot, tbl_oid) != nullptr) {
                 return false;
             }
@@ -1346,6 +1348,7 @@ namespace services::disk {
 
     core::result_wrapper_t<char> manager_disk_t::relkind_for_oid_sync(const bootstrap_t& boot,
                                                                       components::catalog::oid_t table_oid) {
+        OTB_ZONE_N("disk::bootstrap::relkind_for_oid");
         char result = '\0';
         auto* entry = boot_entry(boot, pg_class_oid);
         if (entry == nullptr) {
@@ -1398,6 +1401,7 @@ namespace services::disk {
 
     components::catalog::oid_t manager_disk_t::relnamespace_for_oid_sync(const bootstrap_t& boot,
                                                                          components::catalog::oid_t table_oid) {
+        OTB_ZONE_N("disk::bootstrap::relnamespace_for_oid");
         auto result = catalog::INVALID_OID;
         auto* entry = boot_entry(boot, pg_class_oid);
         if (entry == nullptr) {

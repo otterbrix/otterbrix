@@ -862,7 +862,9 @@ namespace services::wal {
         bool resume_segment_broken = false;
 
         for (const auto& seg_path : segments) {
+            OTB_ZONE_N("wal::recover_from_disk/segment");
             wal_page_reader_t reader(this->resource(), seg_path);
+            OTB_ZONE_VALUE(reader.page_count());
 
             // An unopenable segment can't fold into the same branch as a CRC break: a break still lets intact pages
             // vouch for their page_end_lsn, but an unopened segment yields nothing, so max_wal_id would land below

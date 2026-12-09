@@ -609,6 +609,7 @@ namespace services::index {
                                                         components::index::keys_base_storage_t keys,
                                                         std::pmr::set<std::uint64_t> commit_ids) {
         OTB_ZONE_N("index_manager::bootstrap_index_sync");
+        OTB_ZONE_VALUE(static_cast<unsigned>(index_oid));
         // Mirrors create_index's gates and agent-first order (see there for why each gate exists).
         auto it = indexes_per_oid_.find(table_oid);
         if (it == indexes_per_oid_.end()) {

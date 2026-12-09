@@ -359,12 +359,18 @@ namespace services::engine {
         }
 
         core::error_t bootstrap_indexes(engine_parts_t& parts, const services::bootstrap_token_t& token) {
+            OTB_ZONE_N("engine::bootstrap_indexes");
             auto& log = parts.log;
             services::disk::manager_disk_t::bootstrap_t disk{*parts.disk, token};
             services::index::manager_index_t::bootstrap_t index{*parts.index, token};
             auto live_tables = disk.scan_live_table_oids_sync();
-            for (auto oid : live_tables) {
-                index.bootstrap_engine_sync(oid);
+            {
+                OTB_ZONE_N("engine::bootstrap_indexes/engines");
+                for (auto oid : live_tables) {
+                    OTB_ZONE_N("engine::bootstrap_indexes/engine");
+                    OTB_ZONE_VALUE(static_cast<unsigned>(oid));
+                    index.bootstrap_engine_sync(oid);
+                }
             }
 
             std::size_t indexes_wired = 0;
@@ -560,6 +566,7 @@ namespace services::engine {
 
             // System-table records mutate the catalog user-table restore depends on.
             if (!parts.wal_records.empty()) {
+                OTB_ZONE_N("engine::replay_wal");
                 std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_t*>> system_by_oid;
                 std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_t*>> user_by_oid;
                 std::unordered_map<components::catalog::oid_t, components::catalog::oid_t> ns_cache;
@@ -599,23 +606,26 @@ namespace services::engine {
                     it->second = probed.value();
                     return it->second;
                 };
-                for (auto& record : parts.wal_records) {
-                    if (!record.is_physical())
-                        continue;
-                    if (record.table_oid == components::catalog::INVALID_OID) {
-                        continue;
-                    }
-                    const auto cp_id = cp_for(record.table_oid);
-                    if (!cp_id.has_value()) {
-                        continue;
-                    }
-                    if (*cp_id > services::wal::id_t{0} && record.id <= *cp_id) {
-                        continue;
-                    }
-                    if (record.table_oid < components::catalog::FIRST_USER_OID) {
-                        system_by_oid[record.table_oid].push_back(&record);
-                    } else {
-                        user_by_oid[record.table_oid].push_back(&record);
+                {
+                    OTB_ZONE_N("engine::replay_wal/partition");
+                    for (auto& record : parts.wal_records) {
+                        if (!record.is_physical())
+                            continue;
+                        if (record.table_oid == components::catalog::INVALID_OID) {
+                            continue;
+                        }
+                        const auto cp_id = cp_for(record.table_oid);
+                        if (!cp_id.has_value()) {
+                            continue;
+                        }
+                        if (*cp_id > services::wal::id_t{0} && record.id <= *cp_id) {
+                            continue;
+                        }
+                        if (record.table_oid < components::catalog::FIRST_USER_OID) {
+                            system_by_oid[record.table_oid].push_back(&record);
+                        } else {
+                            user_by_oid[record.table_oid].push_back(&record);
+                        }
                     }
                 }
 
@@ -624,6 +634,9 @@ namespace services::engine {
                 auto replay_one = [&disk, &log](components::catalog::oid_t table_oid,
                                                 components::catalog::oid_t ns_oid,
                                                 std::vector<services::wal::record_t*>& records) {
+                    OTB_ZONE_N("engine::replay_wal/table");
+                    OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
+                    OTB_ZONE_VALUE(records.size());
                     std::map<std::uint64_t, std::uint64_t> pending_delete_commits;
                     auto commit_delete_group =
                         [&disk, &log](components::catalog::oid_t oid, std::uint64_t txn_id, std::uint64_t commit_id) {
@@ -801,8 +814,11 @@ namespace services::engine {
                     }
                 };
 
-                for (auto& [oid, records] : system_by_oid) {
-                    replay_one(oid, ns_for(oid), records);
+                {
+                    OTB_ZONE_N("engine::replay_wal/system_tables");
+                    for (auto& [oid, records] : system_by_oid) {
+                        replay_one(oid, ns_for(oid), records);
+                    }
                 }
 
                 // pg_class is final only now; earlier namespace answers were against a partial catalog.
@@ -823,8 +839,11 @@ namespace services::engine {
                 }
 
                 // Sequential: a parallel variant TSan-confirmed raced on manager_disk_t::storages_.
-                for (auto& [oid, records] : user_by_oid) {
-                    replay_one(oid, ns_for(oid), records);
+                {
+                    OTB_ZONE_N("engine::replay_wal/user_tables");
+                    for (auto& [oid, records] : user_by_oid) {
+                        replay_one(oid, ns_for(oid), records);
+                    }
                 }
 
                 uint64_t physical_count = 0;
@@ -915,11 +934,17 @@ namespace services::engine {
             return err;
         }
         // Only replay needs them; the running engine never reads the journal back.
-        parts->wal_records.clear();
-        parts->commit_ids.clear();
-        parts->schedulers.exec->start();
-        parts->schedulers.general->start();
-        parts->schedulers.disk->start();
+        {
+            OTB_ZONE_N("engine::release_wal_records");
+            parts->wal_records.clear();
+            parts->commit_ids.clear();
+        }
+        {
+            OTB_ZONE_N("engine::start_pools");
+            parts->schedulers.exec->start();
+            parts->schedulers.general->start();
+            parts->schedulers.disk->start();
+        }
         trace(parts->log, "engine::start complete");
         return engine_t{std::move(parts)};
     }

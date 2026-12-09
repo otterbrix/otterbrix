@@ -132,7 +132,9 @@ namespace services::wal {
         std::vector<record_t> all_records;
 
         for (const auto& seg_path : segments) {
+            OTB_ZONE_N("wal::reader::segment");
             wal_page_reader_t reader(resource_, seg_path);
+            OTB_ZONE_VALUE(reader.page_count());
 
             // Unlike a CRC break (yields every record before it), an unopened segment yields NOTHING
             // while later ones open fine, opening a HOLE if replay continued; refuse instead.

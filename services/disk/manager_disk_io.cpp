@@ -348,6 +348,7 @@ namespace services::disk {
                                            const std::filesystem::path& otbx_path,
                                            std::vector<components::table::column_definition_t> catalog_columns) {
         OTB_ZONE_N("manager_disk::load_storage_disk_sync");
+        OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
         trace(log_,
               "manager_disk_t::load_storage_disk_sync , oid : {} , path : {}",
               static_cast<unsigned>(table_oid),

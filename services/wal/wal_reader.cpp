@@ -64,30 +64,21 @@ namespace services::wal {
         return refusal;
     }
 
-    wal_journal_t::wal_journal_t(std::pmr::memory_resource* resource)
+    wal_record_loader_t::wal_record_loader_t(std::pmr::memory_resource* resource,
+                                             std::shared_ptr<const segment_paths_t> segments)
         : resource_(resource)
-        , ends_(resource)
+        , segments_(std::move(segments))
         , bytes_(resource) {}
 
-    wal_journal_t::wal_journal_t(wal_journal_t&&) noexcept = default;
-    wal_journal_t& wal_journal_t::operator=(wal_journal_t&&) noexcept = default;
-    wal_journal_t::~wal_journal_t() = default;
+    wal_record_loader_t::wal_record_loader_t(wal_record_loader_t&&) noexcept = default;
+    wal_record_loader_t& wal_record_loader_t::operator=(wal_record_loader_t&&) noexcept = default;
+    wal_record_loader_t::~wal_record_loader_t() = default;
 
-    void wal_journal_t::clear() {
-        records_.clear();
-        records_.shrink_to_fit();
-        segments_.clear();
-        ends_.clear();
-        reader_.reset();
-        bytes_.clear();
-        bytes_.shrink_to_fit();
-    }
-
-    core::error_t wal_journal_t::open_segment(uint32_t segment) {
+    core::error_t wal_record_loader_t::open_segment(uint32_t segment) {
         if (reader_ != nullptr && open_segment_ == segment) {
             return core::error_t::no_error();
         }
-        reader_ = std::make_unique<wal_page_reader_t>(resource_, segments_.at(segment));
+        reader_ = std::make_unique<wal_page_reader_t>(resource_, segments_->at(segment));
         open_segment_ = segment;
         if (!reader_->is_open()) {
             auto refusal = reader_->open_error();
@@ -97,18 +88,23 @@ namespace services::wal {
         return core::error_t::no_error();
     }
 
-    core::result_wrapper_t<record_t> wal_journal_t::load(const record_header_t& header) {
+    core::result_wrapper_t<record_t> wal_record_loader_t::load(const record_header_t& header) {
+        return load(header, resource_);
+    }
+
+    core::result_wrapper_t<record_t> wal_record_loader_t::load(const record_header_t& header,
+                                                               std::pmr::memory_resource* record_resource) {
         OTB_ZONE_N("wal::journal::load");
         std::vector<record_t> parts;
         parts.reserve(header.locations.size());
         for (const auto& location : header.locations) {
             RETURN_IF_ERROR(open_segment(location.segment));
             RETURN_IF_ERROR(reader_->read_record_bytes(location, bytes_));
-            auto part = decode_record(bytes_.data(), bytes_.size(), resource_);
+            auto part = decode_record(bytes_.data(), bytes_.size(), record_resource);
             if (!part.is_valid() || part.id != header.id || part.transaction_id != header.transaction_id) {
                 return core::error_t(core::error_code_t::data_corruption,
                                      std::pmr::string{"wal: the record with id " + std::to_string(header.id) +
-                                                          " in segment " + segments_.at(location.segment).string() +
+                                                          " in segment " + segments_->at(location.segment).string() +
                                                           " does not decode",
                                                       resource_});
             }
@@ -120,12 +116,36 @@ namespace services::wal {
         }
         auto combined = combine_record_parts(std::move(parts));
         if (combined.records.size() != 1) {
-            record_t dropped{resource_};
+            record_t dropped{record_resource};
             dropped.is_corrupt = true;
             return dropped;
         }
         combined.records.front().commit_id = header.commit_id;
         return std::move(combined.records.front());
+    }
+
+    wal_journal_t::wal_journal_t(std::pmr::memory_resource* resource)
+        : resource_(resource)
+        , segments_(std::make_shared<segment_paths_t>())
+        , ends_(resource) {}
+
+    wal_journal_t::wal_journal_t(wal_journal_t&&) noexcept = default;
+    wal_journal_t& wal_journal_t::operator=(wal_journal_t&&) noexcept = default;
+    wal_journal_t::~wal_journal_t() = default;
+
+    void wal_journal_t::clear() {
+        records_.clear();
+        records_.shrink_to_fit();
+        segments_ = std::make_shared<segment_paths_t>();
+        ends_.clear();
+        loader_.reset();
+    }
+
+    core::result_wrapper_t<record_t> wal_journal_t::load(const record_header_t& header) {
+        if (loader_ == nullptr) {
+            loader_ = std::make_unique<wal_record_loader_t>(resource_, segments_);
+        }
+        return loader_->load(header);
     }
 
     core::result_wrapper_t<std::vector<record_t>>
@@ -247,8 +267,8 @@ namespace services::wal {
 
             // One read of the segment: the headers up to the break, and the scan of every page; if pages verify past
             // the break, committed transactions sit beyond replay's reach — logged at error, not warn.
-            const auto segment = static_cast<uint32_t>(journal.segments_.size());
-            journal.segments_.push_back(seg_path);
+            const auto segment = static_cast<uint32_t>(journal.segments_->size());
+            journal.segments_->push_back(seg_path);
             wal_page_reader_t::segment_scan_t scan;
             auto seg_headers = reader.read_all_headers(segment, &scan);
             if (seg_headers.has_error()) {
@@ -311,7 +331,7 @@ namespace services::wal {
 
         // The walk checks only markers' CRCs; the record the chain continues from is decoded, so its CRC is checked.
         if (has_last && !end.recovery_error.contains_error()) {
-            wal_page_reader_t reader(resource_, journal.segments_.at(last_location.segment));
+            wal_page_reader_t reader(resource_, journal.segments_->at(last_location.segment));
             std::pmr::vector<char> bytes(resource_);
             auto read = reader.read_record_bytes(last_location, bytes);
             if (read.contains_error()) {

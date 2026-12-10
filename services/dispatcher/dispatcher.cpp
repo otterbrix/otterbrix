@@ -64,6 +64,7 @@ namespace services::dispatcher {
             actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::on_subscriber_empty>,
             actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::begin_shutdown>,
             actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::close_session>,
+            actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::recover_tables>,
         };
 
         constexpr bool behavior_covers_all_implements() noexcept {
@@ -347,6 +348,10 @@ namespace services::dispatcher {
             }
             case actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::close_session>: {
                 co_await actor_zeta::dispatch(this, &manager_dispatcher_t::close_session, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::recover_tables>: {
+                co_await actor_zeta::dispatch(this, &manager_dispatcher_t::recover_tables, msg);
                 break;
             }
             default:
@@ -973,6 +978,34 @@ namespace services::dispatcher {
         }
         session_settings_.erase(session);
         prepared_statements_.erase(session);
+    }
+
+    manager_dispatcher_t::unique_future<core::error_t>
+    manager_dispatcher_t::recover_tables(std::vector<services::disk::table_recovery_t> jobs) {
+        std::pmr::vector<actor_zeta::unique_future<core::error_t>> recovered(resource());
+        {
+            OTB_ZONE_N("dispatcher::recover_tables");
+            OTB_ZONE_VALUE(jobs.size());
+            recovered.reserve(jobs.size());
+            for (std::size_t job = 0; job < jobs.size(); ++job) {
+                const auto executor = job % executor_addresses_.size();
+                auto [needs_sched, fut] = actor_zeta::otterbrix::send(executor_addresses_[executor],
+                                                                      &collection::executor::executor_t::recover_table,
+                                                                      std::move(jobs[job]));
+                if (needs_sched && executors_[executor]) {
+                    scheduler_->enqueue(executors_[executor].get());
+                }
+                recovered.push_back(std::move(fut));
+            }
+        }
+        core::error_t first_refusal = core::error_t::no_error();
+        for (auto& fut : recovered) {
+            auto err = co_await std::move(fut);
+            if (err.contains_error() && !first_refusal.contains_error()) {
+                first_refusal = std::move(err);
+            }
+        }
+        co_return first_refusal;
     }
 
     manager_dispatcher_t::unique_future<core::error_t>

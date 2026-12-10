@@ -76,6 +76,7 @@
 #include <components/planner/view_expansion.hpp>
 #include <components/sql/transformer/utils.hpp>
 #include <core/executor.hpp>
+#include <core/pmr.hpp>
 #include <core/tracy/tracy.hpp>
 #include <services/collection/view_definition.hpp>
 #include <services/dispatcher/dispatcher.hpp>
@@ -134,6 +135,7 @@ namespace services::collection::executor {
             actor_zeta::msg_id<executor_t, &executor_t::execute_plan_full>,
             actor_zeta::msg_id<executor_t, &executor_t::apply_registry_changes>,
             actor_zeta::msg_id<executor_t, &executor_t::set_explain_renderer>,
+            actor_zeta::msg_id<executor_t, &executor_t::recover_table>,
         };
 
         constexpr bool behavior_covers_all_implements() noexcept {
@@ -320,6 +322,98 @@ namespace services::collection::executor {
         }
     }
 
+    namespace {
+        // A batch is sent once it holds this many records or this many encoded bytes, whichever comes first.
+        constexpr std::size_t RECOVERY_BATCH_RECORDS = 256;
+        constexpr uint64_t RECOVERY_BATCH_BYTES = uint64_t{8} << 20U;
+
+        // A batch's records with the arena they are decoded on. Replaced whole: pmr move-assignment keeps the old
+        // allocator, so a vector reused for the next batch would still allocate from the released arena.
+        struct recovery_batch_t {
+            explicit recovery_batch_t(std::pmr::memory_resource* upstream)
+                : arena(upstream)
+                , records(&arena) {}
+
+            core::pmr::arena_resource_t arena;
+            std::pmr::vector<services::wal::record_t> records;
+            uint64_t bytes{0};
+        };
+    } // namespace
+
+    executor_t::unique_future<core::error_t> executor_t::recover_table(services::disk::table_recovery_t job) {
+        OTB_ZONE_N("executor::recover_table");
+        const auto table_oid = job.facts.table_oid;
+        OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
+        OTB_ZONE_VALUE(job.records.size());
+        const components::session::session_id_t session{};
+        {
+            auto [_rb, begun] = actor_zeta::otterbrix::send(disk_address_,
+                                                            &services::disk::manager_disk_t::storage_recover_begin,
+                                                            session,
+                                                            std::move(job.facts));
+            co_await std::move(begun);
+        }
+        services::wal::wal_record_loader_t loader(resource(), std::move(job.segments));
+        // A batch is decoded on an arena of its own, released here once the agent has applied it: the agent copies
+        // what it keeps, and the records it frees cost nothing on the engine's shared pool.
+        auto batch = std::make_unique<recovery_batch_t>(resource());
+        // At most one batch in flight: the next one is decoded while the agent applies it.
+        std::unique_ptr<recovery_batch_t> sent;
+        std::pmr::vector<actor_zeta::unique_future<void>> in_flight(resource());
+        for (const auto& header : job.records) {
+            auto loaded = loader.load(header, &batch->arena);
+            if (loaded.has_error()) {
+                for (auto& applying : in_flight) {
+                    co_await std::move(applying);
+                }
+                co_return core::error_on(resource(), loaded.error());
+            }
+            if (!loaded.value().is_valid()) {
+                error(log_,
+                      "executor::recover_table: the operation with WAL id {} for table oid={} has parts that "
+                      "disagree, it is not replayed",
+                      header.id,
+                      static_cast<unsigned>(table_oid));
+                continue;
+            }
+            batch->bytes += header.size;
+            batch->records.push_back(std::move(loaded.value()));
+            if (batch->records.size() < RECOVERY_BATCH_RECORDS && batch->bytes < RECOVERY_BATCH_BYTES) {
+                continue;
+            }
+            for (auto& applying : in_flight) {
+                co_await std::move(applying);
+            }
+            in_flight.clear();
+            auto [_ra, applied] = actor_zeta::otterbrix::send(disk_address_,
+                                                              &services::disk::manager_disk_t::storage_recover_apply,
+                                                              session,
+                                                              table_oid,
+                                                              std::move(batch->records));
+            in_flight.push_back(std::move(applied));
+            sent = std::move(batch);
+            batch = std::make_unique<recovery_batch_t>(resource());
+        }
+        for (auto& applying : in_flight) {
+            co_await std::move(applying);
+        }
+        sent.reset();
+        if (!batch->records.empty()) {
+            auto [_ra, applied] = actor_zeta::otterbrix::send(disk_address_,
+                                                              &services::disk::manager_disk_t::storage_recover_apply,
+                                                              session,
+                                                              table_oid,
+                                                              std::move(batch->records));
+            co_await std::move(applied);
+        }
+        auto [_rf, finished] = actor_zeta::otterbrix::send(disk_address_,
+                                                           &services::disk::manager_disk_t::storage_recover_finish,
+                                                           session,
+                                                           table_oid);
+        co_await std::move(finished);
+        co_return core::error_t::no_error();
+    }
+
     actor_zeta::behavior_t executor_t::behavior(actor_zeta::mailbox::message* msg) {
         switch (msg->command()) {
             case actor_zeta::msg_id<executor_t, &executor_t::execute_plan_full>: {
@@ -332,6 +426,10 @@ namespace services::collection::executor {
             }
             case actor_zeta::msg_id<executor_t, &executor_t::set_explain_renderer>: {
                 co_await actor_zeta::dispatch(this, &executor_t::set_explain_renderer, msg);
+                break;
+            }
+            case actor_zeta::msg_id<executor_t, &executor_t::recover_table>: {
+                co_await actor_zeta::dispatch(this, &executor_t::recover_table, msg);
                 break;
             }
             default:

@@ -224,11 +224,13 @@ namespace {
                                 const std::pmr::vector<std::int64_t>& row_ids,
                                 const std::vector<components::table::column_definition_t>& cols,
                                 components::vector::data_chunk_t& chunk) {
-        auto updated = fx.boot.update_sync(table_oid,
-                                           row_ids,
-                                           attoids_of(&fx.resource, cols),
-                                           chunk,
-                                           components::table::transaction_data::committed());
+        auto updated = services::disk::apply_journalled_update(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               row_ids,
+                                                               attoids_of(&fx.resource, cols),
+                                                               chunk,
+                                                               components::table::transaction_data::committed());
         return updated.has_error() ? updated.error() : core::error_t::no_error();
     }
 } // namespace
@@ -343,10 +345,12 @@ TEST_CASE("services::disk::open::replayed_rows_with_nowhere_to_land_are_refused"
         chunk.set_value(0, i, static_cast<std::int64_t>(i));
     }
 
-    auto appended = fx.boot.append_sync(table_oid,
-                                        attoids_of(&fx.resource, cols),
-                                        chunk,
-                                        components::table::transaction_data::committed());
+    auto appended = services::disk::apply_journalled_append(&fx.resource,
+                                                            fx.boot.entry(table_oid),
+                                                            table_oid,
+                                                            attoids_of(&fx.resource, cols),
+                                                            chunk,
+                                                            components::table::transaction_data::committed());
     INFO("five committed rows replayed into a table with no storage must be reported, not returned as row 0");
     CHECK(appended.has_error());
 
@@ -357,20 +361,118 @@ TEST_CASE("services::disk::open::replayed_rows_with_nowhere_to_land_are_refused"
     REQUIRE(fx.boot.has_storage(table_oid));
     components::vector::data_chunk_t empty(&fx.resource, types, 1);
     empty.set_cardinality(0);
-    auto nothing = fx.boot.append_sync(table_oid,
-                                       attoids_of(&fx.resource, cols),
-                                       empty,
-                                       components::table::transaction_data::committed());
+    auto nothing = services::disk::apply_journalled_append(&fx.resource,
+                                                           fx.boot.entry(table_oid),
+                                                           table_oid,
+                                                           attoids_of(&fx.resource, cols),
+                                                           empty,
+                                                           components::table::transaction_data::committed());
     CHECK_FALSE(nothing.has_error());
 
-    auto landed = fx.boot.append_sync(table_oid,
-                                      attoids_of(&fx.resource, cols),
-                                      chunk,
-                                      components::table::transaction_data::committed());
+    auto landed = services::disk::apply_journalled_append(&fx.resource,
+                                                          fx.boot.entry(table_oid),
+                                                          table_oid,
+                                                          attoids_of(&fx.resource, cols),
+                                                          chunk,
+                                                          components::table::transaction_data::committed());
     REQUIRE_FALSE(landed.has_error());
     CHECK(landed.value() == 0);
     auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
     CHECK(rows == 5);
+
+    cleanup_refusal_dir();
+}
+
+namespace {
+    services::wal::record_t recovery_insert(open_fixture& fx,
+                                            const std::vector<components::table::column_definition_t>& cols,
+                                            uint64_t rows,
+                                            uint64_t txn_id,
+                                            uint64_t commit_id) {
+        std::pmr::vector<components::types::complex_logical_type> types(&fx.resource);
+        components::types::complex_logical_type type{components::types::logical_type::BIGINT};
+        type.set_alias("value");
+        types.push_back(std::move(type));
+        components::vector::data_chunk_t chunk(&fx.resource, types, rows);
+        chunk.set_cardinality(rows);
+        for (uint64_t row = 0; row < rows; row++) {
+            chunk.set_value(0, row, static_cast<std::int64_t>(row));
+        }
+        services::wal::record_t record(&fx.resource);
+        record.size = 1;
+        record.record_type = services::wal::wal_record_type::PHYSICAL_INSERT;
+        record.transaction_id = txn_id;
+        record.commit_id = commit_id;
+        record.physical_attoids = attoids_of(&fx.resource, cols);
+        record.physical_data.push_back(std::move(chunk));
+        record.physical_row_count = rows;
+        return record;
+    }
+} // namespace
+
+TEST_CASE("services::disk::open::a_recovery_creates_its_table_from_its_records_and_stamps_their_commits") {
+    cleanup_refusal_dir();
+    auto base = std::filesystem::path(refusal_dir());
+    std::filesystem::create_directories(base);
+
+    open_fixture fx(base);
+    REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
+    auto ns_oid = test_create_namespace(fx, "ns_recover");
+    std::vector<components::table::column_definition_t> cols;
+    cols.emplace_back("value", components::types::complex_logical_type{components::types::logical_type::BIGINT});
+    auto table_oid = test_create_table(fx, ns_oid, "t_recover", cols, catalog::relkind::regular, &cols);
+    REQUIRE(table_oid >= FIRST_USER_OID);
+    REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+
+    auto facts = fx.boot.table_recovery_facts_sync({table_oid});
+    REQUIRE(facts.size() == 1);
+    CHECK(facts.front().otbx_path == otbx_at(base, ns_oid, table_oid));
+
+    std::pmr::vector<services::wal::record_t> records(&fx.resource);
+    records.push_back(recovery_insert(fx, cols, 7, components::table::TRANSACTION_ID_START + 11, /*commit_id=*/5));
+    services::wal::record_t removal(&fx.resource);
+    removal.size = 1;
+    removal.record_type = services::wal::wal_record_type::PHYSICAL_DELETE;
+    removal.transaction_id = components::table::TRANSACTION_ID_START + 12;
+    removal.commit_id = 6;
+    removal.physical_row_ids.push_back(1);
+    removal.physical_row_count = 1;
+    records.push_back(std::move(removal));
+
+    fx.invoke(&manager_disk_t::storage_recover_begin, session_id_t{}, std::move(facts.front()));
+    fx.invoke(&manager_disk_t::storage_recover_apply, session_id_t{}, table_oid, std::move(records));
+    fx.invoke(&manager_disk_t::storage_recover_finish, session_id_t{}, table_oid);
+
+    REQUIRE(fx.boot.has_storage(table_oid));
+    CHECK(std::filesystem::exists(otbx_at(base, ns_oid, table_oid)));
+    INFO("the inserted rows are visible only once their commit is stamped");
+    CHECK(rows_where_value_is(fx, table_oid, 4) == 1);
+    INFO("the trailing delete is stamped by the finish, with no later record to flush it");
+    CHECK(rows_where_value_is(fx, table_oid, 1) == 0);
+
+    cleanup_refusal_dir();
+}
+
+TEST_CASE("services::disk::open::records_for_a_recovery_that_did_not_begin_are_not_applied") {
+    cleanup_refusal_dir();
+    auto base = std::filesystem::path(refusal_dir());
+    std::filesystem::create_directories(base);
+
+    open_fixture fx(base);
+    REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
+    auto ns_oid = test_create_namespace(fx, "ns_unbegun");
+    std::vector<components::table::column_definition_t> cols;
+    cols.emplace_back("value", components::types::complex_logical_type{components::types::logical_type::BIGINT});
+    auto table_oid = test_create_table(fx, ns_oid, "t_unbegun", cols, catalog::relkind::regular, &cols);
+    REQUIRE(table_oid >= FIRST_USER_OID);
+
+    std::pmr::vector<services::wal::record_t> records(&fx.resource);
+    records.push_back(recovery_insert(fx, cols, 3, /*txn_id=*/0, /*commit_id=*/0));
+    fx.invoke(&manager_disk_t::storage_recover_apply, session_id_t{}, table_oid, std::move(records));
+    fx.invoke(&manager_disk_t::storage_recover_finish, session_id_t{}, table_oid);
+
+    CHECK_FALSE(fx.boot.has_storage(table_oid));
+    CHECK_FALSE(std::filesystem::exists(otbx_at(base, ns_oid, table_oid)));
 
     cleanup_refusal_dir();
 }
@@ -1026,7 +1128,12 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         {
             std::pmr::vector<std::int64_t> id(&fx.resource);
             id.push_back(1);
-            CHECK_FALSE(fx.boot.delete_sync(table_oid, id, 1, components::table::transaction_data::committed())
+            CHECK_FALSE(services::disk::apply_journalled_delete(&fx.resource,
+                                                                fx.boot.entry(table_oid),
+                                                                table_oid,
+                                                                id,
+                                                                1,
+                                                                components::table::transaction_data::committed())
                             .contains_error());
             CHECK(rows_where_value_is(fx, table_oid, 1) == 0);
         }
@@ -1034,7 +1141,12 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         {
             std::pmr::vector<std::int64_t> id(&fx.resource);
             id.push_back(1);
-            auto err = fx.boot.delete_sync(table_oid, id, 1, components::table::transaction_data::committed());
+            auto err = services::disk::apply_journalled_delete(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               id,
+                                                               1,
+                                                               components::table::transaction_data::committed());
             INFO("a replayed delete that deleted 0 of its 1 named row must be refused");
             CHECK(err.contains_error());
         }
@@ -1042,7 +1154,12 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         {
             std::pmr::vector<std::int64_t> id(&fx.resource);
             id.push_back(0);
-            auto err = fx.boot.delete_sync(table_oid, id, 2, components::table::transaction_data::committed());
+            auto err = services::disk::apply_journalled_delete(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               id,
+                                                               2,
+                                                               components::table::transaction_data::committed());
             INFO("a record whose count outruns its row ids must be refused before anything reads the tail");
             CHECK(err.contains_error());
             CHECK(rows_where_value_is(fx, table_oid, 0) == 1);
@@ -1052,14 +1169,24 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
             std::pmr::vector<std::int64_t> ids(&fx.resource);
             ids.push_back(0);
             ids.push_back(2);
-            auto err = fx.boot.delete_sync(table_oid, ids, 1, components::table::transaction_data::committed());
+            auto err = services::disk::apply_journalled_delete(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               ids,
+                                                               1,
+                                                               components::table::transaction_data::committed());
             INFO("a record naming more row ids than its count must be refused, not half-applied");
             CHECK(err.contains_error());
         }
 
         {
             std::pmr::vector<std::int64_t> no_ids(&fx.resource);
-            CHECK_FALSE(fx.boot.delete_sync(table_oid, no_ids, 0, components::table::transaction_data::committed())
+            CHECK_FALSE(services::disk::apply_journalled_delete(&fx.resource,
+                                                                fx.boot.entry(table_oid),
+                                                                table_oid,
+                                                                no_ids,
+                                                                0,
+                                                                components::table::transaction_data::committed())
                             .contains_error());
         }
 

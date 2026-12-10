@@ -152,6 +152,10 @@ namespace services::dispatcher {
         // Statements sent after it, while it waits or runs, are refused with connection_closed.
         unique_future<void> close_session(components::session::session_id_t session);
 
+        // Startup: every user table's WAL replay, dealt across the executors. Answers once all have finished, with the
+        // first refusal.
+        unique_future<core::error_t> recover_tables(std::vector<services::disk::table_recovery_t> jobs);
+
         using dispatch_traits = actor_zeta::dispatch_traits<&manager_dispatcher_t::execute_plan,
                                                             &manager_dispatcher_t::refuse_statement,
                                                             &manager_dispatcher_t::set_explain_renderer,
@@ -168,7 +172,8 @@ namespace services::dispatcher {
                                                             &manager_dispatcher_t::on_drop_resource_marked,
                                                             &manager_dispatcher_t::on_subscriber_empty,
                                                             &manager_dispatcher_t::begin_shutdown,
-                                                            &manager_dispatcher_t::close_session>;
+                                                            &manager_dispatcher_t::close_session,
+                                                            &manager_dispatcher_t::recover_tables>;
 
     private:
         // What a committed transaction registered and dropped, given to the master and sent to every executor before

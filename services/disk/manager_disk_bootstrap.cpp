@@ -230,13 +230,14 @@ namespace services::disk {
             return needs_seeding;
         };
 
-        // txn 0: a builtin row is committed the moment it lands, so it needs no commit_append_sync.
+        // txn 0: a builtin row is committed the moment it lands, so it needs no commit stamp.
         auto seed_row = [&](catalog::oid_t tbl_oid, std::string_view tbl_name, components::vector::data_chunk_t& row) {
-            if (auto seeded = append_sync(boot,
-                                          tbl_oid,
-                                          catalog::system_column_attoids(resource(), tbl_oid),
-                                          row,
-                                          components::table::transaction_data::committed());
+            if (auto seeded = apply_journalled_append(resource(),
+                                                      boot_entry(boot, tbl_oid),
+                                                      tbl_oid,
+                                                      catalog::system_column_attoids(resource(), tbl_oid),
+                                                      row,
+                                                      components::table::transaction_data::committed());
                 seeded.has_error()) {
                 error(log_,
                       "bootstrap , builtin row for system table {} oid={} was not written: {}",
@@ -948,7 +949,9 @@ namespace services::disk {
     // (several columns pack per 256 KiB block), so a column must leave via table_storage_t::drop_column before
     // its blocks are armed. Compared by attoid, never name: a RENAME's catalog half is durable at the WAL commit
     // marker, its storage half only at the table's next checkpoint.
-    core::error_t manager_disk_t::reconcile_storage_with_catalog_sync(const bootstrap_t& boot) {
+    core::error_t
+    manager_disk_t::reconcile_storage_with_catalog_sync(const bootstrap_t& boot,
+                                                        const std::unordered_set<catalog::oid_t>& recovering) {
         OTB_ZONE_N("disk::bootstrap::reconcile_with_catalog");
         auto live_oids = scan_live_table_oids_sync(boot);
         std::unordered_set<catalog::oid_t> wanted;
@@ -956,6 +959,10 @@ namespace services::disk {
         for (auto oid : live_oids) {
             // Not an error: rehydrate already recreated everything the catalog describes and whose file was lost.
             if (!has_storage(boot, oid)) {
+                continue;
+            }
+            // Reconciled by its recovery, once its records are replayed.
+            if (recovering.contains(oid)) {
                 continue;
             }
             if (wanted.insert(oid).second) {
@@ -977,120 +984,159 @@ namespace services::disk {
         }
 
         for (auto oid : ordered) {
-            auto* owned = boot_entry(boot, oid);
-            if (owned == nullptr || owned->storage == nullptr) {
-                continue;
-            }
-            if (owned->table_storage.construction_failed()) {
-                continue; // the load already refused this file loudly
-            }
-
             auto it = cols_by_relid.find(oid);
-            if (it == cols_by_relid.end() || it->second.empty()) {
-                error(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} is a live 'r'/'m' table with "
-                      "{} storage column(s) but NO live pg_attribute column — refusing to read that as a "
-                      "drop; nothing was released",
-                      static_cast<unsigned>(oid),
-                      owned->table_storage.table().column_count());
-                continue;
-            }
-
-            std::size_t catalog_unidentified = 0;
-            for (const auto& def : it->second) {
-                if (def.attoid() == catalog::INVALID_OID) {
-                    ++catalog_unidentified;
-                }
-            }
-            if (catalog_unidentified != 0) {
-                error(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} has {} of {} live "
-                      "pg_attribute column(s) with NO attoid — refusing to reconcile a catalog whose "
-                      "columns are not identified; nothing was released",
-                      static_cast<unsigned>(oid),
-                      catalog_unidentified,
-                      it->second.size());
-                continue;
-            }
-
-            auto& loaded_table = owned->table_storage.table();
-            const auto& layout = it->second;
-            if (loaded_table.columns().size() > layout.size()) {
-                error(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} holds {} storage column(s) and "
-                      "its catalog {} — the storage schema is left as it loaded",
-                      static_cast<unsigned>(oid),
-                      loaded_table.columns().size(),
-                      layout.size());
-                continue;
-            }
-            bool identities_agree = true;
-            for (uint64_t position = 0; position < loaded_table.columns().size(); position++) {
-                auto stored = loaded_table.columns()[position].attoid();
-                if (stored != catalog::INVALID_OID && stored != layout[position].attoid()) {
-                    error(log_,
-                          "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} position {} holds attoid {} "
-                          "in the storage and {} in the catalog — the storage schema is left as it loaded",
-                          static_cast<unsigned>(oid),
-                          position,
-                          static_cast<unsigned>(stored),
-                          static_cast<unsigned>(layout[position].attoid()));
-                    identities_agree = false;
-                    break;
-                }
-            }
-            if (!identities_agree) {
-                continue;
-            }
-
-            struct storage_rename_t {
-                std::string from;
-                std::string to;
-            };
-            std::vector<storage_rename_t> to_rename;
-            for (size_t position = 0; position < loaded_table.columns().size(); position++) {
-                const auto& column = loaded_table.columns()[position];
-                const auto& def = layout[position];
-                if (column.attoid() == catalog::INVALID_OID) {
-                    loaded_table.stamp_column_identity(position, def.attoid());
-                }
-                // A NOT NULL whose storage flag a crash discarded (ALTER ... ADD PRIMARY KEY)
-                if (def.is_not_null()) {
-                    loaded_table.adopt_column_not_null(position);
-                }
-                // A drop whose storage stamp a crash discarded
-                if (def.dropped_at() != components::table::NOT_DELETED_ID &&
-                    column.dropped_at() == components::table::NOT_DELETED_ID) {
-                    loaded_table.stamp_column_dropped(position, def.dropped_at(), 0, 0);
-                    continue;
-                }
-                if (def.dropped_at() == components::table::NOT_DELETED_ID && def.name() != column.name()) {
-                    to_rename.push_back(storage_rename_t{column.name(), def.name()});
-                }
-            }
-
-            // After the drop stamps: a rename looks among live columns only// name is not the one it takes.
-            for (const auto& r : to_rename) {
-                auto renamed = owned->rename_column(r.from, r.to);
-                if (renamed.has_error()) {
-                    error(log_,
-                          "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} could not repair the "
-                          "storage name of column '{}' to '{}': {} — the column and its data are untouched",
-                          static_cast<unsigned>(oid),
-                          r.from,
-                          r.to,
-                          renamed.error().what);
-                    continue;
-                }
-                trace(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} repaired the storage name "
-                      "'{}' -> '{}' from the catalog (a RENAME whose storage half a crash discarded)",
-                      static_cast<unsigned>(oid),
-                      r.from,
-                      r.to);
-            }
+            reconcile_storage_entry(log_,
+                                    oid,
+                                    boot_entry(boot, oid),
+                                    it == cols_by_relid.end() ? nullptr : &it->second);
         }
         return core::error_t::no_error();
+    }
+
+    void reconcile_storage_entry(log_t& log,
+                                 catalog::oid_t oid,
+                                 collection_storage_entry_t* owned,
+                                 const std::vector<components::table::column_definition_t>* catalog_columns) {
+        OTB_ZONE_N("disk::reconcile_storage_entry");
+        if (owned == nullptr || owned->storage == nullptr) {
+            return;
+        }
+        if (owned->table_storage.construction_failed()) {
+            return; // the load already refused this file loudly
+        }
+
+        if (catalog_columns == nullptr || catalog_columns->empty()) {
+            error(log,
+                  "disk::reconcile: oid={} is a live 'r'/'m' table with "
+                  "{} storage column(s) but NO live pg_attribute column — refusing to read that as a "
+                  "drop; nothing was released",
+                  static_cast<unsigned>(oid),
+                  owned->table_storage.table().column_count());
+            return;
+        }
+
+        std::size_t catalog_unidentified = 0;
+        for (const auto& def : *catalog_columns) {
+            if (def.attoid() == catalog::INVALID_OID) {
+                ++catalog_unidentified;
+            }
+        }
+        if (catalog_unidentified != 0) {
+            error(log,
+                  "disk::reconcile: oid={} has {} of {} live "
+                  "pg_attribute column(s) with NO attoid — refusing to reconcile a catalog whose "
+                  "columns are not identified; nothing was released",
+                  static_cast<unsigned>(oid),
+                  catalog_unidentified,
+                  catalog_columns->size());
+            return;
+        }
+
+        auto& loaded_table = owned->table_storage.table();
+        const auto& layout = *catalog_columns;
+        if (loaded_table.columns().size() > layout.size()) {
+            error(log,
+                  "disk::reconcile: oid={} holds {} storage column(s) and "
+                  "its catalog {} — the storage schema is left as it loaded",
+                  static_cast<unsigned>(oid),
+                  loaded_table.columns().size(),
+                  layout.size());
+            return;
+        }
+        bool identities_agree = true;
+        for (uint64_t position = 0; position < loaded_table.columns().size(); position++) {
+            auto stored = loaded_table.columns()[position].attoid();
+            if (stored != catalog::INVALID_OID && stored != layout[position].attoid()) {
+                error(log,
+                      "disk::reconcile: oid={} position {} holds attoid {} "
+                      "in the storage and {} in the catalog — the storage schema is left as it loaded",
+                      static_cast<unsigned>(oid),
+                      position,
+                      static_cast<unsigned>(stored),
+                      static_cast<unsigned>(layout[position].attoid()));
+                identities_agree = false;
+                break;
+            }
+        }
+        if (!identities_agree) {
+            return;
+        }
+
+        struct storage_rename_t {
+            std::string from;
+            std::string to;
+        };
+        std::vector<storage_rename_t> to_rename;
+        for (size_t position = 0; position < loaded_table.columns().size(); position++) {
+            const auto& column = loaded_table.columns()[position];
+            const auto& def = layout[position];
+            if (column.attoid() == catalog::INVALID_OID) {
+                loaded_table.stamp_column_identity(position, def.attoid());
+            }
+            // A NOT NULL whose storage flag a crash discarded (ALTER ... ADD PRIMARY KEY)
+            if (def.is_not_null()) {
+                loaded_table.adopt_column_not_null(position);
+            }
+            // A drop whose storage stamp a crash discarded
+            if (def.dropped_at() != components::table::NOT_DELETED_ID &&
+                column.dropped_at() == components::table::NOT_DELETED_ID) {
+                loaded_table.stamp_column_dropped(position, def.dropped_at(), 0, 0);
+                continue;
+            }
+            if (def.dropped_at() == components::table::NOT_DELETED_ID && def.name() != column.name()) {
+                to_rename.push_back(storage_rename_t{column.name(), def.name()});
+            }
+        }
+
+        // After the drop stamps: a rename looks among live columns only// name is not the one it takes.
+        for (const auto& r : to_rename) {
+            auto renamed = owned->rename_column(r.from, r.to);
+            if (renamed.has_error()) {
+                error(log,
+                      "disk::reconcile: oid={} could not repair the "
+                      "storage name of column '{}' to '{}': {} — the column and its data are untouched",
+                      static_cast<unsigned>(oid),
+                      r.from,
+                      r.to,
+                      renamed.error().what);
+                continue;
+            }
+            trace(log,
+                  "disk::reconcile: oid={} repaired the storage name "
+                  "'{}' -> '{}' from the catalog (a RENAME whose storage half a crash discarded)",
+                  static_cast<unsigned>(oid),
+                  r.from,
+                  r.to);
+        }
+    }
+
+    std::vector<table_recovery_facts_t>
+    manager_disk_t::table_recovery_facts_sync(const bootstrap_t& boot, const std::vector<catalog::oid_t>& oids) {
+        OTB_ZONE_N("disk::bootstrap::table_recovery_facts");
+        std::unordered_set<catalog::oid_t> wanted(oids.begin(), oids.end());
+        auto cols_by_relid = collect_catalog_columns_sync(boot, wanted);
+        std::vector<table_recovery_facts_t> facts;
+        facts.reserve(oids.size());
+        for (auto oid : oids) {
+            table_recovery_facts_t table;
+            table.table_oid = oid;
+            table.namespace_oid = relnamespace_for_oid_sync(boot, oid);
+            if (table.namespace_oid != catalog::INVALID_OID) {
+                table.otbx_path = config_.path / std::to_string(static_cast<unsigned>(table.namespace_oid)) /
+                                  std::to_string(static_cast<unsigned>(oid)) / "table.otbx";
+            }
+            auto relkind = relkind_for_oid_sync(boot, oid);
+            if (relkind.has_error()) {
+                table.relkind_refusal = relkind.error().what.c_str();
+            } else {
+                table.relkind = relkind.value();
+            }
+            if (auto found = cols_by_relid.find(oid); found != cols_by_relid.end()) {
+                table.catalog_columns = std::move(found->second);
+            }
+            facts.push_back(std::move(table));
+        }
+        return facts;
     }
 
     std::unordered_map<components::catalog::oid_t, std::vector<components::table::column_definition_t>>

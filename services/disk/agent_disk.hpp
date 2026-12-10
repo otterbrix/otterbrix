@@ -6,6 +6,7 @@
 #include <actor-zeta/detail/future.hpp>
 
 #include "disk_contract.hpp" // fetch_batch_t reply payload for storage_fetch_next_batch_inner
+#include "table_recovery.hpp"
 #include <atomic>
 #include <components/catalog/catalog_oids.hpp>
 #include <components/context/execution_context.hpp>
@@ -330,6 +331,14 @@ namespace services::disk {
                                                                 components::catalog::oid_t table_oid,
                                                                 components::catalog::oid_t attoid);
 
+        // Recovery of one user table this agent owns: its facts, then its committed records in wal id order (in as
+        // many batches as it takes), then the end, which stamps the deletes still pending and reconciles the storage
+        // with the catalog. Nothing is journalled again; a refusal is logged and the rest of the table is not replayed.
+        unique_future<void> recover_table_begin_inner(table_recovery_facts_t facts);
+        unique_future<void> recover_table_apply_inner(components::catalog::oid_t table_oid,
+                                                      std::pmr::vector<wal::record_t> records);
+        unique_future<void> recover_table_finish_inner(components::catalog::oid_t table_oid);
+
         using dispatch_traits = actor_zeta::dispatch_traits<&agent_disk_t::storage_append_inner,
                                                             &agent_disk_t::storage_publish_commits_inner,
                                                             &agent_disk_t::storage_publish_deletes_inner,
@@ -374,7 +383,10 @@ namespace services::disk {
                                                             &agent_disk_t::storage_set_not_null_inner,
                                                             &agent_disk_t::storage_run_block_inner,
                                                             &agent_disk_t::storage_block_page_inner,
-                                                            &agent_disk_t::storage_close_block_inner>;
+                                                            &agent_disk_t::storage_close_block_inner,
+                                                            &agent_disk_t::recover_table_begin_inner,
+                                                            &agent_disk_t::recover_table_apply_inner,
+                                                            &agent_disk_t::recover_table_finish_inner>;
 
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
 
@@ -452,6 +464,9 @@ namespace services::disk {
         std::size_t pool_idx_;
 
         std::pmr::unordered_map<components::catalog::oid_t, std::unique_ptr<collection_storage_entry_t>> storages_;
+        // The tables whose recovery has begun and not finished.
+        struct table_recovery_state_t;
+        std::pmr::unordered_map<components::catalog::oid_t, std::unique_ptr<table_recovery_state_t>> recoveries_;
 
         // POSITION-ONLY: holds just `pos`; each fetch rebuilds a transient scan, so peak memory is one batch.
         struct active_scan_t {

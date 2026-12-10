@@ -79,6 +79,9 @@ namespace services::disk {
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_release_prepared>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_set_not_null>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::persist_txn_id_reservation>,
+            actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_begin>,
+            actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_apply>,
+            actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_finish>,
         };
 
         constexpr bool behavior_covers_all_implements() noexcept {
@@ -572,6 +575,18 @@ namespace services::disk {
             }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::persist_txn_id_reservation>: {
                 co_await actor_zeta::dispatch(this, &manager_disk_t::persist_txn_id_reservation, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_begin>: {
+                co_await actor_zeta::dispatch(this, &manager_disk_t::storage_recover_begin, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_apply>: {
+                co_await actor_zeta::dispatch(this, &manager_disk_t::storage_recover_apply, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_finish>: {
+                co_await actor_zeta::dispatch(this, &manager_disk_t::storage_recover_finish, msg);
                 break;
             }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_offer>: {

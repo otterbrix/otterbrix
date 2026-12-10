@@ -1,6 +1,7 @@
 #include "agent_disk.hpp"
 #include "inline_scan.hpp"
 #include "manager_disk.hpp"
+#include "table_replay.hpp"
 #include <algorithm>
 #include <components/catalog/helpers.hpp>
 #include <components/catalog/system_table_schemas.hpp>
@@ -84,6 +85,7 @@ namespace services::disk {
         , path_(path_db)
         , pool_idx_(pool_idx)
         , storages_(resource)
+        , recoveries_(resource)
         , active_scans_(resource)
         , block_pages_(resource)
         , dropped_storages_(resource) {
@@ -99,6 +101,130 @@ namespace services::disk {
     }
 
     agent_disk_t::~agent_disk_t() { trace(log_, "delete agent_disk_t"); }
+
+    // The owning agent's side of one table's replay: its entry, its file, and its creation from the facts.
+    struct agent_disk_t::table_recovery_state_t final : replay_storage_source_t {
+        table_recovery_state_t(agent_disk_t& owner, table_recovery_facts_t table_facts)
+            : agent(owner)
+            , facts(std::move(table_facts))
+            , replay(owner.resource(), owner.log_, facts.table_oid, *this) {}
+
+        collection_storage_entry_t* entry() override { return agent.entry_local(facts.table_oid); }
+
+        // The startup load passes opened every file but a never-checkpointed one the catalog holds no columns for;
+        // all its committed rows are in the WAL, so the record creates its storage, as when no file was written.
+        core::error_t load() override { return core::error_t::no_error(); }
+
+        core::error_t create(std::vector<components::table::column_definition_t> columns) override {
+            const auto oid_text = std::to_string(static_cast<unsigned>(facts.table_oid));
+            if (facts.namespace_oid == components::catalog::INVALID_OID) {
+                return core::error_t(core::error_code_t::data_corruption,
+                                     std::pmr::string{"table oid " + oid_text +
+                                                          " has no pg_class.relnamespace; its .otbx cannot be "
+                                                          "placed and is not guessed",
+                                                      agent.resource()});
+            }
+            if (!facts.relkind_refusal.empty()) {
+                return core::error_t(core::error_code_t::data_corruption,
+                                     std::pmr::string{"table oid " + oid_text + " has no readable relkind (" +
+                                                          facts.relkind_refusal +
+                                                          "); a storage whose kind is a guess is not created",
+                                                      agent.resource()});
+            }
+            std::error_code dir_ec;
+            std::filesystem::create_directories(facts.otbx_path.parent_path(), dir_ec);
+            if (dir_ec) {
+                return core::error_t(core::error_code_t::io_error,
+                                     std::pmr::string{"table oid " + oid_text + " has no directory for its .otbx (" +
+                                                          dir_ec.message() + ")",
+                                                      agent.resource()});
+            }
+            for (const auto& column : columns) {
+                if (column.attoid() == components::catalog::INVALID_OID) {
+                    adopt_catalog_identities(columns, facts.catalog_columns);
+                    break;
+                }
+            }
+            // Decided before the create can change it, separating a stump it makes from a file already on disk.
+            std::error_code pre_ec;
+            const bool existed_before = std::filesystem::exists(facts.otbx_path, pre_ec) && !pre_ec;
+            auto created = agent.create_local(facts.table_oid,
+                                              std::move(columns),
+                                              facts.otbx_path,
+                                              facts.relkind == components::catalog::relkind::computed);
+            if (!created.has_error()) {
+                return core::error_t::no_error();
+            }
+            remove_create_stump(facts.otbx_path, existed_before);
+            std::pmr::string message{"could not create the .otbx for oid " + oid_text + " at " +
+                                         facts.otbx_path.string() + ": ",
+                                     agent.resource()};
+            message += created.error().what;
+            return core::error_t(core::error_code_t::io_error, std::move(message));
+        }
+
+        agent_disk_t& agent;
+        table_recovery_facts_t facts;
+        table_replay_t replay;
+    };
+
+    namespace {
+        // The sender may free the memory these records live on as soon as it has its reply, and a coroutine's
+        // parameters outlive that reply: they are destroyed, buffer included, before it.
+        void release_before_reply(std::pmr::vector<wal::record_t>& records) {
+            records.clear();
+            records.shrink_to_fit();
+        }
+    } // namespace
+
+    agent_disk_t::unique_future<void> agent_disk_t::recover_table_begin_inner(table_recovery_facts_t facts) {
+        const auto oid = facts.table_oid;
+        recoveries_.insert_or_assign(oid, std::make_unique<table_recovery_state_t>(*this, std::move(facts)));
+        co_return;
+    }
+
+    agent_disk_t::unique_future<void> agent_disk_t::recover_table_apply_inner(components::catalog::oid_t table_oid,
+                                                                              std::pmr::vector<wal::record_t> records) {
+        OTB_ZONE_N("agent_disk::recover_table_apply");
+        OTB_ZONE_VALUE(records.size());
+        auto it = recoveries_.find(table_oid);
+        if (it == recoveries_.end()) {
+            error(log_,
+                  "agent_disk_t::recover_table_apply: agent[{}] got {} record(s) for table oid={} whose recovery did "
+                  "not begin; they are NOT replayed",
+                  pool_idx_,
+                  records.size(),
+                  static_cast<unsigned>(table_oid));
+            release_before_reply(records);
+            co_return;
+        }
+        for (auto& record : records) {
+            it->second->replay.apply(record);
+        }
+        release_before_reply(records);
+        co_return;
+    }
+
+    agent_disk_t::unique_future<void> agent_disk_t::recover_table_finish_inner(components::catalog::oid_t table_oid) {
+        OTB_ZONE_N("agent_disk::recover_table_finish");
+        auto it = recoveries_.find(table_oid);
+        if (it == recoveries_.end()) {
+            error(log_,
+                  "agent_disk_t::recover_table_finish: agent[{}] finishes table oid={} whose recovery did not begin",
+                  pool_idx_,
+                  static_cast<unsigned>(table_oid));
+            co_return;
+        }
+        auto& state = *it->second;
+        state.replay.finish();
+        // The startup pass reconciles regular tables and materialized views only; this one, after its replay.
+        if (state.facts.relkind == components::catalog::relkind::regular ||
+            state.facts.relkind == components::catalog::relkind::materialized_view) {
+            reconcile_storage_entry(log_, table_oid, entry_local(table_oid), &state.facts.catalog_columns);
+        }
+        recoveries_.erase(it);
+        co_return;
+    }
 
     collection_storage_entry_t* agent_disk_t::entry_local(components::catalog::oid_t oid) noexcept {
         auto it = storages_.find(oid);
@@ -402,6 +528,18 @@ namespace services::disk {
             }
             case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::storage_close_block_inner>: {
                 co_await actor_zeta::dispatch(this, &agent_disk_t::storage_close_block_inner, msg);
+                break;
+            }
+            case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::recover_table_begin_inner>: {
+                co_await actor_zeta::dispatch(this, &agent_disk_t::recover_table_begin_inner, msg);
+                break;
+            }
+            case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::recover_table_apply_inner>: {
+                co_await actor_zeta::dispatch(this, &agent_disk_t::recover_table_apply_inner, msg);
+                break;
+            }
+            case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::recover_table_finish_inner>: {
+                co_await actor_zeta::dispatch(this, &agent_disk_t::recover_table_finish_inner, msg);
                 break;
             }
             default:

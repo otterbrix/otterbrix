@@ -18,6 +18,35 @@ namespace services::wal {
 
     class wal_page_reader_t;
 
+    using segment_paths_t = std::vector<std::filesystem::path>;
+
+    /// Reads back and decodes the records the scan found, over the segments it found them in. One reader per thread:
+    /// it keeps the segment it read last open.
+    class wal_record_loader_t {
+    public:
+        wal_record_loader_t(std::pmr::memory_resource* resource, std::shared_ptr<const segment_paths_t> segments);
+        wal_record_loader_t(wal_record_loader_t&&) noexcept;
+        wal_record_loader_t& operator=(wal_record_loader_t&&) noexcept;
+        ~wal_record_loader_t();
+
+        /// The record \p header names, decoded, its parts joined and its commit id filled in. Refuses when it cannot
+        /// be read or does not decode (its CRC included). A part group whose decoded parts disagree is answered as an
+        /// invalid record, which is not replayed: the same group the readers drop.
+        core::result_wrapper_t<record_t> load(const record_header_t& header);
+        /// The same, decoded on \p record_resource.
+        core::result_wrapper_t<record_t> load(const record_header_t& header,
+                                              std::pmr::memory_resource* record_resource);
+
+    private:
+        core::error_t open_segment(uint32_t segment);
+
+        std::pmr::memory_resource* resource_;
+        std::shared_ptr<const segment_paths_t> segments_;
+        std::unique_ptr<wal_page_reader_t> reader_;
+        uint32_t open_segment_{0};
+        std::pmr::vector<char> bytes_;
+    };
+
     /// The committed records of the journal as headers, sorted by wal_id ascending, and the segments they lie in.
     /// A record's payload is read back and decoded only by load.
     class wal_journal_t {
@@ -34,9 +63,10 @@ namespace services::wal {
         /// continues from.
         [[nodiscard]] const journal_ends_t& ends() const noexcept { return ends_; }
 
-        /// The record \p header names, decoded, its parts joined and its commit id filled in. Refuses when it cannot
-        /// be read or does not decode (its CRC included). A part group whose decoded parts disagree is answered as an
-        /// invalid record, which is not replayed: the same group the readers drop.
+        /// The segments the records lie in, shared with every wal_record_loader_t that reads them back.
+        [[nodiscard]] const std::shared_ptr<segment_paths_t>& segments() const noexcept { return segments_; }
+
+        /// wal_record_loader_t::load over this journal's segments.
         core::result_wrapper_t<record_t> load(const record_header_t& header);
 
         void clear();
@@ -44,15 +74,11 @@ namespace services::wal {
     private:
         friend class wal_reader_t;
 
-        core::error_t open_segment(uint32_t segment);
-
         std::pmr::memory_resource* resource_;
         std::vector<record_header_t> records_;
-        std::vector<std::filesystem::path> segments_;
+        std::shared_ptr<segment_paths_t> segments_;
         journal_ends_t ends_;
-        std::unique_ptr<wal_page_reader_t> reader_;
-        uint32_t open_segment_{0};
-        std::pmr::vector<char> bytes_;
+        std::unique_ptr<wal_record_loader_t> loader_;
     };
 
     /// Standalone, non-actor WAL reader: used by base_spaces.cpp during startup recovery, before

@@ -3,6 +3,7 @@
 #include "agent_disk.hpp"
 #include "disk_contract.hpp"
 #include "oid_free_set.hpp"
+#include "table_recovery.hpp"
 #include <actor-zeta/actor/basic_actor.hpp>
 #include <actor-zeta/actor/dispatch.hpp>
 #include <actor-zeta/actor/dispatch_traits.hpp>
@@ -229,6 +230,14 @@ namespace services::disk {
 
     // A journalled change applied to one table: by WAL replay, and by the agent's catalog handlers right after they
     // journal it. A null `entry` is "no storage on the owning agent" — an empty request still succeeds.
+    // The first row the append took; an empty chunk is the no-op 0.
+    [[nodiscard]] core::result_wrapper_t<uint64_t>
+    apply_journalled_append(std::pmr::memory_resource* resource,
+                            collection_storage_entry_t* entry,
+                            components::catalog::oid_t table_oid,
+                            const std::pmr::vector<components::catalog::oid_t>& attoids,
+                            components::vector::data_chunk_t& data,
+                            components::table::transaction_data txn);
     [[nodiscard]] core::error_t apply_journalled_delete(std::pmr::memory_resource* resource,
                                                         collection_storage_entry_t* entry,
                                                         components::catalog::oid_t table_oid,
@@ -263,6 +272,19 @@ namespace services::disk {
         std::filesystem::path path;
         std::pmr::vector<std::filesystem::path> sidecar_paths;
     };
+
+    // The identity (attoid) and drop stamp of every column that has none, from the catalog's column at its position.
+    void adopt_catalog_identities(std::vector<components::table::column_definition_t>& columns,
+                                  const std::vector<components::table::column_definition_t>& catalog_columns);
+    // A refused create must not leave the zero-byte stump FILE_CREATE_NEW makes on a failed write.
+    void remove_create_stump(const std::filesystem::path& otbx_path, bool existed_before);
+
+    // A column drop, NOT NULL, identity or rename the catalog holds and a crash kept out of the storage, re-derived
+    // from the catalog's columns; a storage whose columns disagree with them is left as it loaded, and logged.
+    void reconcile_storage_entry(log_t& log,
+                                 components::catalog::oid_t oid,
+                                 collection_storage_entry_t* entry,
+                                 const std::vector<components::table::column_definition_t>* catalog_columns);
 
     // Only `.wal_id` and its staging `.wal_id.tmp` are valid; any other name is data_corruption.
     [[nodiscard]] core::error_t verify_otbx_sidecars(const std::filesystem::path& otbx_path,
@@ -461,6 +483,13 @@ namespace services::disk {
         unique_future<core::result_wrapper_t<std::pmr::vector<components::types::complex_logical_type>>>
         storage_types(session_id_t session, components::catalog::oid_t table_oid);
         unique_future<core::error_t> persist_txn_id_reservation(session_id_t session, uint64_t bound);
+        // One user table's recovery on the agent that owns it (agent_disk_t::recover_table_*_inner): its facts, its
+        // committed records in wal id order in as many batches as it takes, then its end.
+        unique_future<void> storage_recover_begin(session_id_t session, table_recovery_facts_t facts);
+        unique_future<void> storage_recover_apply(session_id_t session,
+                                                  components::catalog::oid_t table_oid,
+                                                  std::pmr::vector<wal::record_t> records);
+        unique_future<void> storage_recover_finish(session_id_t session, components::catalog::oid_t table_oid);
         unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
                                                                            components::catalog::oid_t table_oid);
 
@@ -580,7 +609,10 @@ namespace services::disk {
                                                        &manager_disk_t::storage_compact_epoch,
                                                        &manager_disk_t::storage_set_not_null,
                                                        &manager_disk_t::storage_types,
-                                                       &manager_disk_t::persist_txn_id_reservation>;
+                                                       &manager_disk_t::persist_txn_id_reservation,
+                                                       &manager_disk_t::storage_recover_begin,
+                                                       &manager_disk_t::storage_recover_apply,
+                                                       &manager_disk_t::storage_recover_finish>;
 
     private:
         // The halves of a transaction's undo the messages above compose.
@@ -621,7 +653,12 @@ namespace services::disk {
         // Rebuilds the .otbx for tables load_user_table_storages_sync couldn't load; returns divergences not closed.
         [[nodiscard]] core::result_wrapper_t<std::size_t> rehydrate_missing_user_storages_sync(const bootstrap_t& boot);
         // Re-derives a column drop whose release a crash discarded; runs after both user-table walks and WAL replay.
-        [[nodiscard]] core::error_t reconcile_storage_with_catalog_sync(const bootstrap_t& boot);
+        // Leaves out the tables in `recovering`: each is reconciled by its recovery, after its records are replayed.
+        [[nodiscard]] core::error_t
+        reconcile_storage_with_catalog_sync(const bootstrap_t& boot,
+                                            const std::unordered_set<components::catalog::oid_t>& recovering);
+        std::vector<table_recovery_facts_t>
+        table_recovery_facts_sync(const bootstrap_t& boot, const std::vector<components::catalog::oid_t>& oids);
         std::unordered_set<components::catalog::oid_t> alive_user_oids_sync(const bootstrap_t& boot);
         // '\0' means "no such row" only — an unreadable pg_class travels the error wrapper instead, or
         // a DOCUMENT table's dynamic schema would silently vanish.
@@ -651,38 +688,6 @@ namespace services::disk {
                                                                             std::string_view name);
 
         const components::catalog::session_catalog_t& stored_settings_sync() const noexcept { return stored_catalog_; }
-
-        core::result_wrapper_t<uint64_t> append_sync(const bootstrap_t& boot,
-                                                     components::catalog::oid_t table_oid,
-                                                     const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                     components::vector::data_chunk_t& data,
-                                                     components::table::transaction_data txn);
-        [[nodiscard]] core::error_t commit_append_sync(const bootstrap_t& boot,
-                                                       components::catalog::oid_t table_oid,
-                                                       uint64_t commit_id,
-                                                       int64_t row_start,
-                                                       uint64_t count);
-        [[nodiscard]] core::error_t delete_sync(const bootstrap_t& boot,
-                                                components::catalog::oid_t table_oid,
-                                                const std::pmr::vector<int64_t>& row_ids,
-                                                uint64_t count,
-                                                components::table::transaction_data txn);
-        [[nodiscard]] core::error_t commit_all_deletes_sync(const bootstrap_t& boot,
-                                                            components::catalog::oid_t table_oid,
-                                                            uint64_t txn_id,
-                                                            uint64_t commit_id);
-        [[nodiscard]] core::result_wrapper_t<components::storage::appended_range_t>
-        update_sync(const bootstrap_t& boot,
-                    components::catalog::oid_t table_oid,
-                    const std::pmr::vector<int64_t>& row_ids,
-                    const std::pmr::vector<components::catalog::oid_t>& attoids,
-                    components::vector::data_chunk_t& new_data,
-                    components::table::transaction_data txn);
-        [[nodiscard]] core::error_t direct_add_column_sync(const bootstrap_t& boot,
-                                                           components::catalog::oid_t table_oid,
-                                                           const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                           const components::vector::data_chunk_t& schema_chunk,
-                                                           uint64_t first_position);
 
         /// Bootstrap-only: crash-recovery rebuild populates dropped_storages_ (runtime DROP uses
         /// mark_storage_dropped_many).
@@ -787,6 +792,10 @@ namespace services::disk {
         bool has_storage(components::catalog::oid_t table_oid) const noexcept {
             return manager_.has_storage(*this, table_oid);
         }
+        // Borrowed: safe while bootstrap is single-threaded.
+        collection_storage_entry_t* entry(components::catalog::oid_t table_oid) const noexcept {
+            return manager_.boot_entry(*this, table_oid);
+        }
         core::result_wrapper_t<wal::id_t>
         peek_checkpoint_wal_id_from_disk(components::catalog::oid_t table_oid,
                                          components::catalog::oid_t database_oid) const {
@@ -814,8 +823,13 @@ namespace services::disk {
         [[nodiscard]] core::result_wrapper_t<std::size_t> rehydrate_missing_user_storages_sync() {
             return manager_.rehydrate_missing_user_storages_sync(*this);
         }
-        [[nodiscard]] core::error_t reconcile_storage_with_catalog_sync() {
-            return manager_.reconcile_storage_with_catalog_sync(*this);
+        [[nodiscard]] core::error_t
+        reconcile_storage_with_catalog_sync(const std::unordered_set<components::catalog::oid_t>& recovering) {
+            return manager_.reconcile_storage_with_catalog_sync(*this, recovering);
+        }
+        std::vector<table_recovery_facts_t>
+        table_recovery_facts_sync(const std::vector<components::catalog::oid_t>& oids) {
+            return manager_.table_recovery_facts_sync(*this, oids);
         }
         std::unordered_set<components::catalog::oid_t> alive_user_oids_sync() const {
             return manager_.alive_user_oids_sync(*this);
@@ -845,42 +859,6 @@ namespace services::disk {
         }
         const components::catalog::session_catalog_t& stored_settings_sync() const noexcept {
             return manager_.stored_settings_sync();
-        }
-        core::result_wrapper_t<uint64_t> append_sync(components::catalog::oid_t table_oid,
-                                                     const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                     components::vector::data_chunk_t& data,
-                                                     components::table::transaction_data txn) {
-            return manager_.append_sync(*this, table_oid, attoids, data, txn);
-        }
-        [[nodiscard]] core::error_t commit_append_sync(components::catalog::oid_t table_oid,
-                                                       uint64_t commit_id,
-                                                       int64_t row_start,
-                                                       uint64_t count) {
-            return manager_.commit_append_sync(*this, table_oid, commit_id, row_start, count);
-        }
-        [[nodiscard]] core::error_t delete_sync(components::catalog::oid_t table_oid,
-                                                const std::pmr::vector<int64_t>& row_ids,
-                                                uint64_t count,
-                                                components::table::transaction_data txn) {
-            return manager_.delete_sync(*this, table_oid, row_ids, count, txn);
-        }
-        [[nodiscard]] core::error_t
-        commit_all_deletes_sync(components::catalog::oid_t table_oid, uint64_t txn_id, uint64_t commit_id) {
-            return manager_.commit_all_deletes_sync(*this, table_oid, txn_id, commit_id);
-        }
-        [[nodiscard]] core::result_wrapper_t<components::storage::appended_range_t>
-        update_sync(components::catalog::oid_t table_oid,
-                    const std::pmr::vector<int64_t>& row_ids,
-                    const std::pmr::vector<components::catalog::oid_t>& attoids,
-                    components::vector::data_chunk_t& new_data,
-                    components::table::transaction_data txn) {
-            return manager_.update_sync(*this, table_oid, row_ids, attoids, new_data, txn);
-        }
-        [[nodiscard]] core::error_t direct_add_column_sync(components::catalog::oid_t table_oid,
-                                                           const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                           const components::vector::data_chunk_t& schema_chunk,
-                                                           uint64_t first_position) {
-            return manager_.direct_add_column_sync(*this, table_oid, attoids, schema_chunk, first_position);
         }
         void register_dropped_storage_sync(components::catalog::oid_t oid,
                                            uint64_t dropped_at_commit_id,

@@ -10,6 +10,7 @@
 #include <core/tracy/tracy.hpp>
 #include <services/disk/manager_disk.hpp>
 #include <services/disk/oid_reservation.hpp>
+#include <services/disk/table_replay.hpp>
 #include <services/dispatcher/dispatcher.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
 #include <services/index/manager_index.hpp>
@@ -458,91 +459,64 @@ namespace services::engine {
             return core::error_t::no_error();
         }
 
-        enum class replay_storage_t : std::uint8_t
-        {
-            existed,
-            created,
-            refused
+        // System-table replay, before the pools run: storage loaded and created through the bootstrap view.
+        class bootstrap_replay_source_t final : public services::disk::replay_storage_source_t {
+        public:
+            bootstrap_replay_source_t(std::pmr::memory_resource* resource,
+                                      services::disk::manager_disk_t::bootstrap_t& disk,
+                                      components::catalog::oid_t table_oid,
+                                      components::catalog::oid_t ns_oid)
+                : resource_(resource)
+                , disk_(disk)
+                , table_oid_(table_oid)
+                , ns_oid_(ns_oid) {}
+
+            services::disk::collection_storage_entry_t* entry() override { return disk_.entry(table_oid_); }
+
+            core::error_t load() override { return disk_.load_storage_for_wal_replay_sync(table_oid_, ns_oid_); }
+
+            core::error_t create(std::vector<components::table::column_definition_t> columns) override {
+                const auto oid_text = std::to_string(static_cast<unsigned>(table_oid_));
+                if (ns_oid_ == components::catalog::INVALID_OID) {
+                    return core::error_t(core::error_code_t::data_corruption,
+                                         std::pmr::string{"table oid " + oid_text +
+                                                              " has no pg_class.relnamespace; its .otbx cannot be "
+                                                              "placed and is not guessed",
+                                                          resource_});
+                }
+                auto otbx = disk_.path_db() / std::to_string(static_cast<unsigned>(ns_oid_)) / oid_text / "table.otbx";
+                std::error_code dir_ec;
+                std::filesystem::create_directories(otbx.parent_path(), dir_ec);
+                if (dir_ec) {
+                    return core::error_t(core::error_code_t::io_error,
+                                         std::pmr::string{"table oid " + oid_text +
+                                                              " has no directory for its .otbx (" + dir_ec.message() +
+                                                              ")",
+                                                          resource_});
+                }
+                // An unreadable relkind is refused, never defaulted to 'r'.
+                auto relkind = disk_.relkind_for_oid_sync(table_oid_);
+                if (relkind.has_error()) {
+                    return core::error_on(resource_, relkind.error());
+                }
+                return disk_.create_storage_disk_sync(table_oid_,
+                                                      ns_oid_,
+                                                      std::move(columns),
+                                                      otbx,
+                                                      relkind.value() == components::catalog::relkind::computed);
+            }
+
+        private:
+            std::pmr::memory_resource* resource_;
+            services::disk::manager_disk_t::bootstrap_t& disk_;
+            components::catalog::oid_t table_oid_;
+            components::catalog::oid_t ns_oid_;
         };
 
-        // A row-carrying record needs its table's storage: loaded from its file, or synthesised from the
-        // record's own column types when the file was never written. Refused is logged here.
-        replay_storage_t ensure_replay_storage(services::disk::manager_disk_t::bootstrap_t& disk,
-                                               log_t& log,
-                                               components::catalog::oid_t table_oid,
-                                               components::catalog::oid_t ns_oid,
-                                               const services::wal::record_t& record) {
-            if (disk.has_storage(table_oid)) {
-                return replay_storage_t::existed;
-            }
-            // A failed load isn't an absent file: don't overwrite committed rows.
-            if (auto load_err = disk.load_storage_for_wal_replay_sync(table_oid, ns_oid); load_err.contains_error()) {
-                error(log,
-                      "engine::replay: table oid={} has a file that did not load ({}) — records for this table are NOT "
-                      "replayed, and no storage is created over it",
-                      static_cast<unsigned>(table_oid),
-                      load_err.what);
-                return replay_storage_t::refused;
-            }
-            if (disk.has_storage(table_oid)) {
-                return replay_storage_t::existed;
-            }
-            if (ns_oid == components::catalog::INVALID_OID) {
-                error(
-                    log,
-                    "engine::replay: table oid={} has no pg_class.relnamespace; cannot place its .otbx and refusing to "
-                    "guess — records for this table are NOT replayed",
-                    static_cast<unsigned>(table_oid));
-                return replay_storage_t::refused;
-            }
-            auto types = record.physical_data.front().types();
-            std::vector<components::table::column_definition_t> cols;
-            cols.reserve(types.size());
-            for (size_t column = 0; column < types.size(); ++column) {
-                const auto& t = types[column];
-                cols.emplace_back(t.has_alias() ? t.alias() : std::string{}, t);
-                cols.back().set_attoid(record.physical_attoids[column]);
-            }
-            auto otbx = disk.path_db() / std::to_string(static_cast<unsigned>(ns_oid)) /
-                        std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx";
-            std::error_code dir_ec;
-            std::filesystem::create_directories(otbx.parent_path(), dir_ec);
-            if (dir_ec) {
-                error(
-                    log,
-                    "engine::replay: table oid={} has no directory for its .otbx ({}) — records for this table are NOT "
-                    "replayed",
-                    static_cast<unsigned>(table_oid),
-                    dir_ec.message());
-                return replay_storage_t::refused;
-            }
-            // An unreadable relkind is refused, never defaulted to 'r'.
-            auto relkind_r = disk.relkind_for_oid_sync(table_oid);
-            if (relkind_r.has_error()) {
-                error(log,
-                      "engine::replay: table oid={} has no readable relkind ({}) — refusing to synthesise a storage "
-                      "whose "
-                      "kind is a guess; records for this table are NOT replayed",
-                      static_cast<unsigned>(table_oid),
-                      relkind_r.error().what);
-                return replay_storage_t::refused;
-            }
-            const bool synth_computed = relkind_r.value() == components::catalog::relkind::computed;
-            if (auto synth_err =
-                    disk.create_storage_disk_sync(table_oid, ns_oid, std::move(cols), otbx, synth_computed);
-                synth_err.contains_error()) {
-                error(log,
-                      "engine::replay: table oid={} could not be synthesised ({}) — records for this table are NOT "
-                      "replayed",
-                      static_cast<unsigned>(table_oid),
-                      synth_err.what);
-                return replay_storage_t::refused;
-            }
-            return replay_storage_t::created;
-        }
-
         core::result_wrapper_t<services::dispatcher::dispatcher_seed_t>
-        bootstrap_parts(engine_parts_t& parts, const services::bootstrap_token_t& token) {
+        bootstrap_parts(engine_parts_t& parts,
+                        const services::bootstrap_token_t& token,
+                        std::vector<services::disk::table_recovery_t>* recoveries) {
             OTB_ZONE_N("engine::bootstrap_parts");
             services::disk::manager_disk_t::bootstrap_t disk{*parts.disk, token};
             services::index::manager_index_t::bootstrap_t index{*parts.index, token};
@@ -634,33 +608,16 @@ namespace services::engine {
                     }
                 }
 
-                // Legal only pre-scheduler-start (a running engine would corrupt snapshots); synthesis
-                // mutates manager_disk_t::storages_ with no lock, and a parallel variant TSan-confirmed raced on it.
-                auto replay_one = [&disk, &log, &journal = parts.wal_journal](
-                                      components::catalog::oid_t table_oid,
-                                      components::catalog::oid_t ns_oid,
-                                      std::vector<services::wal::record_header_t*>& headers) -> core::error_t {
+                // Legal only pre-scheduler-start: storage creation mutates the agents' storages with no lock.
+                auto replay_system_table = [&disk, &log, &journal = parts.wal_journal, resource = parts.resource](
+                                               components::catalog::oid_t table_oid,
+                                               components::catalog::oid_t ns_oid,
+                                               std::vector<services::wal::record_header_t*>& headers) -> core::error_t {
                     OTB_ZONE_N("engine::replay_wal/table");
                     OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
                     OTB_ZONE_VALUE(headers.size());
-                    std::map<std::uint64_t, std::uint64_t> pending_delete_commits;
-                    auto commit_delete_group =
-                        [&disk, &log](components::catalog::oid_t oid, std::uint64_t txn_id, std::uint64_t commit_id) {
-                            if (auto err = disk.commit_all_deletes_sync(oid, txn_id, commit_id); err.contains_error()) {
-                                error(log, "engine::replay: {}", err.what);
-                            }
-                        };
-                    auto flush_delete_commit =
-                        [&](components::catalog::oid_t oid, std::uint64_t txn_id, std::uint64_t commit_id) {
-                            if (txn_id == 0) {
-                                return;
-                            }
-                            auto it = pending_delete_commits.find(txn_id);
-                            if (it != pending_delete_commits.end() && it->second != commit_id) {
-                                commit_delete_group(oid, txn_id, it->second);
-                                pending_delete_commits.erase(it);
-                            }
-                        };
+                    bootstrap_replay_source_t source{resource, disk, table_oid, ns_oid};
+                    services::disk::table_replay_t replay{resource, log, table_oid, source};
                     for (auto* header : headers) {
                         VALUE_OR_RETURN(auto loaded, journal.load(*header));
                         if (!loaded.is_valid()) {
@@ -671,175 +628,18 @@ namespace services::engine {
                                   static_cast<unsigned>(table_oid));
                             continue;
                         }
-                        auto* r = &loaded;
-                        switch (r->record_type) {
-                            case services::wal::wal_record_type::PHYSICAL_INSERT:
-                                if (!r->physical_data.empty()) {
-                                    if (ensure_replay_storage(disk, log, table_oid, ns_oid, *r) ==
-                                        replay_storage_t::refused) {
-                                        return core::error_t::no_error();
-                                    }
-                                    for (auto& chunk : r->physical_data) {
-                                        const auto chunk_count = static_cast<uint64_t>(chunk.size());
-                                        auto append_r =
-                                            disk.append_sync(table_oid,
-                                                             r->physical_attoids,
-                                                             chunk,
-                                                             components::table::transaction_data{r->transaction_id, 0});
-                                        if (append_r.has_error()) {
-                                            error(log,
-                                                  "engine::replay: {} committed row(s) for table oid={} were not "
-                                                  "restored: {}",
-                                                  chunk.size(),
-                                                  static_cast<unsigned>(table_oid),
-                                                  append_r.error().what);
-                                            continue;
-                                        }
-                                        if (r->transaction_id == 0) {
-                                            continue;
-                                        }
-                                        if (auto committed =
-                                                disk.commit_append_sync(table_oid,
-                                                                        r->commit_id,
-                                                                        static_cast<int64_t>(append_r.value()),
-                                                                        chunk_count);
-                                            committed.contains_error()) {
-                                            error(log,
-                                                  "engine::replay: {} row(s) for table oid={} were restored but "
-                                                  "their commit stamp was not applied: {}",
-                                                  chunk_count,
-                                                  static_cast<unsigned>(table_oid),
-                                                  committed.what);
-                                        }
-                                    }
-                                }
-                                break;
-                            case services::wal::wal_record_type::PHYSICAL_ADD_COLUMN:
-                                // Applies before the dependent PHYSICAL_INSERT (higher wal_id, replays after).
-                                if (!r->physical_data.empty()) {
-                                    const auto storage = ensure_replay_storage(disk, log, table_oid, ns_oid, *r);
-                                    if (storage == replay_storage_t::refused) {
-                                        return core::error_t::no_error();
-                                    }
-                                    // A storage synthesised from this record already has the added column.
-                                    if (storage == replay_storage_t::created) {
-                                        break;
-                                    }
-                                    if (auto add_err = disk.direct_add_column_sync(table_oid,
-                                                                                   r->physical_attoids,
-                                                                                   r->physical_data.front(),
-                                                                                   r->physical_row_start);
-                                        add_err.contains_error()) {
-                                        error(log, "engine::replay: {}", add_err.what);
-                                    }
-                                }
-                                break;
-                            case services::wal::wal_record_type::PHYSICAL_DELETE: {
-                                // No row chunk to synthesise from; a still-missing storage must be logged.
-                                if (!disk.has_storage(table_oid)) {
-                                    if (auto load_err = disk.load_storage_for_wal_replay_sync(table_oid, ns_oid);
-                                        load_err.contains_error()) {
-                                        error(log, "engine::replay: {}", load_err.what);
-                                    }
-                                }
-                                flush_delete_commit(table_oid, r->transaction_id, r->commit_id);
-                                if (auto del_err =
-                                        disk.delete_sync(table_oid,
-                                                         r->physical_row_ids,
-                                                         r->physical_row_count,
-                                                         components::table::transaction_data{r->transaction_id, 0});
-                                    del_err.contains_error()) {
-                                    error(log, "engine::replay: {}", del_err.what);
-                                    break;
-                                }
-                                if (r->transaction_id != 0) {
-                                    pending_delete_commits[r->transaction_id] = r->commit_id;
-                                }
-                                break;
-                            }
-                            case services::wal::wal_record_type::PHYSICAL_UPDATE:
-                                if (!r->physical_data.empty()) {
-                                    if (!disk.has_storage(table_oid)) {
-                                        if (auto load_err = disk.load_storage_for_wal_replay_sync(table_oid, ns_oid);
-                                            load_err.contains_error()) {
-                                            error(log, "engine::replay: {}", load_err.what);
-                                        }
-                                    }
-                                    // A torn record can name fewer ids than rows; truncate rather than misread.
-                                    std::size_t id_base = 0;
-                                    for (auto& chunk : r->physical_data) {
-                                        const std::size_t n = chunk.size();
-                                        const std::size_t have = r->physical_row_ids.size() > id_base
-                                                                     ? r->physical_row_ids.size() - id_base
-                                                                     : 0;
-                                        const std::size_t take = std::min(n, have);
-                                        if (take < n) {
-                                            error(log,
-                                                  "engine::replay: PHYSICAL_UPDATE for table oid={} carries {} "
-                                                  "row(s) in a chunk but only {} row id(s) for them; {} committed "
-                                                  "row update(s) are NOT replayed",
-                                                  static_cast<unsigned>(table_oid),
-                                                  n,
-                                                  take,
-                                                  n - take);
-                                        }
-                                        id_base += n;
-                                        if (take == 0) {
-                                            continue;
-                                        }
-                                        std::pmr::vector<int64_t> ids(r->physical_row_ids.get_allocator().resource());
-                                        ids.reserve(take);
-                                        for (std::size_t i = 0; i < take; ++i) {
-                                            ids.push_back(r->physical_row_ids[id_base - n + i]);
-                                        }
-                                        if (take < n) {
-                                            chunk.set_cardinality(take);
-                                        }
-                                        flush_delete_commit(table_oid, r->transaction_id, r->commit_id);
-                                        auto upd_r =
-                                            disk.update_sync(table_oid,
-                                                             ids,
-                                                             r->physical_attoids,
-                                                             chunk,
-                                                             components::table::transaction_data{r->transaction_id, 0});
-                                        if (upd_r.has_error()) {
-                                            error(log, "engine::replay: {}", upd_r.error().what);
-                                            continue;
-                                        }
-                                        if (r->transaction_id == 0) {
-                                            continue;
-                                        }
-                                        pending_delete_commits[r->transaction_id] = r->commit_id;
-                                        const auto upd = upd_r.value();
-                                        if (auto committed = disk.commit_append_sync(table_oid,
-                                                                                     r->commit_id,
-                                                                                     upd.start_row,
-                                                                                     upd.count);
-                                            committed.contains_error()) {
-                                            error(log, "engine::replay: {}", committed.what);
-                                        }
-                                    }
-                                }
-                                break;
-                            default:
-                                break;
-                        }
+                        replay.apply(loaded);
                     }
-                    for (const auto& [txn_id, commit_id] : pending_delete_commits) {
-                        commit_delete_group(table_oid, txn_id, commit_id);
-                    }
+                    replay.finish();
                     return core::error_t::no_error();
                 };
 
                 {
                     OTB_ZONE_N("engine::replay_wal/system_tables");
                     for (auto& [oid, records] : system_by_oid) {
-                        RETURN_IF_ERROR(replay_one(oid, ns_for(oid), records));
+                        RETURN_IF_ERROR(replay_system_table(oid, ns_for(oid), records));
                     }
                 }
-
-                // pg_class is final only now; earlier namespace answers were against a partial catalog.
-                ns_cache.clear();
 
                 // Dropped buckets: a surviving INSERT would resurrect a phantom storage at a recycled oid.
                 auto alive_user_oids = disk.alive_user_oids_sync();
@@ -855,30 +655,52 @@ namespace services::engine {
                     }
                 }
 
-                // Sequential: a parallel variant TSan-confirmed raced on manager_disk_t::storages_.
-                {
-                    OTB_ZONE_N("engine::replay_wal/user_tables");
-                    for (auto& [oid, records] : user_by_oid) {
-                        RETURN_IF_ERROR(replay_one(oid, ns_for(oid), records));
+                // Each user table is replayed once the pools run, on the agent that owns it (open_engine).
+                recoveries->reserve(user_by_oid.size());
+                for (const auto& [oid, headers] : user_by_oid) {
+                    services::disk::table_recovery_t job;
+                    job.facts.table_oid = oid;
+                    job.records.reserve(headers.size());
+                    for (const auto* header : headers) {
+                        // Assigned, not copied: a copy-constructed header would allocate from the default resource.
+                        job.records.emplace_back(parts.resource);
+                        job.records.back() = *header;
                     }
+                    job.segments = parts.wal_journal.segments();
+                    recoveries->push_back(std::move(job));
                 }
 
                 uint64_t physical_count = 0;
                 for (auto& [oid, records] : system_by_oid) physical_count += records.size();
-                for (auto& [oid, records] : user_by_oid) physical_count += records.size();
                 if (physical_count > 0) {
                     trace(log,
-                          "engine::replay: replayed {} physical WAL records across {} tables",
+                          "engine::replay: replayed {} physical WAL records across {} system tables; {} user tables "
+                          "are replayed once the pools run",
                           physical_count,
-                          system_by_oid.size() + user_by_oid.size());
+                          system_by_oid.size(),
+                          recoveries->size());
                 }
             }
 
+            // Its second walk: a never-checkpointed file the catalog did not know before system-table replay.
             RETURN_IF_ERROR(disk.load_user_table_storages_sync());
 
+            // Read with the catalog final, and before the pools run: a recovery reads none of it itself.
+            std::vector<components::catalog::oid_t> recovering_oids;
+            recovering_oids.reserve(recoveries->size());
+            for (const auto& job : *recoveries) {
+                recovering_oids.push_back(job.facts.table_oid);
+            }
+            auto facts = disk.table_recovery_facts_sync(recovering_oids);
+            for (std::size_t job = 0; job < recoveries->size(); ++job) {
+                (*recoveries)[job].facts = std::move(facts[job]);
+            }
+
             // Re-derives a column drop a crash discarded; must run before bootstrap_indexes opens
-            // index stores against this schema.
-            RETURN_IF_ERROR(disk.reconcile_storage_with_catalog_sync());
+            // index stores against this schema. A recovering table is reconciled by its recovery.
+            const std::unordered_set<components::catalog::oid_t> recovering(recovering_oids.begin(),
+                                                                            recovering_oids.end());
+            RETURN_IF_ERROR(disk.reconcile_storage_with_catalog_sync(recovering));
 
             RETURN_IF_ERROR(disk.restore_oid_generator_sync());
 
@@ -940,7 +762,8 @@ namespace services::engine {
             return err;
         }
         // Catalog, WAL replay, oid/commit clocks, tombstones and indexes; the pools are not running yet.
-        auto seed = bootstrap_parts(*parts, token);
+        std::vector<services::disk::table_recovery_t> recoveries;
+        auto seed = bootstrap_parts(*parts, token, &recoveries);
         if (seed.has_error()) {
             error(parts->log, "engine::bootstrap REFUSED: {}", seed.error().what);
             return seed.error();
@@ -961,6 +784,23 @@ namespace services::engine {
             parts->schedulers.exec->start();
             parts->schedulers.general->start();
             parts->schedulers.disk->start();
+        }
+        if (!recoveries.empty()) {
+            OTB_ZONE_N("engine::recover_tables");
+            auto [_recover, recovered] =
+                actor_zeta::otterbrix::send(parts->dispatcher->address(),
+                                            &services::dispatcher::manager_dispatcher_t::recover_tables,
+                                            std::move(recoveries));
+            auto err = actor_zeta::otterbrix::wait_ready(recovered);
+            if (err.contains_error()) {
+                error(parts->log, "engine::recover REFUSED: {}", err.what);
+                // No engine_t: its shutdown would checkpoint a database whose replay did not finish.
+                parts->stop_loops();
+                parts->schedulers.general->stop();
+                parts->schedulers.exec->stop();
+                parts->schedulers.disk->stop();
+                return err;
+            }
         }
         trace(parts->log, "engine::start complete");
         return engine_t{std::move(parts)};

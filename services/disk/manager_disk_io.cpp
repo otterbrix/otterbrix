@@ -261,6 +261,29 @@ namespace services::disk {
         co_return;
     }
 
+    void adopt_catalog_identities(std::vector<components::table::column_definition_t>& columns,
+                                  const std::vector<components::table::column_definition_t>& catalog_columns) {
+        for (size_t position = 0; position < columns.size() && position < catalog_columns.size(); ++position) {
+            auto& col = columns[position];
+            const auto& def = catalog_columns[position];
+            if (col.attoid() == components::catalog::INVALID_OID && def.attoid() != components::catalog::INVALID_OID) {
+                col.set_attoid(def.attoid());
+            }
+            col.set_dropped_at(def.dropped_at());
+        }
+    }
+
+    void remove_create_stump(const std::filesystem::path& otbx_path, bool existed_before) {
+        if (existed_before) {
+            return;
+        }
+        std::error_code stump_ec;
+        if (std::filesystem::exists(otbx_path, stump_ec) && !stump_ec &&
+            std::filesystem::file_size(otbx_path, stump_ec) == 0 && !stump_ec) {
+            std::filesystem::remove(otbx_path, stump_ec);
+        }
+    }
+
     core::error_t manager_disk_t::create_storage_disk_sync(const bootstrap_t& boot,
                                                            components::catalog::oid_t table_oid,
                                                            components::catalog::oid_t /*database_oid*/,
@@ -294,16 +317,7 @@ namespace services::disk {
                 auto cols_by_relid = collect_catalog_columns_sync(boot, wanted);
                 auto found = cols_by_relid.find(table_oid);
                 if (found != cols_by_relid.end()) {
-                    for (size_t position = 0; position < columns.size() && position < found->second.size();
-                         ++position) {
-                        auto& col = columns[position];
-                        const auto& def = found->second[position];
-                        if (col.attoid() == components::catalog::INVALID_OID &&
-                            def.attoid() != components::catalog::INVALID_OID) {
-                            col.set_attoid(def.attoid());
-                        }
-                        col.set_dropped_at(def.dropped_at());
-                    }
+                    adopt_catalog_identities(columns, found->second);
                 }
             }
         }
@@ -325,14 +339,7 @@ namespace services::disk {
         if (!created.has_error()) {
             return core::error_t::no_error();
         }
-        // A refusal must not leave the zero-byte stump FILE_CREATE_NEW makes on a failed write.
-        if (!existed_before) {
-            std::error_code stump_ec;
-            if (std::filesystem::exists(otbx_path, stump_ec) && !stump_ec &&
-                std::filesystem::file_size(otbx_path, stump_ec) == 0 && !stump_ec) {
-                std::filesystem::remove(otbx_path, stump_ec);
-            }
-        }
+        remove_create_stump(otbx_path, existed_before);
         std::pmr::string message{"create_storage_disk_sync: could not create the .otbx for oid " +
                                      std::to_string(static_cast<unsigned>(table_oid)) + " at " + otbx_path.string() +
                                      ": ",

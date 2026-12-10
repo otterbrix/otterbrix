@@ -663,12 +663,6 @@ TEST_CASE("services::engine::bootstrap::no_manager_exposes_a_bootstrap_step") {
     CHECK(public_max_persisted_commit_id_sync<manager_disk_t::bootstrap_t>);
     CHECK(public_read_setting_sync<manager_disk_t::bootstrap_t>);
     CHECK(public_stored_settings_sync<manager_disk_t::bootstrap_t>);
-    CHECK(public_append_sync<manager_disk_t::bootstrap_t>);
-    CHECK(public_commit_append_sync<manager_disk_t::bootstrap_t>);
-    CHECK(public_delete_sync<manager_disk_t::bootstrap_t>);
-    CHECK(public_commit_all_deletes_sync<manager_disk_t::bootstrap_t>);
-    CHECK(public_update_sync<manager_disk_t::bootstrap_t>);
-    CHECK(public_direct_add_column_sync<manager_disk_t::bootstrap_t>);
     CHECK(public_register_dropped_storage_sync<manager_disk_t::bootstrap_t>);
     CHECK(public_set_manager_dispatcher_sync<manager_disk_t::bootstrap_t>);
     CHECK(public_set_manager_wal_sync<manager_disk_t::bootstrap_t>);

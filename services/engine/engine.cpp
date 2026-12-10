@@ -120,7 +120,8 @@ namespace services::engine {
                 , dispatcher(nullptr, actor_zeta::pmr::deleter_t(resource))
                 , disk(nullptr, actor_zeta::pmr::deleter_t(resource))
                 , wal(nullptr, actor_zeta::pmr::deleter_t(resource))
-                , index(nullptr, actor_zeta::pmr::deleter_t(resource)) {}
+                , index(nullptr, actor_zeta::pmr::deleter_t(resource))
+                , recoveries(resource) {}
 
             // Every loop stops before any manager goes: a loop still running would resume a
             // coroutine whose reply was broken by a destroyed neighbour, or send into it.
@@ -156,6 +157,8 @@ namespace services::engine {
             std::unique_ptr<disk::manager_disk_t, actor_zeta::pmr::deleter_t> disk;
             std::unique_ptr<wal::manager_wal_replicate_t, actor_zeta::pmr::deleter_t> wal;
             std::unique_ptr<index::manager_index_t, actor_zeta::pmr::deleter_t> index;
+            // One per user table replayed after the open returned: shutdown waits for them all.
+            std::pmr::vector<actor_zeta::unique_future<core::error_t>> recoveries;
         };
 
     } // namespace detail
@@ -785,21 +788,23 @@ namespace services::engine {
             parts->schedulers.general->start();
             parts->schedulers.disk->start();
         }
+        // Every user table replays behind the open: the dispatcher holds each statement naming one until it has.
         if (!recoveries.empty()) {
             OTB_ZONE_N("engine::recover_tables");
-            auto [_recover, recovered] =
-                actor_zeta::otterbrix::send(parts->dispatcher->address(),
-                                            &services::dispatcher::manager_dispatcher_t::recover_tables,
-                                            std::move(recoveries));
-            auto err = actor_zeta::otterbrix::wait_ready(recovered);
-            if (err.contains_error()) {
-                error(parts->log, "engine::recover REFUSED: {}", err.what);
-                // No engine_t: its shutdown would checkpoint a database whose replay did not finish.
-                parts->stop_loops();
-                parts->schedulers.general->stop();
-                parts->schedulers.exec->stop();
-                parts->schedulers.disk->stop();
-                return err;
+            const components::session::session_id_t session;
+            auto [_hold, held] =
+                actor_zeta::otterbrix::send(parts->wal->address(),
+                                            &services::wal::manager_wal_replicate_t::hold_auto_checkpoint,
+                                            session);
+            actor_zeta::otterbrix::wait_ready(held);
+            parts->recoveries.reserve(recoveries.size());
+            // Sent before the open returns, so each table is recovering before any statement reaches the dispatcher.
+            for (auto& job : recoveries) {
+                auto [_recover, recovered] =
+                    actor_zeta::otterbrix::send(parts->dispatcher->address(),
+                                                &services::dispatcher::manager_dispatcher_t::recover_table,
+                                                std::move(job));
+                parts->recoveries.push_back(std::move(recovered));
             }
         }
         trace(parts->log, "engine::start complete");
@@ -826,11 +831,31 @@ namespace services::engine {
                                         &services::dispatcher::manager_dispatcher_t::begin_shutdown);
         actor_zeta::otterbrix::wait_ready(closed);
 
+        // A replay still running ends first; one that failed leaves the WAL whole for the next start.
+        bool recovered = true;
+        for (auto& recovery : parts_->recoveries) {
+            if (actor_zeta::otterbrix::wait_ready(recovery).contains_error()) {
+                recovered = false;
+            }
+        }
+
         auto [_quiet, quiet] =
             actor_zeta::otterbrix::send(parts_->wal->address(),
                                         &services::wal::manager_wal_replicate_t::stop_auto_checkpoint,
                                         session);
         actor_zeta::otterbrix::wait_ready(quiet);
+
+        if (!recovered) {
+            error(log,
+                  "engine::shutdown , a WAL replay failed , the shutdown checkpoint is skipped and the next start "
+                  "replays the journal");
+            parts_->stop_loops();
+            parts_->schedulers.general->stop();
+            parts_->schedulers.exec->stop();
+            parts_->schedulers.disk->stop();
+            parts_.reset();
+            return;
+        }
 
         auto checkpoint_node = components::logical_plan::make_node_checkpoint(resource);
         auto [_cp, checkpointed] = actor_zeta::otterbrix::send(

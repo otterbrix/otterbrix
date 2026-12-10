@@ -284,6 +284,14 @@ namespace services::wal {
                 co_await actor_zeta::dispatch(this, &manager_wal_replicate_t::write_physical_add_column, msg);
                 break;
             }
+            case actor_zeta::msg_id<manager_wal_replicate_t, &manager_wal_replicate_t::hold_auto_checkpoint>: {
+                co_await actor_zeta::dispatch(this, &manager_wal_replicate_t::hold_auto_checkpoint, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_wal_replicate_t, &manager_wal_replicate_t::release_auto_checkpoint>: {
+                co_await actor_zeta::dispatch(this, &manager_wal_replicate_t::release_auto_checkpoint, msg);
+                break;
+            }
             default:
                 break;
         }
@@ -402,7 +410,8 @@ namespace services::wal {
         // (operator_commit_transaction sends commit_txn and awaits it), so the refusal is logged
         // and the round abandoned instead of travelling back up.
         auto trigger_auto_checkpoint = [&] {
-            if (!auto_checkpoint_stopped_ && needs_auto_checkpoint() && !auto_checkpoint_in_flight_) {
+            if (!auto_checkpoint_stopped_ && !auto_checkpoint_held_ && needs_auto_checkpoint() &&
+                !auto_checkpoint_in_flight_) {
                 auto_checkpoint_in_flight_ = true;
                 reset_auto_checkpoint_bytes();
                 auto [_ac, ac_fut] =
@@ -580,6 +589,16 @@ namespace services::wal {
         auto round_ended = ended.get_future();
         round_end_waiter_.emplace(std::move(ended));
         co_await std::move(round_ended);
+    }
+
+    manager_wal_replicate_t::unique_future<void> manager_wal_replicate_t::hold_auto_checkpoint(session_id_t) {
+        auto_checkpoint_held_ = true;
+        co_return;
+    }
+
+    manager_wal_replicate_t::unique_future<void> manager_wal_replicate_t::release_auto_checkpoint(session_id_t) {
+        auto_checkpoint_held_ = false;
+        co_return;
     }
 
     void manager_wal_replicate_t::end_auto_checkpoint_round() noexcept {

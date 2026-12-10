@@ -388,6 +388,12 @@ namespace services::collection::executor {
                                components::logical_plan::execution_plan_t& plan);
 
         // The functions a view body calls are the ones CREATE bound it to (pg_proc read by the 'f' rows' oids).
+        // While a user table may still be replaying its WAL: waits until none the statement names is (`every_table`:
+        // until none is), and answers the refusal of a replay that failed.
+        unique_future<core::error_t> await_recovered_(components::session::session_id_t session,
+                                                      const services::dispatcher::txn_session_context_t& session_ctx,
+                                                      const components::logical_plan::catalog_resolves_t& resolves,
+                                                      bool every_table);
         unique_future<core::error_t> pin_functions_(components::session::session_id_t session,
                                                     components::table::transaction_data txn,
                                                     const components::compute::function_registry_t& functions,

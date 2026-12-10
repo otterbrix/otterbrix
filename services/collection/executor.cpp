@@ -634,6 +634,11 @@ namespace services::collection::executor {
             if (auto unbound = bind_storages_(plan.catalog_resolves, true); unbound.contains_error()) {
                 co_return unbound;
             }
+            // The tables the DROP's closure brought in.
+            if (auto unrecovered = co_await await_recovered_(session, session_ctx, plan.catalog_resolves, false);
+                unrecovered.contains_error()) {
+                co_return unrecovered;
+            }
         }
         std::pmr::vector<std::string> connections{resource()};
         {
@@ -687,6 +692,31 @@ namespace services::collection::executor {
         msg.append(connection);
         msg.append("\" does not exist");
         return core::error_t{core::error_code_t::undefined_object, std::move(msg)};
+    }
+
+    executor_t::unique_future<core::error_t>
+    executor_t::await_recovered_(components::session::session_id_t session,
+                                 const services::dispatcher::txn_session_context_t& session_ctx,
+                                 const components::logical_plan::catalog_resolves_t& resolves,
+                                 bool every_table) {
+        if (!session_ctx.recovery_pending) {
+            co_return core::error_t::no_error();
+        }
+        std::pmr::vector<components::catalog::oid_t> table_oids{resource()};
+        if (resolves.tables) {
+            for (const auto& entry : resolves.tables->entries()) {
+                if (entry.table_md.has_value() && entry.table_md->table_oid >= components::catalog::FIRST_USER_OID) {
+                    table_oids.push_back(entry.table_md->table_oid);
+                }
+            }
+        }
+        auto [_await, recovered] =
+            actor_zeta::otterbrix::send(parent_address_,
+                                        &services::dispatcher::manager_dispatcher_t::txn_await_recovered_msg,
+                                        session,
+                                        std::move(table_oids),
+                                        every_table);
+        co_return co_await std::move(recovered);
     }
 
     core::error_t executor_t::bind_storages_(components::logical_plan::catalog_resolves_t& resolves,
@@ -3547,6 +3577,15 @@ namespace services::collection::executor {
         if (auto unbound = bind_storages_(plan.catalog_resolves, original_type == node_type::drop_t);
             unbound.contains_error()) {
             co_return execute_result_t{make_cursor(resource(), std::move(unbound))};
+        }
+        // A CHECKPOINT or VACUUM writes every table, so it waits for all of them.
+        if (auto unrecovered = co_await await_recovered_(session,
+                                                         session_ctx,
+                                                         plan.catalog_resolves,
+                                                         original_type == node_type::checkpoint_t ||
+                                                             original_type == node_type::vacuum_t);
+            unrecovered.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(unrecovered))};
         }
         if (auto crossing =
                 services::catalog_resolve::refuse_cross_database_references(resource(), plan.catalog_resolves);

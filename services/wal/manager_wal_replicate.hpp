@@ -114,6 +114,9 @@ namespace services::wal {
         unique_future<void> run_auto_checkpoint(session_id_t session);
 
         unique_future<void> stop_auto_checkpoint(session_id_t session);
+        // wal_contract: while held, no round starts.
+        unique_future<void> hold_auto_checkpoint(session_id_t session);
+        unique_future<void> release_auto_checkpoint(session_id_t session);
 
         unique_future<core::result_wrapper_t<wal::id_t>>
         write_physical_insert(session_id_t session,
@@ -181,7 +184,9 @@ namespace services::wal {
                                                        &manager_wal_replicate_t::write_physical_delete,
                                                        &manager_wal_replicate_t::write_physical_update,
                                                        &manager_wal_replicate_t::write_physical_grow,
-                                                       &manager_wal_replicate_t::write_physical_add_column>;
+                                                       &manager_wal_replicate_t::write_physical_add_column,
+                                                       &manager_wal_replicate_t::hold_auto_checkpoint,
+                                                       &manager_wal_replicate_t::release_auto_checkpoint>;
 
         wal::id_t next_wal_id();
 
@@ -233,6 +238,7 @@ namespace services::wal {
         // Single-actor state on loop_thread_ only, no atomic; prevents a commit burst from stacking checkpoints.
         bool auto_checkpoint_in_flight_{false};
         bool auto_checkpoint_stopped_{false};
+        bool auto_checkpoint_held_{false};
         // Only engine shutdown stops the auto-checkpoint, once, so one waiter at most.
         std::optional<actor_zeta::promise<void>> round_end_waiter_;
 

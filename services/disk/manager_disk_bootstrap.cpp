@@ -22,6 +22,38 @@ namespace services::disk {
     namespace {
         namespace wk = components::catalog::well_known_oid;
 
+        // Present while a fresh catalog is being created: its files are not durable yet, so an open that finds it
+        // discards the directory and creates the catalog again.
+        constexpr const char* catalog_creating_marker = "catalog.creating";
+
+        [[nodiscard]] core::error_t sync_directory(std::pmr::memory_resource* resource,
+                                                   const std::filesystem::path& directory) {
+            local_file_system_t fs;
+            auto handle = open_file(fs, directory, file_flags::READ);
+            if (handle == nullptr || !file_sync(fs, *handle)) {
+                return core::error_t(core::error_code_t::io_error,
+                                     std::pmr::string{"bootstrap REFUSED , the directory " + directory.string() +
+                                                          " could not be fsynced",
+                                                      resource});
+            }
+            return core::error_t::no_error();
+        }
+
+        [[nodiscard]] core::error_t create_durable_marker(std::pmr::memory_resource* resource,
+                                                          const std::filesystem::path& marker) {
+            local_file_system_t fs;
+            auto handle = open_file(fs, marker, file_flags::WRITE | file_flags::FILE_CREATE_NEW);
+            if (handle == nullptr || !file_sync(fs, *handle)) {
+                return core::error_t(
+                    core::error_code_t::io_error,
+                    std::pmr::string{"bootstrap REFUSED , the marker " + marker.string() + " could not be created",
+                                     resource});
+            }
+            handle.reset();
+            RETURN_IF_ERROR(sync_directory(resource, marker.parent_path()));
+            return sync_directory(resource, marker.parent_path().parent_path());
+        }
+
         // The chunk a scan of `col_indices` fills: data[i] holds col_indices[i].
         std::pmr::vector<components::types::complex_logical_type>
         read_types(const components::table::data_table_t& table,
@@ -138,6 +170,20 @@ namespace services::disk {
         OTB_ZONE_N("disk::bootstrap::system_tables");
         const auto sys_db_oid = catalog::well_known_oid::main_database;
         const std::filesystem::path sys_dir = config_.path / std::to_string(static_cast<unsigned>(sys_db_oid));
+        const std::filesystem::path marker = sys_dir / catalog_creating_marker;
+        std::error_code probe_ec;
+        if (std::filesystem::exists(marker, probe_ec)) {
+            warn(log_, "bootstrap: the creation of {} was interrupted; creating the catalog again", sys_dir.string());
+            std::filesystem::remove_all(sys_dir, probe_ec);
+        }
+        // A fresh catalog is written with its syncs deferred: every file once, then one fsync each.
+        const bool fresh = !probe_ec && !std::filesystem::exists(sys_dir, probe_ec) && !probe_ec;
+        if (probe_ec) {
+            return core::error_t(core::error_code_t::io_error,
+                                 std::pmr::string{"bootstrap REFUSED , the pg_catalog directory " + sys_dir.string() +
+                                                      " could not be examined: " + probe_ec.message(),
+                                                  resource()});
+        }
         std::error_code dir_ec;
         std::filesystem::create_directories(sys_dir, dir_ec);
         if (dir_ec) {
@@ -145,6 +191,20 @@ namespace services::disk {
                                  std::pmr::string{"bootstrap REFUSED , the pg_catalog directory " + sys_dir.string() +
                                                       " could not be created: " + dir_ec.message(),
                                                   resource()});
+        }
+        struct create_sync_mode_scope_t {
+            manager_disk_t& manager;
+            const bootstrap_t& boot;
+            void set(components::table::storage::sync_mode_t mode) {
+                for (auto& agent : manager.agents_) {
+                    agent_disk_t::bootstrap_t{*agent, boot}.set_create_sync_mode(mode);
+                }
+            }
+            ~create_sync_mode_scope_t() { set(components::table::storage::sync_mode_t::immediate); }
+        } create_sync_mode{*this, boot};
+        if (fresh) {
+            RETURN_IF_ERROR(create_durable_marker(resource(), marker));
+            create_sync_mode.set(components::table::storage::sync_mode_t::deferred);
         }
 
         auto has_builtin_seed_rows = [](catalog::oid_t tbl_oid) {
@@ -556,6 +616,23 @@ namespace services::disk {
                     return cp_r.error();
                 }
             }
+        }
+        if (fresh) {
+            for (auto& agent : agents_) {
+                RETURN_IF_ERROR(agent_disk_t::bootstrap_t{*agent, boot}.make_durable());
+            }
+            for (auto tbl_oid : freshly_created) {
+                RETURN_IF_ERROR(sync_directory(resource(), sys_dir / std::to_string(static_cast<unsigned>(tbl_oid))));
+            }
+            RETURN_IF_ERROR(sync_directory(resource(), sys_dir));
+            std::error_code remove_ec;
+            if (!std::filesystem::remove(marker, remove_ec) || remove_ec) {
+                return core::error_t(
+                    core::error_code_t::io_error,
+                    std::pmr::string{"bootstrap REFUSED , the marker " + marker.string() + " could not be removed",
+                                     resource()});
+            }
+            RETURN_IF_ERROR(sync_directory(resource(), sys_dir));
         }
         return core::error_t::no_error();
     }

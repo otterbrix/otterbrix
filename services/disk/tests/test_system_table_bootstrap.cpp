@@ -20,6 +20,7 @@
 #include <components/log/test/test_log.hpp>
 #include <core/tests/wait_ready.hpp>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
@@ -203,6 +204,36 @@ TEST_CASE("services::disk::sysboot::bootstrap_is_idempotent") {
     REQUIRE(std::filesystem::file_size(pg_class_otbx) == first_size);
     // Extra parens stop Catch2 from stringifying file_time_type — its __int128 rep has no ostream overload on macOS.
     REQUIRE((std::filesystem::last_write_time(pg_class_otbx) == first_mtime));
+
+    cleanup_boot_dir();
+}
+
+// A crash while a fresh catalog was being created leaves its marker beside files that may be torn: the next start
+// discards them and creates the catalog again.
+TEST_CASE("services::disk::sysboot::an_interrupted_creation_is_created_again") {
+    cleanup_boot_dir();
+    auto base = std::filesystem::path(boot_test_dir());
+    const auto marker = sys_dir_for(base) / "catalog.creating";
+    std::filesystem::create_directories(coll_dir_for(base, well_known_oid::pg_namespace_table));
+    {
+        std::ofstream torn(otbx_for(base, well_known_oid::pg_namespace_table), std::ios::binary);
+        torn << "torn";
+    }
+    { std::ofstream left_behind(marker); }
+
+    {
+        disk_only_fixture fx(base);
+        REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
+    }
+    REQUIRE_FALSE(std::filesystem::exists(marker));
+
+    INFO("a restart opens what the second creation wrote");
+    {
+        disk_only_fixture fx(base);
+        REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
+        REQUIRE_FALSE(fx.boot.restore_oid_generator_sync().contains_error());
+        CHECK(test_probe::probe_namespace(fx, fx.ctx(), std::string("pg_catalog")).found);
+    }
 
     cleanup_boot_dir();
 }

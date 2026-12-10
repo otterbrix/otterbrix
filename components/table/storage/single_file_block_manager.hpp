@@ -83,6 +83,7 @@ namespace components::table::storage {
 
         // A MANAGER WHOSE LOAD WAS REFUSED IS NOT FIT FOR USE — destroy it.
         [[nodiscard]] core::result_wrapper_t<bool> create_new_database();
+        [[nodiscard]] core::result_wrapper_t<bool> create_new_database(sync_mode_t mode);
         [[nodiscard]] core::result_wrapper_t<bool> load_existing_database();
 
         std::unique_ptr<block_t> convert_block(uint64_t block_id, file_buffer_t& source_buffer) override;
@@ -117,6 +118,7 @@ namespace components::table::storage {
         uint64_t total_blocks() override;
         uint64_t free_blocks() override;
         [[nodiscard]] core::result_wrapper_t<bool> file_sync() override;
+        [[nodiscard]] core::result_wrapper_t<bool> make_durable() override;
         [[nodiscard]] core::result_wrapper_t<bool> truncate() override;
 
         // The single point of checkpoint durability; a caller must not ignore a failure here.
@@ -189,6 +191,9 @@ namespace components::table::storage {
         core::filesystem::local_file_system_t& fs_;
         std::string path_;
         std::unique_ptr<core::filesystem::file_handle_t> handle_;
+        sync_mode_t sync_mode_{sync_mode_t::immediate};
+        // A deferred sync answers true without reaching the device: make_durable() owes it.
+        [[nodiscard]] bool sync_handle();
 
         // NO LOCK: one table_storage_t owns one block manager on exactly one disk agent thread.
         // Shadow paging: reusable_ is free under the CURRENT durable root (the only pool

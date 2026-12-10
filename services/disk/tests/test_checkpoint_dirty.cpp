@@ -281,6 +281,45 @@ TEST_CASE("services::disk::checkpoint_dirty::clean_table_still_reports_its_wal_f
     std::filesystem::remove_all(dir);
 }
 
+// A round at the wal id the sidecar already holds has nothing to make durable: the sidecar is left as it is.
+TEST_CASE("services::disk::checkpoint_dirty::a_round_at_the_held_wal_id_leaves_the_sidecar") {
+    auto dir = dirty_dir() + "/held";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    catalog::oid_t table_oid{};
+    std::filesystem::path sidecar;
+    file_state held;
+    {
+        fresh_disk fd(dir);
+        REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
+        auto ns_oid = test_create_namespace(fd, "held_ns");
+        table_oid = make_table(fd, ns_oid, "held", 100);
+        sidecar = otbx_of(dir, table_oid);
+        sidecar += ".wal_id";
+
+        fd.checkpoint_round(services::wal::id_t{300});
+        held = read_file_state(sidecar);
+        fd.checkpoint_round(services::wal::id_t{300});
+        REQUIRE(read_file_state(sidecar) == held);
+    }
+
+    INFO("a reopen reads the sidecar back as the id it holds");
+    {
+        fresh_disk fd(dir);
+        REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
+        REQUIRE_FALSE(fd.boot.restore_oid_generator_sync().contains_error());
+        REQUIRE_FALSE(fd.boot.load_user_table_storages_sync().contains_error());
+
+        fd.checkpoint_round(services::wal::id_t{300});
+        REQUIRE(read_file_state(sidecar) == held);
+        fd.checkpoint_round(services::wal::id_t{400});
+        REQUIRE(sidecar_on_disk(dir, table_oid) == services::wal::id_t{400});
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 // A bare WAL-floor return couldn't tell a rewrite round from an all-deferred one (observed live as
 // truncation boundaries 31/55/55/135 with a truncation that deleted nothing); checkpoint_result_t now
 // carries per-round tallies, mirrored here by the DEV counters below.

@@ -298,8 +298,11 @@ namespace services::disk {
               pool_idx_,
               static_cast<unsigned>(oid),
               otbx_path.string());
-        auto entry =
-            std::make_unique<collection_storage_entry_t>(resource(), std::move(columns), otbx_path, is_computed);
+        auto entry = std::make_unique<collection_storage_entry_t>(resource(),
+                                                                  std::move(columns),
+                                                                  otbx_path,
+                                                                  is_computed,
+                                                                  create_sync_mode_);
         if (entry->table_storage.construction_failed()) {
             warn(log_,
                  "agent_disk_t::create_local: agent[{}] create oid={} path={} failed: {}",
@@ -310,6 +313,18 @@ namespace services::disk {
             return core::error_on(resource(), entry->table_storage.construction_error());
         }
         return storages_.try_emplace(oid, std::move(entry)).second;
+    }
+
+    core::error_t agent_disk_t::make_durable_local() {
+        for (auto& [oid, entry] : storages_) {
+            if (entry == nullptr) {
+                continue;
+            }
+            if (auto durable = entry->table_storage.make_durable(); durable.has_error()) {
+                return core::error_on(resource(), durable.error());
+            }
+        }
+        return core::error_t::no_error();
     }
 
     agent_disk_t::unique_future<core::result_wrapper_t<bool>>
@@ -2331,6 +2346,22 @@ namespace services::disk {
                     }
                 }
 
+                if (unchanged && entry->table_storage.checkpoint_wal_id() == current_wal_id &&
+                    entry->table_storage.sidecar_holds_checkpoint_wal_id()) {
+                    trace(
+                        log_,
+                        "agent_disk[{}]::checkpoint_inner oid={} is unchanged and its sidecar already holds wal id {} "
+                        "— nothing to write",
+                        pool_idx_,
+                        static_cast<unsigned>(tbl_oid),
+                        static_cast<uint64_t>(current_wal_id));
+                    entry->table_storage.advance_wal_id_without_rewrite(current_wal_id);
+                    entry->table_storage.mark_sidecar_published();
+                    ++advanced;
+                    min_prev_id = std::min(min_prev_id, entry->table_storage.prev_checkpoint_wal_id());
+                    continue;
+                }
+
                 if (auto staged = stage_checkpoint_sidecar(resource(), entry->otbx_path, current_wal_id);
                     staged.contains_error()) {
                     warn(log_,
@@ -2404,6 +2435,8 @@ namespace services::disk {
                          pool_idx_,
                          static_cast<unsigned>(tbl_oid),
                          dir_err.what.c_str());
+                } else {
+                    entry->table_storage.mark_sidecar_published();
                 }
 
                 min_prev_id = std::min(min_prev_id, entry->table_storage.prev_checkpoint_wal_id());

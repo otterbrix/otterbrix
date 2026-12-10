@@ -14,6 +14,7 @@
 #include <components/log/log.hpp>
 #include <components/storage/storage.hpp> // scan_position_t for the index-resume active_scan_t
 #include <components/table/data_table.hpp>
+#include <components/table/storage/block_manager.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <core/date/timezones.hpp>
 #include <core/executor.hpp>
@@ -409,6 +410,9 @@ namespace services::disk {
                      const std::filesystem::path& otbx_path,
                      bool is_computed) noexcept;
 
+        // One fsync per file created with deferred syncs; the first failure is returned.
+        [[nodiscard]] core::error_t make_durable_local();
+
         // false: the oid is already in this slice; an error: the .otbx could not be opened.
         [[nodiscard]] core::result_wrapper_t<bool>
         load_local(components::catalog::oid_t oid,
@@ -464,6 +468,7 @@ namespace services::disk {
         std::size_t pool_idx_;
 
         std::pmr::unordered_map<components::catalog::oid_t, std::unique_ptr<collection_storage_entry_t>> storages_;
+        components::table::storage::sync_mode_t create_sync_mode_{components::table::storage::sync_mode_t::immediate};
         // The tables whose recovery has begun and not finished.
         struct table_recovery_state_t;
         std::pmr::unordered_map<components::catalog::oid_t, std::unique_ptr<table_recovery_state_t>> recoveries_;

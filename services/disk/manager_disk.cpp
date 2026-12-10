@@ -109,6 +109,13 @@ namespace services::disk {
     table_storage_t::table_storage_t(std::pmr::memory_resource* resource,
                                      std::vector<components::table::column_definition_t> columns,
                                      const std::filesystem::path& otbx_path)
+        : table_storage_t(resource, std::move(columns), otbx_path, components::table::storage::sync_mode_t::immediate) {
+    }
+
+    table_storage_t::table_storage_t(std::pmr::memory_resource* resource,
+                                     std::vector<components::table::column_definition_t> columns,
+                                     const std::filesystem::path& otbx_path,
+                                     components::table::storage::sync_mode_t sync_mode)
         : buffer_pool_(resource, uint64_t(1) << 32, false, uint64_t(1) << 24)
         , buffer_manager_(resource, fs_, buffer_pool_) {
         if (buffer_pool_.construction_error().contains_error()) {
@@ -118,7 +125,7 @@ namespace services::disk {
         auto bm = std::make_unique<components::table::storage::single_file_block_manager_t>(buffer_manager_,
                                                                                             fs_,
                                                                                             otbx_path.string());
-        if (auto r = bm->create_new_database(); r.has_error()) {
+        if (auto r = bm->create_new_database(sync_mode); r.has_error()) {
             // error_on, not a plain copy: a plain copy would leave the text on the wrong resource.
             construction_error_ = core::error_on(resource, r.error());
             return;
@@ -187,7 +194,18 @@ namespace services::disk {
                                                            std::vector<components::table::column_definition_t> columns,
                                                            const std::filesystem::path& otbx_path_in,
                                                            bool is_computed_create)
-        : table_storage(resource, std::move(columns), otbx_path_in)
+        : collection_storage_entry_t(resource,
+                                     std::move(columns),
+                                     otbx_path_in,
+                                     is_computed_create,
+                                     components::table::storage::sync_mode_t::immediate) {}
+
+    collection_storage_entry_t::collection_storage_entry_t(std::pmr::memory_resource* resource,
+                                                           std::vector<components::table::column_definition_t> columns,
+                                                           const std::filesystem::path& otbx_path_in,
+                                                           bool is_computed_create,
+                                                           components::table::storage::sync_mode_t sync_mode)
+        : table_storage(resource, std::move(columns), otbx_path_in, sync_mode)
         , otbx_path(otbx_path_in)
         , is_computed(is_computed_create) {
         if (!table_storage.construction_failed()) {
@@ -245,10 +263,18 @@ namespace services::disk {
         return false;
     }
 
+    core::result_wrapper_t<bool> table_storage_t::make_durable() {
+        if (!block_manager_) {
+            return true;
+        }
+        return block_manager_->make_durable();
+    }
+
     void table_storage_t::advance_wal_id_without_rewrite(wal::id_t new_wal_id) noexcept {
         prev_checkpoint_wal_id_ = checkpoint_wal_id_;
         checkpoint_wal_id_ = new_wal_id;
         checkpoint_wal_id_known_ = true;
+        sidecar_current_ = false;
     }
 
     bool table_storage_t::has_versions_above(uint64_t watermark) const {
@@ -332,6 +358,7 @@ namespace services::disk {
         prev_checkpoint_wal_id_ = checkpoint_wal_id_;
         checkpoint_wal_id_ = new_wal_id;
         checkpoint_wal_id_known_ = true;
+        sidecar_current_ = false;
         return true;
     }
 

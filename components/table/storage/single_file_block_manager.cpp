@@ -135,7 +135,14 @@ namespace components::table::storage {
     }
 
     core::result_wrapper_t<bool> single_file_block_manager_t::create_new_database() {
+        return create_new_database(sync_mode_t::immediate);
+    }
+
+    bool single_file_block_manager_t::sync_handle() { return sync_mode_ == sync_mode_t::deferred || handle_->sync(); }
+
+    core::result_wrapper_t<bool> single_file_block_manager_t::create_new_database(sync_mode_t mode) {
         using namespace core::filesystem;
+        sync_mode_ = mode;
 
         if (auto usable = set_block_allocation_size(block_allocation_size()); usable.has_error()) {
             return usable;
@@ -175,7 +182,7 @@ namespace components::table::storage {
                                                   buffer_manager.resource()});
         }
 
-        if (!handle_->sync()) {
+        if (!sync_handle()) {
             return core::error_t(core::error_code_t::io_error,
                                  std::pmr::string{"Failed to fsync the newly created database file: " + path_,
                                                   buffer_manager.resource()});
@@ -724,11 +731,11 @@ namespace components::table::storage {
             // Root 1 also replaces the CREATE-time header in the other slot (it names no data, so nothing is lost):
             // from here on rot in either slot leaves root 1 recoverable instead of a fallback to "empty". Ordered
             // after its own slot's fsync so a torn copy is never the only trace of the root.
-            write_ok = handle_->sync() &&
+            write_ok = sync_handle() &&
                        handle_->write(&write_header, sizeof(write_header), header_slot_offset(next_iteration + 1));
         }
         // Issued unconditionally, even after a reported write failure, so the read-back below is evidence, not a guess.
-        const bool sync_ok = handle_->sync();
+        const bool sync_ok = sync_handle();
         if (write_ok && sync_ok) {
             iteration_ = next_iteration;
             // Order matters: earlier (before fsync confirmed) would free these blocks while the OLD root stood.
@@ -797,11 +804,24 @@ namespace components::table::storage {
                               std::pmr::string{"file_sync on a block manager with no open file: " + path_,
                                                buffer_manager.resource()}));
         }
-        if (!handle_->sync()) {
+        if (!sync_handle()) {
             return latch_durability_error(core::error_t(
                 core::error_code_t::io_error,
                 std::pmr::string{"Failed to fsync data and metadata blocks of " + path_, buffer_manager.resource()}));
         }
+        return true;
+    }
+
+    core::result_wrapper_t<bool> single_file_block_manager_t::make_durable() {
+        if (sync_mode_ == sync_mode_t::immediate) {
+            return true;
+        }
+        if (!handle_ || !handle_->sync()) {
+            return latch_durability_error(core::error_t(
+                core::error_code_t::io_error,
+                std::pmr::string{"Failed to fsync the writes deferred on " + path_, buffer_manager.resource()}));
+        }
+        sync_mode_ = sync_mode_t::immediate;
         return true;
     }
 

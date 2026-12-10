@@ -68,6 +68,10 @@ namespace services::disk {
         table_storage_t(std::pmr::memory_resource* resource,
                         std::vector<components::table::column_definition_t> columns,
                         const std::filesystem::path& otbx_path);
+        table_storage_t(std::pmr::memory_resource* resource,
+                        std::vector<components::table::column_definition_t> columns,
+                        const std::filesystem::path& otbx_path,
+                        components::table::storage::sync_mode_t sync_mode);
 
         /// Load existing table.otbx; `catalog_columns` overlay is required unless `allow_schemaless`.
         table_storage_t(std::pmr::memory_resource* resource,
@@ -93,6 +97,9 @@ namespace services::disk {
         /// A .otbx carries no version metadata: checkpointing over a stamp above `watermark` resurrects the row.
         [[nodiscard]] bool has_versions_above(uint64_t watermark) const;
 
+        /// Ends a file created with sync_mode_t::deferred: one fsync makes everything written so far durable.
+        [[nodiscard]] core::result_wrapper_t<bool> make_durable();
+
         /// W-TORN: fsyncs data then header; out_of_memory / unimplemented_yet (unfolded overlay) / true.
         [[nodiscard]] core::result_wrapper_t<bool> checkpoint();
         /// Same as checkpoint(), plus rolls prev_checkpoint_wal_id_ forward before storing new_wal_id.
@@ -111,6 +118,7 @@ namespace services::disk {
         void set_checkpoint_wal_id(wal::id_t v) noexcept {
             checkpoint_wal_id_ = v;
             checkpoint_wal_id_known_ = true;
+            sidecar_current_ = true;
         }
 
         /// A third state 0 can't carry: unreadable must NOT report 0, or replay re-applies absorbed records.
@@ -118,7 +126,13 @@ namespace services::disk {
         void set_checkpoint_wal_id_unreadable() noexcept {
             checkpoint_wal_id_ = wal::id_t{0};
             checkpoint_wal_id_known_ = false;
+            sidecar_current_ = false;
         }
+        /// The `.wal_id` sidecar on disk holds checkpoint_wal_id() (an absent one reads as 0).
+        [[nodiscard]] bool sidecar_holds_checkpoint_wal_id() const noexcept {
+            return checkpoint_wal_id_known_ && sidecar_current_;
+        }
+        void mark_sidecar_published() noexcept { sidecar_current_ = true; }
         /// W-TORN: previous checkpoint wal_id (0 before first overwrite); used for min(prev) WAL truncation.
         wal::id_t prev_checkpoint_wal_id() const noexcept { return prev_checkpoint_wal_id_; }
 
@@ -143,6 +157,7 @@ namespace services::disk {
         std::unique_ptr<components::table::data_table_t> table_;
         wal::id_t checkpoint_wal_id_{0};
         bool checkpoint_wal_id_known_{true};
+        bool sidecar_current_{true};
         wal::id_t prev_checkpoint_wal_id_{0};
         bool last_checkpoint_failed_{false};
         core::error_t construction_error_{core::error_t::no_error()};
@@ -171,6 +186,11 @@ namespace services::disk {
                                    std::vector<components::table::column_definition_t> columns,
                                    const std::filesystem::path& otbx_path_in,
                                    bool is_computed_create);
+        collection_storage_entry_t(std::pmr::memory_resource* resource,
+                                   std::vector<components::table::column_definition_t> columns,
+                                   const std::filesystem::path& otbx_path_in,
+                                   bool is_computed_create,
+                                   components::table::storage::sync_mode_t sync_mode);
 
         /// Load existing table.otbx; `catalog_columns` overlays a never-checkpointed schema, ignored otherwise.
         collection_storage_entry_t(std::pmr::memory_resource* resource,
@@ -905,6 +925,11 @@ namespace services::disk {
                                                           bool is_computed) noexcept {
             return agent_.create_local(oid, std::move(columns), otbx_path, is_computed);
         }
+        // How the files create() makes from here on sync; deferred ones owe make_durable().
+        void set_create_sync_mode(components::table::storage::sync_mode_t mode) noexcept {
+            agent_.create_sync_mode_ = mode;
+        }
+        [[nodiscard]] core::error_t make_durable() { return agent_.make_durable_local(); }
         // The user-table load runs before replay knows of the drop, so a loaded entry is closed here.
         void
         register_dropped(components::catalog::oid_t oid, uint64_t dropped_at_commit_id, std::filesystem::path path) {

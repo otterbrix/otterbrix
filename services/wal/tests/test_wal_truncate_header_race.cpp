@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -54,8 +55,8 @@ namespace {
         return p;
     }
 
-    // Fails the Nth and every later positional read that starts at one exact offset; all
-    // other I/O delegates untouched. Counting is what fault_plan_t cannot express — its
+    // Fails the Nth and every later positional read that covers one byte offset, as a bad sector fails every read
+    // that spans it; all other I/O delegates untouched. Counting is what fault_plan_t cannot express — its
     // fail_reads_at_location refuses EVERY read at the offset, which would fail the checksum
     // pass too and never open the window this file is about.
     class nth_read_at_offset_fails_t final : public core::filesystem::file_handle_t {
@@ -71,7 +72,7 @@ namespace {
             , reads_at_offset_(reads_at_offset) {}
 
         bool read(void* buffer, uint64_t nr_bytes, uint64_t location) override {
-            if (location == target_offset_) {
+            if (location <= target_offset_ && target_offset_ < location + nr_bytes) {
                 ++reads_at_offset_;
                 if (reads_at_offset_ >= fail_from_nth_) {
                     return false;
@@ -314,6 +315,56 @@ TEST_CASE("wal::read::an_unreadable_data_page_refuses_the_segment") {
     INFO("reads that hit the first data page: " << fault.reads_at_offset);
     REQUIRE(records.has_error());
     CHECK(records.error().type == core::error_code_t::io_error);
+}
+
+// Pages are read many at a time; a read that fails must not take the readable pages it covers down with the bad one:
+// past a break, every page that verifies still bounds the ids the segment holds.
+TEST_CASE("wal::read::an_unreadable_page_hides_none_of_its_neighbours") {
+    second_read_fault_scope_t fault;
+    wal_env_t env(base_path() / "unreadable_neighbours");
+
+    for (uint64_t i = 0; i < 60; ++i) {
+        auto fut = env.send_insert(/*txn_id=*/400 + i, /*rows=*/40, i * 40);
+        auto result = await_ready(fut);
+        REQUIRE_FALSE(result.has_error());
+    }
+    {
+        auto fut = env.send_commit(/*txn_id=*/459);
+        auto result = await_ready(fut);
+        REQUIRE_FALSE(result.has_error());
+    }
+
+    const auto segment = env.db_dir() / segment_name(0);
+    size_t count = 0;
+    {
+        wal_page_reader_t reader(&env.resource_, segment);
+        count = reader.page_count();
+    }
+    REQUIRE(count >= 21);
+
+    {
+        std::fstream file(segment, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(file.is_open());
+        const auto offset = static_cast<std::streamoff>(2 * PAGE_SIZE + PAGE_HEADER_SIZE + 7);
+        file.seekg(offset);
+        char byte = 0;
+        file.read(&byte, 1);
+        byte = static_cast<char>(byte ^ 0x5a);
+        file.seekp(offset);
+        file.write(&byte, 1);
+        file.flush();
+        REQUIRE(file.good());
+    }
+
+    fault.target_offset = 10 * PAGE_SIZE;
+    fault.fail_from_nth = 1;
+    fault.marker = segment_name(0);
+    wal_page_reader_t reader(&env.resource_, segment);
+    const auto scan = reader.scan_pages();
+    fault.marker.clear();
+
+    REQUIRE(scan.first_broken_page == 2);
+    REQUIRE(scan.verified_pages_after_break == count - 3);
 }
 
 // Insert payload built on the fixture's own arena (see make_insert_batch above); the batch is

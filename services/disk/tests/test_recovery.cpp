@@ -24,6 +24,7 @@
 #include <limits>
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 #include <thread>
 #include <unistd.h>
 
@@ -67,13 +68,15 @@ namespace {
                                                      test_directory::created(disk_config),
                                                      log,
                                                      configuration::pump_intervals_t{}))
-            , wal(actor_zeta::spawn<services::wal::manager_wal_replicate_t>(&resource,
-                                                                            scheduler,
-                                                                            wal_config,
-                                                                            log,
-                                                                            disk->address(),
-                                                                            components::pipeline::no_mailbox(),
-                                                                            configuration::pump_intervals_t{})) {
+            , wal(actor_zeta::spawn<services::wal::manager_wal_replicate_t>(
+                  &resource,
+                  scheduler,
+                  wal_config,
+                  log,
+                  disk->address(),
+                  components::pipeline::no_mailbox(),
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource, wal_config, log))) {
             std::filesystem::create_directories(dir);
             disk_boot.set_manager_wal_sync(wal->address());
             if (bootstrap) {

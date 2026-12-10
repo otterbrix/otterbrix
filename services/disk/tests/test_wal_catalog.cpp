@@ -31,6 +31,7 @@
 #include <limits>
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 #include <thread>
 #include <unistd.h>
 
@@ -86,7 +87,8 @@ namespace {
                   log,
                   wire_wal ? disk->address() : components::pipeline::no_mailbox(),
                   components::pipeline::no_mailbox(),
-                  configuration::pump_intervals_t{})) {
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource, wal_config, log))) {
             std::filesystem::create_directories(dir);
             if (wire_wal) {
                 disk_boot.set_manager_wal_sync(wal->address());

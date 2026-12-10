@@ -85,7 +85,9 @@ namespace services::wal {
 
         static void note_page(segment_scan_t& scan, size_t page, const wal_page_header_t* verified);
 
-        bool read_page(size_t page_index, char* buf);
+        // The page's bytes, or null when it cannot be read; valid until the next call. Pages are read a window at a
+        // time: one read serves the pages after it.
+        const char* page_bytes(size_t page_index);
         [[nodiscard]] core::error_t malformed(size_t page_index, const char* what) const;
 
         std::pmr::memory_resource* resource_;
@@ -94,6 +96,9 @@ namespace services::wal {
         std::unique_ptr<core::filesystem::file_handle_t> file_;
         size_t file_size_{0};
         core::error_t open_error_;
+        std::pmr::vector<char> window_;
+        size_t window_first_{0};
+        size_t window_pages_{0};
     };
 
 } // namespace services::wal

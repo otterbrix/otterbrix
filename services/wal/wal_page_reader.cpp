@@ -8,10 +8,15 @@
 
 namespace services::wal {
 
+    namespace {
+        constexpr size_t READ_WINDOW_PAGES = 16;
+    } // namespace
+
     wal_page_reader_t::wal_page_reader_t(std::pmr::memory_resource* resource, const std::filesystem::path& segment_path)
         : resource_(resource)
         , path_(segment_path)
-        , open_error_(core::error_t::no_error()) {
+        , open_error_(core::error_t::no_error())
+        , window_(resource) {
         auto flags = core::filesystem::file_flags::READ;
         file_ = core::filesystem::open_file(fs_, path_, flags, core::filesystem::file_lock_type::NO_LOCK);
 #ifdef DEV_MODE
@@ -30,25 +35,41 @@ namespace services::wal {
             std::pmr::string{"wal segment could not be opened for reading: " + path_.string(), resource_});
     }
 
-    bool wal_page_reader_t::read_page(size_t page_index, char* buf) {
-        uint64_t offset = static_cast<uint64_t>(page_index) * PAGE_SIZE;
-        if (offset + PAGE_SIZE > file_size_) {
-            return false;
+    // A read that fails is narrowed to the page asked for: one bad page must not hide the readable pages around it.
+    const char* wal_page_reader_t::page_bytes(size_t page_index) {
+        if (page_index >= window_first_ && page_index < window_first_ + window_pages_) {
+            return window_.data() + (page_index - window_first_) * PAGE_SIZE;
         }
-        return file_->read(buf, static_cast<uint64_t>(PAGE_SIZE), offset);
+        const size_t pages_in_file = file_size_ / PAGE_SIZE;
+        if (page_index >= pages_in_file) {
+            return nullptr;
+        }
+        const size_t pages = std::min(READ_WINDOW_PAGES, pages_in_file - page_index);
+        window_.resize(READ_WINDOW_PAGES * PAGE_SIZE);
+        window_pages_ = 0;
+        const uint64_t offset = static_cast<uint64_t>(page_index) * PAGE_SIZE;
+        if (file_->read(window_.data(), static_cast<uint64_t>(pages) * PAGE_SIZE, offset)) {
+            window_pages_ = pages;
+        } else if (pages > 1 && file_->read(window_.data(), static_cast<uint64_t>(PAGE_SIZE), offset)) {
+            window_pages_ = 1;
+        } else {
+            return nullptr;
+        }
+        window_first_ = page_index;
+        return window_.data();
     }
 
     // TEST-ONLY OBSERVER: answers a zeroed header for a page it cannot read, deliberately —
     // no production decision hangs off it any more. truncate_before, the one caller that
     // unlinked files from this answer, reads through read_verified_page_header below, which
-    // CANNOT answer zeros. The read goes through read_page so a failed read yields the whole
+    // CANNOT answer zeros. The read goes through page_bytes so a failed read yields the whole
     // zeroed header rather than a partially filled one.
     wal_page_header_t wal_page_reader_t::read_page_header(size_t page_index) {
         wal_page_header_t hdr;
         std::memset(&hdr, 0, sizeof(hdr));
 
-        alignas(4096) char page_buf[PAGE_SIZE];
-        if (!read_page(page_index, page_buf)) {
+        const char* page_buf = page_bytes(page_index);
+        if (page_buf == nullptr) {
             return hdr;
         }
         std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
@@ -63,8 +84,8 @@ namespace services::wal {
     // verify"; the caller cannot tell them apart and must not: both mean "this file's bound is
     // unknown, keep it".
     bool wal_page_reader_t::read_verified_page_header(size_t page_index, wal_page_header_t& out) {
-        alignas(4096) char page_buf[PAGE_SIZE];
-        if (!read_page(page_index, page_buf)) {
+        const char* page_buf = page_bytes(page_index);
+        if (page_buf == nullptr) {
             return false;
         }
         wal_page_header_t hdr;
@@ -122,11 +143,11 @@ namespace services::wal {
             return scan;
         }
 
-        alignas(4096) char page_buf[PAGE_SIZE];
         const size_t count = page_count();
         for (size_t pi = 1; pi <= count; ++pi) { // data pages start at index 1
             wal_page_header_t hdr{};
-            const bool readable = read_page(pi, page_buf);
+            const char* page_buf = page_bytes(pi);
+            const bool readable = page_buf != nullptr;
             if (readable) {
                 std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
             }
@@ -171,14 +192,13 @@ namespace services::wal {
         bool prev_spills = false;
         id_t prev_end_lsn = 0;
 
-        alignas(4096) char page_buf[PAGE_SIZE];
-
         bool stopped = false;
         for (size_t pi = 1; pi <= count; ++pi) {
             // Past the break no record is read: the pages are only verified, for the scan.
+            const char* page_buf = page_bytes(pi);
             if (stopped) {
                 wal_page_header_t hdr{};
-                const bool readable = read_page(pi, page_buf);
+                const bool readable = page_buf != nullptr;
                 if (readable) {
                     std::memcpy(&hdr, page_buf, PAGE_HEADER_SIZE);
                 }
@@ -187,7 +207,7 @@ namespace services::wal {
             }
             // Every page below page_count() lies inside the file: a failed read is an I/O error, and the
             // records on and after this page are not a shorter journal.
-            if (!read_page(pi, page_buf)) {
+            if (page_buf == nullptr) {
                 std::pmr::string message{resource_};
                 message.append("wal segment ");
                 message.append(path_.string());
@@ -352,11 +372,11 @@ namespace services::wal {
         }
         out.clear();
         out.reserve(location.size);
-        alignas(4096) char page_buf[PAGE_SIZE];
         size_t page = location.page;
         size_t offset = location.offset;
         while (out.size() < location.size) {
-            if (page == 0 || page > page_count() || !read_page(page, page_buf)) {
+            const char* page_buf = page == 0 || page > page_count() ? nullptr : page_bytes(page);
+            if (page_buf == nullptr) {
                 std::pmr::string message{resource_};
                 message.append("wal segment ");
                 message.append(path_.string());

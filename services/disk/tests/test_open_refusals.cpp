@@ -30,6 +30,7 @@
 #include <fstream>
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -1217,13 +1218,15 @@ TEST_CASE("services::disk::open::a_refused_journal_record_cancels_the_backfill_p
         configuration::config_wal wal_config(wal_dir);
 
         open_fixture fx(base);
-        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(&fx.resource,
-                                                                                     fx.scheduler,
-                                                                                     wal_config,
-                                                                                     fx.log,
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     configuration::pump_intervals_t{});
+        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(
+            &fx.resource,
+            fx.scheduler,
+            wal_config,
+            fx.log,
+            components::pipeline::no_mailbox(),
+            components::pipeline::no_mailbox(),
+            configuration::pump_intervals_t{},
+            wal_test::journal_ends_on_disk(&fx.resource, wal_config, fx.log));
         fx.boot.set_manager_wal_sync(wal_manager->address());
 
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
@@ -1244,13 +1247,15 @@ TEST_CASE("services::disk::open::a_refused_journal_record_cancels_the_backfill_p
         configuration::config_wal wal_config(wal_dir);
 
         open_fixture fx(base);
-        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(&fx.resource,
-                                                                                     fx.scheduler,
-                                                                                     wal_config,
-                                                                                     fx.log,
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     configuration::pump_intervals_t{});
+        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(
+            &fx.resource,
+            fx.scheduler,
+            wal_config,
+            fx.log,
+            components::pipeline::no_mailbox(),
+            components::pipeline::no_mailbox(),
+            configuration::pump_intervals_t{},
+            wal_test::journal_ends_on_disk(&fx.resource, wal_config, fx.log));
         fx.boot.set_manager_wal_sync(wal_manager->address());
 
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());

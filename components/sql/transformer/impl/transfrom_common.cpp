@@ -402,7 +402,12 @@ namespace components::sql::transform {
                 return key.field;
             }
             case T_A_Indirection: {
-                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(node), names));
+                auto* indirection = pg_ptr_cast<A_Indirection>(node);
+                VALUE_OR_RETURN(auto lowered, lower_current_schemas_first(indirection, context.plan));
+                if (lowered) {
+                    return param_storage{std::move(lowered)};
+                }
+                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
                 return key.field;
             }
             case T_A_ArrayExpr: {
@@ -548,6 +553,21 @@ namespace components::sql::transform {
                 if (sub->kind == AEXPR_IN) {
                     VALUE_OR_RETURN(auto membership, lower_in(sub, context));
                     return param_storage{std::move(membership)};
+                }
+                if (sub->kind == AEXPR_NULLIF) {
+                    VALUE_OR_RETURN(auto left, recurse(sub->lexpr));
+                    VALUE_OR_RETURN(auto right, recurse(sub->rexpr));
+                    auto condition = make_compare_expression(resource_, compare_type::eq, left, right);
+                    auto null_id = params->add_parameter(
+                        vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA}),
+                        vector::parameter_kind::literal);
+                    auto expr = make_scalar_expression(resource_,
+                                                       scalar_type::case_expr,
+                                                       expressions::key_t{resource_, "nullif"});
+                    expr->append_param(expression_ptr(condition));
+                    expr->append_param(null_id);
+                    expr->append_param(left);
+                    return param_storage{expression_ptr{expr}};
                 }
                 VALUE_OR_RETURN(auto predicate, transform_a_expr(sub, names, context.plan));
                 return param_storage{std::move(predicate)};
@@ -896,6 +916,21 @@ namespace components::sql::transform {
                 RETURN_IF_ERROR(append(node->rexpr));
                 return expr;
             }
+            case AEXPR_NULLIF: {
+                VALUE_OR_RETURN(auto left, transform_expression(node->lexpr, expression_context_t{names, plan}));
+                VALUE_OR_RETURN(auto right, transform_expression(node->rexpr, expression_context_t{names, plan}));
+                auto condition = make_compare_expression(resource_, compare_type::eq, left, right);
+                auto null_id = plan->parameters->add_parameter(
+                    vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA}),
+                    vector::parameter_kind::literal);
+                auto expr = make_scalar_expression(resource_,
+                                                   scalar_type::case_expr,
+                                                   expressions::key_t{resource_, "nullif"});
+                expr->append_param(expression_ptr(condition));
+                expr->append_param(null_id);
+                expr->append_param(left);
+                return expr;
+            }
             case AEXPR_OP: {
                 if (nodeTag(node) == T_A_Indirection) {
                     return transform_a_indirection(pg_ptr_cast<A_Indirection>(node), names, plan);
@@ -1239,7 +1274,13 @@ namespace components::sql::transform {
                 VALUE_OR_RETURN(auto key, columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names));
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_A_Indirection) {
-                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(arg.data), names));
+                auto* indirection = pg_ptr_cast<A_Indirection>(arg.data);
+                VALUE_OR_RETURN(auto lowered, lower_current_schemas_first(indirection, plan));
+                if (lowered) {
+                    args.emplace_back(std::move(lowered));
+                    continue;
+                }
+                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_FuncCall) {
                 VALUE_OR_RETURN(auto call, transform_a_expr_func(pg_ptr_cast<FuncCall>(arg.data), names, plan));
@@ -1275,9 +1316,56 @@ namespace components::sql::transform {
         return expr;
     }
 
+    core::result_wrapper_t<expression_ptr>
+    transformer::lower_current_schemas_first(A_Indirection* node, logical_plan::execution_plan_t* plan) {
+        if (node == nullptr || nodeTag(node->arg) != T_FuncCall) {
+            return expression_ptr{};
+        }
+        auto* call = pg_ptr_cast<FuncCall>(node->arg);
+        if (!call->funcname || call->funcname->lst.empty() ||
+            nodeTag(call->funcname->lst.back().data) != T_String ||
+            std::string_view{strVal(call->funcname->lst.back().data)} != "current_schemas") {
+            return expression_ptr{};
+        }
+        if (!call->args || call->args->lst.size() != 1) {
+            return core::error_t{core::error_code_t::sql_parse_error,
+                                 std::pmr::string{"current_schemas expects one boolean argument", resource_}};
+        }
+        if (!node->indirection || node->indirection->lst.size() != 1 ||
+            nodeTag(node->indirection->lst.front().data) != T_A_Indices) {
+            return core::error_t{core::error_code_t::unimplemented_yet,
+                                 std::pmr::string{"only current_schemas(...)[1] is supported: the engine has no "
+                                                  "general array subscript",
+                                                  resource_}};
+        }
+        auto* index = pg_ptr_cast<A_Indices>(node->indirection->lst.front().data);
+        VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
+        if (index_text != "1") {
+            return core::error_t{core::error_code_t::unimplemented_yet,
+                                 std::pmr::string{"current_schemas(...)[" + std::string{index_text} +
+                                                      "] is not supported yet: only [1]",
+                                                  resource_}};
+        }
+        VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
+        if (include.get_value<bool>(0)) {
+            // PostgreSQL's current_schemas(true) always starts with the implicit pg_catalog.
+            return as_expression(param_storage{plan->parameters->add_parameter(
+                vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
+                vector::parameter_kind::literal)});
+        }
+        // current_schemas(false)[1] is the first schema of search_path, as current_schema().
+        return expression_ptr{make_function_expression(
+            resource_,
+            function_qualified_name_t{core::function_name_t{"current_schema"}})};
+    }
+
     core::result_wrapper_t<expression_ptr> transformer::transform_a_indirection(A_Indirection* node,
                                                                                 const name_collection_t& names,
                                                                                 logical_plan::execution_plan_t* plan) {
+        VALUE_OR_RETURN(auto lowered, lower_current_schemas_first(node, plan));
+        if (lowered) {
+            return lowered;
+        }
         if (node->arg->type == T_A_Expr) {
             return transform_a_expr(pg_ptr_cast<A_Expr>(node->arg), names, plan);
         } else if (node->arg->type == T_A_Indirection) {

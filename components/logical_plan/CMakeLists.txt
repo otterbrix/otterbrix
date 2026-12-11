@@ -47,6 +47,7 @@ set(SOURCE_${PROJECT_NAME}
         node_select.cpp
         node_sort.cpp
         node_union.cpp
+        node_window.cpp
         node_recursive_cte.cpp
         node_remote.cpp
         node_cte_scan.cpp

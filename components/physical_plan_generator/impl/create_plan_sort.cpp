@@ -1,5 +1,7 @@
 #include "create_plan_sort.hpp"
 
+#include "create_plan_sort_keys.hpp"
+
 #include <cassert>
 #include <cstdlib>
 
@@ -10,21 +12,6 @@
 #include <components/physical_plan/operators/sort/sort.hpp>
 
 namespace services::planner::impl {
-
-    namespace {
-        components::sort::null_order resolve_null_order(components::expressions::sort_null_order requested,
-                                                        components::sort::order ord) {
-            switch (requested) {
-                case components::expressions::sort_null_order::nulls_first:
-                    return components::sort::null_order::first;
-                case components::expressions::sort_null_order::nulls_last:
-                    return components::sort::null_order::last;
-                default:
-                    return ord == components::sort::order::ascending ? components::sort::null_order::last
-                                                                     : components::sort::null_order::first;
-            }
-        }
-    } // namespace
 
     plan_result_t create_plan_sort(const context_storage_t& context,
                                    const components::logical_plan::node_ptr& node,
@@ -38,8 +25,8 @@ namespace services::planner::impl {
                 continue;
             }
             const auto* sort_expr = static_cast<components::expressions::sort_expression_t*>(expr.get());
-            const auto ord = components::operators::operator_sort_t::order(sort_expr->order());
-            const auto nulls = resolve_null_order(sort_expr->null_order(), ord);
+            const auto ord = physical_order(sort_expr->order());
+            const auto nulls = physical_null_order(sort_expr->null_order(), ord);
             if (components::expressions::is_key(sort_expr->operand())) {
                 const auto& path = components::expressions::as_key(sort_expr->operand()).path();
                 assert(!path.empty() && "validation resolves every ORDER BY key to a column");

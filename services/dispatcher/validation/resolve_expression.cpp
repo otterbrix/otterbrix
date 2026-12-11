@@ -27,6 +27,41 @@ namespace services::dispatcher::validation {
     using components::logical_plan::storage_parameters;
 
     namespace {
+        int blend_family(components::types::logical_type type) {
+            using components::types::logical_type;
+            switch (type) {
+                case logical_type::TEXT:
+                case logical_type::STRING_LITERAL:
+                case logical_type::BLOB:
+                    return 1;
+                case logical_type::TINYINT:
+                case logical_type::UTINYINT:
+                case logical_type::SMALLINT:
+                case logical_type::USMALLINT:
+                case logical_type::INTEGER:
+                case logical_type::UINTEGER:
+                case logical_type::BIGINT:
+                case logical_type::UBIGINT:
+                case logical_type::HUGEINT:
+                case logical_type::UHUGEINT:
+                case logical_type::FLOAT:
+                case logical_type::DOUBLE:
+                case logical_type::DECIMAL:
+                    return 2;
+                case logical_type::DATE:
+                case logical_type::TIME:
+                case logical_type::TIME_TZ:
+                case logical_type::TIMESTAMP:
+                case logical_type::TIMESTAMP_TZ:
+                case logical_type::INTERVAL:
+                    return 3;
+                case logical_type::BOOLEAN:
+                    return 5;
+                default:
+                    return 4;
+            }
+        }
+
         const complex_logical_type invalid_type{logical_type::INVALID};
         const complex_logical_type boolean_type{logical_type::BOOLEAN};
 
@@ -861,6 +896,25 @@ namespace services::dispatcher::validation {
                     // no part in the common type below; it only has to answer BOOLEAN.
                     if (!require_type(scalar->params()[position], param_type, boolean_type, "CASE WHEN condition")) {
                         return;
+                    }
+                }
+                if (is_case) {
+                    int family = 0;
+                    for (const auto& arm_type : arm_types) {
+                        if (!is_stamped(arm_type)) {
+                            continue;
+                        }
+                        const int current = blend_family(arm_type.type());
+                        if (current == 4) {
+                            continue;
+                        }
+                        if (family == 0) {
+                            family = current;
+                        } else if (family != current) {
+                            fail(core::error_code_t::unimplemented_yet,
+                                 "CASE branches have different type families");
+                            return;
+                        }
                     }
                 }
                 const auto blend = unify_operands(std::span<param_storage* const>{arms},

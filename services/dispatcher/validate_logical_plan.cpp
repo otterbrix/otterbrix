@@ -52,6 +52,7 @@
 #include <components/logical_plan/node_recursive_cte.hpp>
 #include <components/logical_plan/node_select.hpp>
 #include <components/logical_plan/node_sort.hpp>
+#include <components/logical_plan/node_window.hpp>
 #include <components/table/column_data.hpp>
 #include <components/table/column_definition.hpp>
 #include <components/types/type_spec_codec.hpp>
@@ -1944,6 +1945,93 @@ namespace services::dispatcher {
         return core::error_t::no_error();
     }
 
+    // Whether any kernel registered under the call's name reduces. This is the catalog's
+    // answer, not a hardcoded name list: the transformer cannot know which functions exist.
+    class aggregate_probe_t final : public components::compute::function_visitor_with_result<bool> {
+    public:
+        aggregate_probe_t()
+            : function_visitor_with_result(false) {}
+        void visit(const components::compute::vector_function&) override {}
+        void visit(const components::compute::aggregate_function&) override { result = true; }
+        void visit(const components::compute::expand_function&) override {}
+    };
+
+    [[nodiscard]] static bool function_call_reduces(const function_expression_t& call,
+                                                    const components::compute::function_registry_t& registry) {
+        for (const auto uid : registry.find_functions(call.name())) {
+            const auto* function = registry.get_function(uid);
+            if (function == nullptr) {
+                continue;
+            }
+            aggregate_probe_t probe;
+            function->accept_visitor(probe);
+            if (probe.result) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] static bool expression_calls_aggregate(const expression_ptr& expression,
+                                                         const components::compute::function_registry_t& registry);
+
+    [[nodiscard]] static bool param_calls_aggregate(const param_storage& param,
+                                                    const components::compute::function_registry_t& registry) {
+        const auto* nested = std::get_if<expression_ptr>(&param);
+        return nested != nullptr && expression_calls_aggregate(*nested, registry);
+    }
+
+    [[nodiscard]] static bool expression_calls_aggregate(const expression_ptr& expression,
+                                                         const components::compute::function_registry_t& registry) {
+        if (!expression) {
+            return false;
+        }
+        switch (expression->group()) {
+            case expression_group::aggregate:
+                return true;
+            case expression_group::function: {
+                const auto* call = static_cast<const function_expression_t*>(expression.get());
+                if (function_call_reduces(*call, registry)) {
+                    return true;
+                }
+                for (const auto& argument : call->args()) {
+                    if (param_calls_aggregate(argument, registry)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case expression_group::scalar: {
+                const auto* scalar = static_cast<const scalar_expression_t*>(expression.get());
+                for (const auto& param : scalar->params()) {
+                    if (param_calls_aggregate(param, registry)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case expression_group::compare: {
+                const auto* comparison = static_cast<const compare_expression_t*>(expression.get());
+                for (const auto& child : comparison->children()) {
+                    if (expression_calls_aggregate(child, registry)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case expression_group::cast: {
+                const auto* cast = static_cast<const cast_expression_t*>(expression.get());
+                return param_calls_aggregate(cast->child(), registry);
+            }
+            case expression_group::sort: {
+                const auto* sort = static_cast<const sort_expression_t*>(expression.get());
+                return param_calls_aggregate(sort->operand(), registry);
+            }
+            default:
+                return false;
+        }
+    }
+
     [[nodiscard]] static core::result_wrapper_t<named_schema>
     validate_schema_impl(const validation::validation_context_t& context,
                          node_t* node,
@@ -1965,6 +2053,8 @@ namespace services::dispatcher {
                 node_select_t* node_select = nullptr;
                 node_having_t* node_having = nullptr;
                 node_t* node_data = nullptr;
+                bool has_window = false;
+                std::string window_output_name;
 
                 named_schema table_schema(resource);
                 named_schema incoming_schema(resource);
@@ -1992,7 +2082,25 @@ namespace services::dispatcher {
                             break;
                         default:
                             node_data = child.get();
+                            if (child->type() == node_type::window_t) {
+                                has_window = true;
+                                window_output_name = child->result_alias();
+                            }
                             break;
+                    }
+                }
+
+                // A window is numbered over its input; a reduction in the same SELECT would have
+                // to happen above it, which row_number cannot number. The registry says which
+                // calls reduce, so neither the transformer nor this file carries a name list.
+                if (has_window && node_select != nullptr) {
+                    for (const auto& expression : node_select->expressions()) {
+                        if (expression_calls_aggregate(expression, context.function_registry)) {
+                            return core::error_t(
+                                core::error_code_t::unimplemented_yet,
+                                std::pmr::string{"window functions with aggregate functions are not supported yet",
+                                                 resource});
+                        }
                     }
                 }
 
@@ -2184,6 +2292,11 @@ namespace services::dispatcher {
                                 const auto star_element = scalar_expr->key().source_element();
                                 std::pmr::vector<size_t> matched(resource);
                                 for (size_t i = 0; i < incoming_schema.size(); i++) {
+                                    if (!window_output_name.empty() &&
+                                        incoming_schema[i].type.has_alias() &&
+                                        incoming_schema[i].type.alias() == window_output_name) {
+                                        continue;
+                                    }
                                     if (star_element != components::expressions::NO_SOURCE_ELEMENT &&
                                         incoming_schema[i].source_element == star_element) {
                                         matched.push_back(i);
@@ -2213,6 +2326,30 @@ namespace services::dispatcher {
                             }
                             if (scalar_expr->type() == scalar_type::star_expand &&
                                 scalar_expr->key().storage().empty()) {
+                                if (!window_output_name.empty()) {
+                                    exprs.erase(exprs.begin() + static_cast<std::ptrdiff_t>(expr_index));
+                                    size_t inserted = 0;
+                                    for (size_t i = 0; i < incoming_schema.size(); ++i) {
+                                        if (incoming_schema[i].type.has_alias() &&
+                                            incoming_schema[i].type.alias() == window_output_name) {
+                                            continue;
+                                        }
+                                        components::expressions::key_t key(resource);
+                                        if (incoming_schema[i].type.has_alias()) {
+                                            key.storage().push_back(
+                                                std::pmr::string(incoming_schema[i].type.alias(), resource));
+                                        }
+                                        key.set_path(column_path{{i}, resource});
+                                        exprs.insert(exprs.begin() +
+                                                         static_cast<std::ptrdiff_t>(expr_index + inserted),
+                                                     make_scalar_expression(resource,
+                                                                            scalar_type::get_field,
+                                                                            key));
+                                        ++inserted;
+                                    }
+                                    expr_index += inserted;
+                                    continue;
+                                }
                                 components::expressions::key_t star_key(resource);
                                 star_key.storage().push_back(std::pmr::string("*", resource));
                                 exprs[expr_index] = make_scalar_expression(resource, scalar_type::get_field, star_key);
@@ -3406,6 +3543,27 @@ namespace services::dispatcher {
                         bindings.emplace_back(std::move(binding));
                     }
                     insert_node->set_column_bindings(std::move(bindings));
+                    if (source_values == nullptr) {
+                        // INSERT ... SELECT: only an untyped literal (or NULL) takes the target column's declared
+                        // type — otherwise a backend's type would be converted by conformance instead of the
+                        // insert's own cast. Every other source type stays as planned.
+                        auto* source_child = node->children().front().get();
+                        if (source_child->has_output_types()) {
+                            auto source_types = source_child->output_types();
+                            const auto& bound = insert_node->column_bindings();
+                            const size_t width = std::min(source_types.size(), bound.size());
+                            for (size_t i = 0; i < width; ++i) {
+                                const auto kind = source_types[i].type();
+                                if (kind != logical_type::STRING_LITERAL && kind != logical_type::NA) {
+                                    continue;
+                                }
+                                auto type = bound[i].target_type;
+                                type.set_alias(std::string(bound[i].target_name));
+                                source_types[i] = std::move(type);
+                            }
+                            source_child->set_output_types(std::move(source_types));
+                        }
+                    }
 
                     // Each deferred cell is cast to the TABLE column's type by assignment, as PostgreSQL's
                     // transformInsertRow does.
@@ -3882,6 +4040,74 @@ namespace services::dispatcher {
                     cte_result.push_back(std::move(entry));
                 }
                 return cte_result;
+            }
+            case node_type::window_t: {
+                auto* window = static_cast<node_window_t*>(node);
+                if (window->children().size() != 1 || !window->children().front()) {
+                    return core::error_t(core::error_code_t::internal_error,
+                                         std::pmr::string{"a window needs exactly one input", resource});
+                }
+                auto child = validate_schema(context, window->children().front().get(), parameters, cte_schemas, literals);
+                if (child.has_error()) {
+                    return child;
+                }
+                auto input_schema = std::move(child.value());
+                validation::expression_context_t expression_context{
+                    context.resource,
+                    input_schema,
+                    parameters,
+                    context.cast_registry,
+                    context.function_registry,
+                    context.execution_context,
+                    components::compute::create_mask(components::compute::function_type_t::vector),
+                    context.column_uses,
+                    context.parameter_types};
+                expression_context.literals = literals;
+                for (auto& expression : window->partition_by()) {
+                    if (auto error = validation::resolve_expression(expression, expression_context);
+                        error.contains_error()) {
+                        return error;
+                    }
+                    if (expression->group() != expression_group::scalar) {
+                        return core::error_t(core::error_code_t::unimplemented_yet,
+                                             std::pmr::string{"a window PARTITION BY key must be a column", resource});
+                    }
+                    auto* scalar = static_cast<scalar_expression_t*>(expression.get());
+                    if (scalar->params().size() != 1 || !is_key(scalar->params().front())) {
+                        return core::error_t(
+                            core::error_code_t::unimplemented_yet,
+                            std::pmr::string{"computed PARTITION BY keys are not supported yet: use a column", resource});
+                    }
+                    auto& key = as_key(scalar->params().front());
+                    if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
+                        paths.has_error()) {
+                        return paths.convert_error<named_schema>();
+                    }
+                }
+                for (auto& expression : window->order_by()) {
+                    if (!expression || expression->group() != expression_group::sort) {
+                        return core::error_t(core::error_code_t::internal_error,
+                                             std::pmr::string{"a window ORDER BY key is not a sort expression", resource});
+                    }
+                    auto* sort = static_cast<sort_expression_t*>(expression.get());
+                    auto& operand = sort->operand();
+                    if (!is_key(operand)) {
+                        return core::error_t(
+                            core::error_code_t::unimplemented_yet,
+                            std::pmr::string{"a window ORDER BY key must be a plain column", resource});
+                    }
+                    auto& key = as_key(operand);
+                    if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
+                        paths.has_error()) {
+                        return paths.convert_error<named_schema>();
+                    }
+                }
+                result.assign(input_schema.begin(), input_schema.end());
+                components::types::complex_logical_type number_type{
+                    components::types::logical_type::BIGINT};
+                number_type.set_alias(window->result_alias());
+                result.emplace_back(type_from_t{window->result_alias(), std::move(number_type)});
+                break;
             }
             default:
                 return core::error_t(core::error_code_t::unimplemented_yet,

@@ -462,3 +462,20 @@ TEST_CASE("integration::cpp::host_pushdown::a_per_side_where_of_a_join_reaches_e
     CHECK(host.backend().journal("run") == strings{"run select m2.shop.public.orders where column 0"});
     CHECK(host.backend("pg").journal("run") == strings{"run select pg.db.public.notes"});
 }
+
+// INSERT ... SELECT over a backend: the validator gives the source the target column's type (the literal 'x'
+// becomes TEXT), so the backend's answer conforms to it, while the insert binding still remembers the
+// literal's type. The insert writes the answer instead of refusing it as "the unknown" (operator_insert::push).
+TEST_CASE("integration::cpp::host_pushdown::insert_select_over_a_backend_keeps_its_constant") {
+    host_t host("test_host_pushdown/insert_select_constant");
+    shop(host);
+    host.backend().set_take_policy({.count_star = true});
+    host.db.ok(any(), "CREATE SCHEMA lc;");
+    host.db.ok(any(), "CREATE TABLE lc.c (k TEXT, n BIGINT);");
+    host.db.ok(any(), "INSERT INTO lc.c (k, n) SELECT 'x', count(*) FROM m2.shop.public.orders;");
+    auto rows = host.db.ok(any(), "SELECT k, n FROM lc.c;");
+    REQUIRE(rows->size() == 1);
+    const auto& chunk = rows->chunks().front();
+    CHECK(chunk.get_value<std::string_view>(0, 0) == "x");
+    CHECK(chunk.get_value<int64_t>(1, 0) == 3);
+}

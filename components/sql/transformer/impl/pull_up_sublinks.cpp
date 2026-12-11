@@ -18,9 +18,7 @@
 // and joined to the outer rows by its correlation conditions. Here the rewrite is of the parse tree, before the FROM
 // is read, so the joins it writes go the ordinary way; a form it does not take keeps its old path.
 namespace components::sql::transform {
-
     namespace {
-
         // Every container of the pass lives on the parse arena of the statement.
         using qualifier_set = std::pmr::unordered_set<std::pmr::string>;
 
@@ -1372,7 +1370,6 @@ namespace components::sql::transform {
                     return node;
             }
         }
-
     } // namespace
 
     core::error_t transformer::pull_up_sublinks(SelectStmt& node) {
@@ -1404,9 +1401,12 @@ namespace components::sql::transform {
             // Only an ungrouped SELECT: a grouped one would have to group by the pulled-up column too.
             const auto target_reads =
                 reads_of(pg_ptr_cast<Node>(node.targetList), qualifier_set{arena}, qualifier_set{arena});
-            if (is_empty_list(node.groupClause) && !node.havingClause && !target_reads.aggregate &&
-                !target_reads.star) {
-                pull_scalars(pull, pg_ptr_cast<Node>(node.targetList), outer);
+            if (is_empty_list(node.groupClause) && !node.havingClause && !target_reads.star) {
+                // Target list keeps the aggregate guard; WHERE does not because a grouped LEFT JOIN
+                // yields at most one row per outer row and preserves the outer multiset.
+                if (!target_reads.aggregate) {
+                    pull_scalars(pull, pg_ptr_cast<Node>(node.targetList), outer);
+                }
                 node.whereClause = pull_scalars(pull, node.whereClause, outer);
             }
         }
@@ -1415,5 +1415,4 @@ namespace components::sql::transform {
         }
         return core::error_t::no_error();
     }
-
 } // namespace components::sql::transform

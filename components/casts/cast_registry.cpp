@@ -3,17 +3,53 @@
 #include <components/casts/kernels/null_cast.hpp>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <iterator>
 
 namespace components::casts {
-
     namespace {
-
         constexpr cast_cost no_cost{.precision_loss = 0, .footprint = 0};
 
         [[nodiscard]] bool is_literal(const types::complex_logical_type& type) noexcept {
             return type.type() == types::logical_type::STRING_LITERAL;
+        }
+
+        std::optional<types::complex_logical_type>
+        common_decimal_candidate(std::pmr::memory_resource* resource,
+                                 std::span<const types::complex_logical_type> inputs) {
+            uint8_t integer_digits = 0;
+            uint8_t decimal_integer_digits = 0;
+            uint8_t scale = 0;
+            bool has_decimal = false;
+            for (const auto& input : inputs) {
+                if (input.type() == types::logical_type::DECIMAL) {
+                    const auto* decimal = input.extension_as<types::decimal_logical_type_extension>();
+                    decimal_integer_digits =
+                        std::max<uint8_t>(decimal_integer_digits, decimal->width() - decimal->scale());
+                    scale = std::max(scale, decimal->scale());
+                    has_decimal = true;
+                } else {
+                    const auto width = types::integer_decimal_width(input.type());
+                    if (width == 0) {
+                        return std::nullopt;
+                    }
+                    integer_digits = std::max(integer_digits, width);
+                }
+            }
+            if (!has_decimal || integer_digits == 0) {
+                return std::nullopt;
+            }
+            const auto width = std::max(integer_digits, decimal_integer_digits) + scale;
+            // Keep the existing common-DECIMAL policy when combining ranges needs more than 38 digits.
+            if (width > types::DECIMAL_MAX_WIDTH) {
+                return types::complex_logical_type{types::logical_type::DOUBLE};
+            }
+            auto type = types::complex_logical_type::create_decimal(resource, static_cast<uint8_t>(width), scale);
+            if (type.has_error()) {
+                return std::nullopt;
+            }
+            return std::move(type.value());
         }
 
         // An untyped literal takes the type of whatever it meets or is set to text
@@ -51,7 +87,6 @@ namespace components::casts {
             return cast_cost{.precision_loss = cost.precision_loss,
                              .footprint = static_cast<uint32_t>(candidate.size())};
         }
-
     } // namespace
 
     namespace {
@@ -295,6 +330,12 @@ namespace components::casts {
         if (left.type() == types::logical_type::DECIMAL && right.type() == types::logical_type::DECIMAL) {
             return common_decimal_type(left, right);
         }
+        if (left.type() == types::logical_type::DECIMAL || right.type() == types::logical_type::DECIMAL) {
+            const std::array inputs{left, right};
+            if (auto decimal = common_decimal_candidate(resource_, inputs)) {
+                return common_via(left, right, std::move(*decimal));
+            }
+        }
         if (std::optional<common_type> container = common_container_type(left, right)) {
             return container;
         }
@@ -480,6 +521,10 @@ namespace components::casts {
             return folded;
         }
 
+        if (auto decimal = common_decimal_candidate(resource_, inputs)) {
+            return decimal;
+        }
+
         const bool all_container =
             std::all_of(inputs.begin(), inputs.end(), [](const auto& type) { return is_list_or_array(type); });
         if (all_container) {
@@ -564,25 +609,8 @@ namespace components::casts {
     std::optional<cast_registry_t::common_type>
     cast_registry_t::common_decimal_type(const types::complex_logical_type& left,
                                          const types::complex_logical_type& right) const {
-        // int128 storage limit
-        static constexpr uint32_t max_decimal_width = 38;
-
-        const auto* left_decimal = left.extension_as<types::decimal_logical_type_extension>();
-        const auto* right_decimal = right.extension_as<types::decimal_logical_type_extension>();
-        uint32_t scale = std::max<uint32_t>(left_decimal->scale(), right_decimal->scale());
-        uint32_t integer_digits = std::max<uint32_t>(left_decimal->width() - left_decimal->scale(),
-                                                     right_decimal->width() - right_decimal->scale());
-        uint32_t width = integer_digits + scale;
-        if (width <= max_decimal_width) {
-            // width >= scale >= 1 for in-window operands, so create_decimal cannot fail here;
-            // the error check below is defensive only.
-            auto deduced = types::complex_logical_type::create_decimal(resource_,
-                                                                       static_cast<uint8_t>(width),
-                                                                       static_cast<uint8_t>(scale));
-            if (deduced.has_error()) {
-                return std::nullopt;
-            }
-            return common_via(left, right, std::move(deduced.value()));
+        if (auto deduced = types::common_decimal_type(resource_, left, right)) {
+            return common_via(left, right, std::move(*deduced));
         }
         return common_via(left, right, types::complex_logical_type{types::logical_type::DOUBLE});
     }
@@ -600,5 +628,4 @@ namespace components::casts {
         }
         return nullptr;
     }
-
 } // namespace components::casts

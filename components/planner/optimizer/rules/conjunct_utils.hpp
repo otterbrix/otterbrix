@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 #include <memory_resource>
 #include <type_traits>
@@ -14,6 +15,13 @@
 #include <components/expressions/sort_expression.hpp>
 
 namespace components::planner::optimizer {
+    template<typename Visitor>
+    concept column_visitor = requires(Visitor& visitor,
+                                      components::expressions::key_t& key,
+                                      components::expressions::function_expression_t& fn) {
+        visitor.column(key);
+        visitor.call(fn);
+    };
 
     // Split a predicate tree into its top-level AND-conjuncts. A `union_and` node
     // flattens (recursively) into its children; any other expression is a single
@@ -95,10 +103,10 @@ namespace components::planner::optimizer {
         return &as_key(*column);
     }
 
-    template<typename Visitor>
+    template<column_visitor Visitor>
     bool walk_columns(const components::expressions::expression_ptr& expr, Visitor& visitor);
 
-    template<typename Visitor>
+    template<column_visitor Visitor>
     bool walk_columns(components::expressions::param_storage& operand, Visitor& visitor) {
         using namespace components::expressions;
         if (is_key(operand)) {
@@ -108,7 +116,7 @@ namespace components::planner::optimizer {
         return !is_expr(operand) || walk_columns(as_expr(operand), visitor);
     }
 
-    template<typename Visitor>
+    template<column_visitor Visitor>
     bool walk_columns(std::pmr::vector<components::expressions::param_storage>& operands, Visitor& visitor) {
         for (auto& operand : operands) {
             if (!walk_columns(operand, visitor)) {
@@ -122,7 +130,7 @@ namespace components::planner::optimizer {
     // `visitor.call(function_expression_t&)`. Only a plain get_field / group_field reads through its own key;
     // every other own key is an output name. False when the expression reads columns it cannot enumerate.
     // Every expression group is one case of the switch, so a new group does not compile until it is handled.
-    template<typename Visitor>
+    template<column_visitor Visitor>
     bool walk_columns(const components::expressions::expression_ptr& expr, Visitor& visitor) {
         using namespace components::expressions;
         if (!expr) {
@@ -212,5 +220,4 @@ namespace components::planner::optimizer {
         }
         return visitor.input;
     }
-
 } // namespace components::planner::optimizer

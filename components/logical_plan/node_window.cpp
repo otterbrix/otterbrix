@@ -3,7 +3,6 @@
 #include <sstream>
 
 namespace components::logical_plan {
-
     node_window_t::node_window_t(std::pmr::memory_resource* resource)
         : node_t(resource, node_type::window_t)
         , partition_by_(resource)
@@ -31,10 +30,9 @@ namespace components::logical_plan {
             first = false;
             stream << expression->to_string();
         }
-        stream << "], as: " << result_alias_ << "}";
+        stream << "], as: " << result_alias_.name << "}";
         return stream.str();
     }
 
     node_window_ptr make_node_window(std::pmr::memory_resource* resource) { return {new node_window_t{resource}}; }
-
 } // namespace components::logical_plan

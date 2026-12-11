@@ -18,9 +18,7 @@
 #include <type_traits>
 
 namespace components::casts::kernels {
-
     namespace detail {
-
         [[nodiscard]] inline bool is_ascii_space(char character) noexcept {
             return character == ' ' || character == '\t' || character == '\n' || character == '\r' ||
                    character == '\v' || character == '\f';
@@ -227,8 +225,9 @@ namespace components::casts::kernels {
         }
 
         template<typename To>
-        [[nodiscard]] std::optional<To> parse_datetime(std::string_view text,
-                                                       const graph_execution_context& context) noexcept {
+        [[nodiscard]] std::optional<To> parse_datetime(const graph_execution_context& context,
+                                                       std::pmr::memory_resource* resource,
+                                                       std::string_view text) noexcept {
             if constexpr (std::is_same_v<To, core::date::date_t>) {
                 return core::date::parse_date(text);
             } else if constexpr (std::is_same_v<To, core::date::time_t>) {
@@ -241,7 +240,11 @@ namespace components::casts::kernels {
                 return core::date::parse_timestamptz(text, context.timezone_offset);
             } else {
                 static_assert(std::is_same_v<To, core::date::interval_t>, "unsupported string -> date/time target");
-                return core::date::parse_interval(text);
+                const auto parsed = core::date::parse_interval(resource, text);
+                if (parsed.has_error()) {
+                    return std::nullopt;
+                }
+                return parsed.value();
             }
         }
 
@@ -260,7 +263,6 @@ namespace components::casts::kernels {
             }
             return std::nullopt;
         }
-
     } // namespace detail
 
     template<typename Source>
@@ -324,7 +326,6 @@ namespace components::casts::kernels {
     }
 
     namespace detail {
-
         // PostgreSQL's oidin: 0..4294967295, and an int4 below zero as its bit pattern (what int4 -> oid gives).
         [[nodiscard]] inline parse_outcome parse_oid(std::string_view text, uint32_t& out) noexcept {
             int64_t value = 0;
@@ -338,7 +339,6 @@ namespace components::casts::kernels {
             out = static_cast<uint32_t>(value);
             return parse_outcome::parsed;
         }
-
     } // namespace detail
 
     inline core::error_t string_to_oid_cast(const vector::vector_t& source,
@@ -411,7 +411,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(physical, raw)) {
                 const char* text = raw >= types::decimal_special::positive_infinity(physical)   ? "Infinity"
                                    : raw == types::decimal_special::negative_infinity(physical) ? "-Infinity"
@@ -441,13 +441,13 @@ namespace components::casts::kernels {
             std::string_view trimmed = detail::trim(source.get_value<std::string_view>(row));
             switch (detail::match_decimal_special(trimmed)) {
                 case detail::decimal_token::positive_infinity:
-                    detail::write_decimal_raw(result, row, types::decimal_special::positive_infinity(physical));
+                    vector::set_decimal_raw(result, row, types::decimal_special::positive_infinity(physical));
                     continue;
                 case detail::decimal_token::negative_infinity:
-                    detail::write_decimal_raw(result, row, types::decimal_special::negative_infinity(physical));
+                    vector::set_decimal_raw(result, row, types::decimal_special::negative_infinity(physical));
                     continue;
                 case detail::decimal_token::not_a_number:
-                    detail::write_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
+                    vector::set_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
                     continue;
                 case detail::decimal_token::none:
                     break;
@@ -457,7 +457,7 @@ namespace components::casts::kernels {
                 outcome != detail::parse_outcome::parsed) {
                 return detail::parse_refusal(outcome, result->resource());
             }
-            detail::write_decimal_raw(result, row, raw);
+            vector::set_decimal_raw(result, row, raw);
         }
         return core::error_t::no_error();
     }
@@ -478,13 +478,13 @@ namespace components::casts::kernels {
             std::string_view trimmed = detail::trim(source.get_value<std::string_view>(row));
             switch (detail::match_decimal_special(trimmed)) {
                 case detail::decimal_token::positive_infinity:
-                    detail::write_decimal_raw(result, row, types::decimal_special::positive_infinity(physical));
+                    vector::set_decimal_raw(result, row, types::decimal_special::positive_infinity(physical));
                     continue;
                 case detail::decimal_token::negative_infinity:
-                    detail::write_decimal_raw(result, row, types::decimal_special::negative_infinity(physical));
+                    vector::set_decimal_raw(result, row, types::decimal_special::negative_infinity(physical));
                     continue;
                 case detail::decimal_token::not_a_number:
-                    detail::write_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
+                    vector::set_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
                     continue;
                 case detail::decimal_token::none:
                     break;
@@ -494,7 +494,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            detail::write_decimal_raw(result, row, raw);
+            vector::set_decimal_raw(result, row, raw);
         }
     }
 
@@ -525,7 +525,7 @@ namespace components::casts::kernels {
                 continue;
             }
             const std::optional<To> parsed =
-                detail::parse_datetime<To>(source.get_value<std::string_view>(row), context);
+                detail::parse_datetime<To>(context, result->resource(), source.get_value<std::string_view>(row));
             if (!parsed.has_value()) {
                 return core::error_t{core::error_code_t::invalid_datetime_format,
                                      std::pmr::string{"parse error", result->resource()}};
@@ -546,7 +546,7 @@ namespace components::casts::kernels {
                 continue;
             }
             const std::optional<To> parsed =
-                detail::parse_datetime<To>(source.get_value<std::string_view>(row), context);
+                detail::parse_datetime<To>(context, result->resource(), source.get_value<std::string_view>(row));
             if (!parsed.has_value()) {
                 result->set_null(row, true);
                 continue;
@@ -605,5 +605,4 @@ namespace components::casts::kernels {
             result->set_value(row, *parsed);
         }
     }
-
 } // namespace components::casts::kernels

@@ -21,6 +21,8 @@ set( ${PROJECT_NAME}_SOURCES
         test_index_create_failure.cpp
         test_index_key_type_gate.cpp
         test_kernel_type_reachability.cpp
+        test_decimal_multiply.cpp
+        test_derived_column_names.cpp
         test_catalog_scan_cost.cpp
         test_log_laziness.cpp
         test_index_mirror_gate.cpp
@@ -310,6 +312,14 @@ add_executable(${PROJECT_NAME} ${${PROJECT_NAME}_SOURCES})
 
 set_source_files_properties(test_pmr_abi_sanitizer_host.cpp
                             PROPERTIES COMPILE_DEFINITIONS "_ADDRESS_SANITIZER=1;OTTERBRIX_TSAN_ENABLED")
+
+# GCC 14 reports maybe-uninitialized on param_storage temporaries in inlined copies here;
+# suppress -Werror for this file without altering the allocation counts it measures.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15)
+    set_source_files_properties(test_delete_using_returning_allocations.cpp
+                                PROPERTIES COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+endif()
 
 # The fixture-root guard scans this directory's sources at run time; it needs to know where
 # they are. PRIVATE and not a header constant: the path is a property of THIS build.

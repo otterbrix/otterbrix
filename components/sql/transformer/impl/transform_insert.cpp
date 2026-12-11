@@ -23,7 +23,6 @@
 using namespace components::expressions;
 
 namespace {
-
     core::error_t empty_array_untyped(std::pmr::memory_resource* resource) {
         return core::error_t(core::error_code_t::sql_parse_error,
                              std::pmr::string{"cannot determine type of empty array: "
@@ -381,11 +380,28 @@ namespace components::sql::transform {
                                     tag == T_String ? types::logical_type::STRING_LITERAL : number.type;
                                 if (it == chunk.data.end()) {
                                     types::complex_logical_type column_type{literal_type};
+                                    if (literal_type == types::logical_type::DECIMAL) {
+                                        VALUE_OR_RETURN(
+                                            column_type,
+                                            types::complex_logical_type::create_decimal(resource_,
+                                                                                        number.decimal_width,
+                                                                                        number.decimal_scale));
+                                    }
                                     column_type.set_alias(field_name);
                                     chunk.data.emplace_back(resource_, std::move(column_type), chunk.capacity());
                                     it = chunk.data.end() - 1;
                                 }
-                                if (it->type().type() == literal_type) {
+                                // DECIMAL requires exact (width, scale) match; mismatches fall back to cast.
+                                const bool column_matches =
+                                    it->type().type() != literal_type ? false
+                                    : literal_type != types::logical_type::DECIMAL
+                                        ? true
+                                        : it->type().extension_as<types::decimal_logical_type_extension>()->width() ==
+                                                  number.decimal_width &&
+                                              it->type()
+                                                      .extension_as<types::decimal_logical_type_extension>()
+                                                      ->scale() == number.decimal_scale;
+                                if (column_matches) {
                                     switch (literal_type) {
                                         case types::logical_type::BIGINT:
                                             it->set_value(chunk_row, int64_t{number.as_int64});
@@ -398,6 +414,9 @@ namespace components::sql::transform {
                                             break;
                                         case types::logical_type::DOUBLE:
                                             it->set_value(chunk_row, double{number.as_double});
+                                            break;
+                                        case types::logical_type::DECIMAL:
+                                            vector::set_decimal_raw(&*it, chunk_row, number.as_int128);
                                             break;
                                         case types::logical_type::STRING_LITERAL:
                                             it->set_value(chunk_row, std::string_view{strVal(literal)});
@@ -504,6 +523,23 @@ namespace components::sql::transform {
                                 }
                                 return retyped;
                             }));
+                        } else if (col_type == types::logical_type::DECIMAL &&
+                                   val_type == types::logical_type::DECIMAL) {
+                            auto promoted = types::common_decimal_type(resource_, column.type(), value.type());
+                            if (!promoted.has_value()) {
+                                defer(std::move(value), global_row);
+                                continue;
+                            }
+                            if (column.type() != *promoted) {
+                                RETURN_IF_ERROR(retype_column(
+                                    [&](const vector::vector_t& filled, uint64_t rows, uint64_t capacity) {
+                                        return promote_column(resource_, filled, rows, *promoted, capacity);
+                                    }));
+                            }
+                            if (value.type() != *promoted) {
+                                VALUE_OR_RETURN(auto widened, cast_checked(resource_, value, *promoted, 1));
+                                value = std::move(widened);
+                            }
                         } else if (val_type == types::logical_type::STRING_LITERAL ||
                                    col_type == types::logical_type::DECIMAL ||
                                    val_type == types::logical_type::DECIMAL) {

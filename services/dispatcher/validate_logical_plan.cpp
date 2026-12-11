@@ -53,6 +53,7 @@
 #include <components/logical_plan/node_select.hpp>
 #include <components/logical_plan/node_sort.hpp>
 #include <components/logical_plan/node_window.hpp>
+#include <components/planner/optimizer/rules/conjunct_utils.hpp>
 #include <components/table/column_data.hpp>
 #include <components/table/column_definition.hpp>
 #include <components/types/type_spec_codec.hpp>
@@ -61,13 +62,13 @@
 #include <optional>
 #include <queue>
 #include <set>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace services::dispatcher {
-
     using namespace components::types;
     using namespace components::expressions;
     using namespace components::logical_plan;
@@ -94,6 +95,416 @@ namespace services::dispatcher {
             type_from_t out{std::move(alias), column.type};
             out.origin = column_use_t{table.table_oid, column.attoid};
             return out;
+        }
+
+        // A key side of a comparison, when the side is a bare column read.
+        components::expressions::key_t* side_key(components::expressions::param_storage& side) {
+            if (std::holds_alternative<components::expressions::key_t>(side)) {
+                return &components::expressions::as_key(side);
+            }
+            if (components::expressions::is_expr(side)) {
+                auto& nested = components::expressions::as_expr(side);
+                if (nested && nested->group() == components::expressions::expression_group::scalar) {
+                    auto* scalar = static_cast<components::expressions::scalar_expression_t*>(nested.get());
+                    if (scalar->type() == components::expressions::scalar_type::get_field && scalar->params().empty() &&
+                        !scalar->key().path().empty()) {
+                        return &scalar->key();
+                    }
+                }
+            }
+            return nullptr;
+        }
+
+        bool reaches_outer(components::expressions::compare_expression_t* equality, size_t inner_width) {
+            for (auto* side : {&equality->left(), &equality->right()}) {
+                const auto* key = side_key(*side);
+                if (key != nullptr && key->path().front() >= inner_width) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Take the equality conjuncts that reached the outer scope out of the LATERAL body's WHERE; the
+        // body keeps its local filters (an emptied WHERE stays a trivially true one).
+        void lift_outer_conjuncts(components::logical_plan::node_t* body,
+                                  size_t inner_width,
+                                  std::pmr::memory_resource* resource,
+                                  std::pmr::vector<expression_ptr>& lifted) {
+            std::pmr::vector<components::logical_plan::node_t*> queue{resource};
+            queue.push_back(body);
+            while (!queue.empty()) {
+                auto* current = queue.back();
+                queue.pop_back();
+                if (current == nullptr) {
+                    continue;
+                }
+                if (current->type() == node_type::match_t) {
+                    auto* match = static_cast<node_match_t*>(current);
+                    if (!match->expressions().empty() && match->expressions()[0] &&
+                        match->expressions()[0]->group() == expression_group::compare) {
+                        auto* where = static_cast<compare_expression_t*>(match->expressions()[0].get());
+                        std::pmr::vector<expression_ptr> kept{resource};
+                        if (where->is_union() && where->type() == compare_type::union_and) {
+                            for (auto& child : where->children()) {
+                                if (child && child->group() == expression_group::compare &&
+                                    static_cast<compare_expression_t*>(child.get())->type() == compare_type::eq &&
+                                    reaches_outer(static_cast<compare_expression_t*>(child.get()), inner_width)) {
+                                    lifted.push_back(child);
+                                } else {
+                                    kept.push_back(child);
+                                }
+                            }
+                        } else if (where->type() == compare_type::eq && reaches_outer(where, inner_width)) {
+                            lifted.push_back(match->expressions()[0]);
+                            kept.emplace_back(make_compare_expression(resource, compare_type::all_true));
+                        }
+                        if (!lifted.empty()) {
+                            if (kept.empty()) {
+                                match->expressions()[0] = make_compare_expression(resource, compare_type::all_true);
+                            } else if (kept.size() == 1) {
+                                match->expressions()[0] = kept.front();
+                            } else {
+                                auto combined = make_compare_union_expression(resource, compare_type::union_and);
+                                for (auto& child : kept) {
+                                    combined->append_child(std::move(child));
+                                }
+                                match->expressions()[0] = std::move(combined);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (const auto& child : current->children()) {
+                    queue.push_back(child.get());
+                }
+            }
+        }
+
+        // A speculative scalar join: the shape the transformer lays for a bare correlated scalar, a
+        // LATERAL LEFT with no recognized correlations.
+        bool speculative_scalar_join(const components::logical_plan::node_join_t* join) {
+            return join->is_lateral() && join->correlations().empty() &&
+                   join->type() == components::logical_plan::join_type::left;
+        }
+
+        bool is_query_clause(components::logical_plan::node_type type) noexcept {
+            switch (type) {
+                case components::logical_plan::node_type::match_t:
+                case components::logical_plan::node_type::select_t:
+                case components::logical_plan::node_type::sort_t:
+                case components::logical_plan::node_type::limit_t:
+                case components::logical_plan::node_type::group_t:
+                case components::logical_plan::node_type::having_t:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Width of the row yielded by the body's FROM (used to distinguish local vs outer paths in WHERE).
+        size_t body_row_width(components::logical_plan::node_t* body, size_t projected) {
+            auto* walk = body;
+            while (walk != nullptr && walk->type() == components::logical_plan::node_type::aggregate_t) {
+                components::logical_plan::node_t* next = nullptr;
+                for (const auto& child : walk->children()) {
+                    if (!is_query_clause(child->type())) {
+                        next = child.get();
+                        break;
+                    }
+                }
+                if (next == nullptr) {
+                    break; // no data child: the FROM is this aggregate's own target
+                }
+                walk = next;
+            }
+            if (walk != nullptr && walk->type() == components::logical_plan::node_type::aggregate_t) {
+                // A single-table FROM lives in the aggregate's own target, not in a child.
+                if (const auto* meta = walk->table_metadata()) {
+                    return meta->columns.size();
+                }
+            } else if (walk != nullptr && walk->has_output_types()) {
+                return walk->output_types().size();
+            }
+            return projected;
+        }
+
+        // True when an expression reads past its FROM row (group_field markers address group output, not outer).
+        bool operand_reads_outer(components::expressions::param_storage& operand, size_t row_width);
+
+        bool expression_reads_outer(const components::expressions::expression_ptr& expr, size_t row_width) {
+            using namespace components::expressions;
+            if (!expr) {
+                return false;
+            }
+            switch (expr->group()) {
+                case expression_group::compare: {
+                    auto* compare = static_cast<compare_expression_t*>(expr.get());
+                    if (is_union_compare_condition(compare->type())) {
+                        for (auto& child : compare->children()) {
+                            if (expression_reads_outer(child, row_width)) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    return operand_reads_outer(compare->left(), row_width) ||
+                           operand_reads_outer(compare->right(), row_width);
+                }
+                case expression_group::scalar: {
+                    auto* scalar = static_cast<scalar_expression_t*>(expr.get());
+                    if (scalar->type() == scalar_type::group_field) {
+                        return false;
+                    }
+                    if (scalar->type() == scalar_type::get_field && scalar->params().empty() &&
+                        !scalar->key().path().empty()) {
+                        if (scalar->key().path().front() >= row_width) {
+                            return true;
+                        }
+                        return false;
+                    }
+                    for (auto& param : scalar->params()) {
+                        if (operand_reads_outer(param, row_width)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                case expression_group::aggregate: {
+                    auto* aggregate = static_cast<aggregate_expression_t*>(expr.get());
+                    for (auto& param : aggregate->params()) {
+                        if (operand_reads_outer(param, row_width)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                case expression_group::cast: {
+                    auto* cast = static_cast<cast_expression_t*>(expr.get());
+                    auto& child = const_cast<param_storage&>(cast->child());
+                    return operand_reads_outer(child, row_width);
+                }
+                default:
+                    return true; // refuse what the walk cannot read
+            }
+        }
+
+        bool operand_reads_outer(components::expressions::param_storage& operand, size_t row_width) {
+            using namespace components::expressions;
+            if (is_key(operand)) {
+                auto& key = as_key(operand);
+                return !key.path().empty() && key.path().front() >= row_width;
+            }
+            return is_expr(operand) && expression_reads_outer(as_expr(operand), row_width);
+        }
+
+        // True when any expression in the body still reads an outer column after lifting equalities.
+        bool body_reads_outer(components::logical_plan::node_t* body, size_t row_width) {
+            std::pmr::vector<components::logical_plan::node_t*> queue{body->resource()};
+            queue.push_back(body);
+            while (!queue.empty()) {
+                auto* current = queue.back();
+                queue.pop_back();
+                if (current == nullptr) {
+                    continue;
+                }
+                for (const auto& expression : current->expressions()) {
+                    if (expression_reads_outer(expression, row_width)) {
+                        return true;
+                    }
+                }
+                for (const auto& child : current->children()) {
+                    queue.push_back(child.get());
+                }
+            }
+            return false;
+        }
+
+        bool holds_aggregate_expression(const components::expressions::expression_ptr& expr) {
+            using namespace components::expressions;
+            if (!expr) {
+                return false;
+            }
+            switch (expr->group()) {
+                case expression_group::aggregate:
+                    return true;
+                case expression_group::compare: {
+                    auto* compare = static_cast<compare_expression_t*>(expr.get());
+                    for (auto& child : compare->children()) {
+                        if (holds_aggregate_expression(child)) {
+                            return true;
+                        }
+                    }
+                    for (auto* side : {&compare->left(), &compare->right()}) {
+                        if (is_expr(*side) && holds_aggregate_expression(as_expr(*side))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                case expression_group::scalar: {
+                    auto* scalar = static_cast<scalar_expression_t*>(expr.get());
+                    for (auto& param : scalar->params()) {
+                        if (is_expr(param) && holds_aggregate_expression(as_expr(param))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                default:
+                    return false;
+            }
+        }
+
+        // True if the body has LIMIT/OFFSET, GROUP BY, HAVING, DISTINCT, or (unless allowed) aggregates.
+        // A top-level literal LIMIT 0 is exempt because the body is provably empty.
+        bool body_has_shape_modifiers(components::logical_plan::node_t* body, bool aggregates_allowed) {
+            auto* own = body;
+            while (own != nullptr && own->type() == components::logical_plan::node_type::aggregate_t) {
+                components::logical_plan::node_t* next = nullptr;
+                for (const auto& child : own->children()) {
+                    if (child->type() == components::logical_plan::node_type::limit_t) {
+                        const auto& limit =
+                            static_cast<const components::logical_plan::node_limit_t*>(child.get())->limit();
+                        return !(limit.has_count() && limit.count() == 0);
+                    }
+                    if (!is_query_clause(child->type()) && next == nullptr) {
+                        next = child.get();
+                    }
+                }
+                for (const auto& child : own->children()) {
+                    if (is_query_clause(child->type()) &&
+                        child->type() != components::logical_plan::node_type::limit_t) {
+                        next = nullptr;
+                        break;
+                    }
+                }
+                if (next == nullptr) {
+                    break;
+                }
+                own = next;
+            }
+            std::pmr::vector<components::logical_plan::node_t*> queue{body->resource()};
+            queue.push_back(body);
+            while (!queue.empty()) {
+                auto* current = queue.back();
+                queue.pop_back();
+                if (current == nullptr) {
+                    continue;
+                }
+                switch (current->type()) {
+                    case components::logical_plan::node_type::limit_t:
+                        return true;
+                    case components::logical_plan::node_type::group_t: {
+                        if (!aggregates_allowed) {
+                            return true;
+                        }
+                        // The scalar value's own home is a group of its value expressions; a marker key
+                        // of the body's own grouping is outside the rewrite.
+                        for (const auto& expression : current->expressions()) {
+                            if (expression && !holds_aggregate_expression(expression)) {
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                    case components::logical_plan::node_type::having_t:
+                        return true;
+                    default:
+                        break;
+                }
+                if (current->type() == components::logical_plan::node_type::aggregate_t &&
+                    static_cast<const components::logical_plan::node_aggregate_t*>(current)->is_distinct()) {
+                    return true;
+                }
+                for (const auto& expression : current->expressions()) {
+                    if (!aggregates_allowed && expression &&
+                        expression->group() == components::expressions::expression_group::aggregate) {
+                        return true;
+                    }
+                }
+                for (const auto& child : current->children()) {
+                    queue.push_back(child.get());
+                }
+            }
+            return false;
+        }
+
+        // Group scalar body by lifted inner keys and expose get_field twins tagged with source elements for ON.
+        size_t group_by_lifted_keys(components::logical_plan::node_t* body,
+                                    size_t row_width,
+                                    std::pmr::vector<expression_ptr>& lifted,
+                                    const named_schema& outer_schema,
+                                    components::expressions::source_element_id_t inner_element,
+                                    std::pmr::memory_resource* resource) {
+            auto* walk = body;
+            while (walk != nullptr && walk->type() == components::logical_plan::node_type::aggregate_t) {
+                components::logical_plan::node_t* next = nullptr;
+                bool holds_clauses = false;
+                for (const auto& child : walk->children()) {
+                    if (is_query_clause(child->type())) {
+                        holds_clauses = true;
+                    } else if (next == nullptr) {
+                        next = child.get();
+                    }
+                }
+                if (holds_clauses || next == nullptr) {
+                    break;
+                }
+                walk = next;
+            }
+            if (walk == nullptr || walk->type() != components::logical_plan::node_type::aggregate_t) {
+                return 0;
+            }
+            auto* body_agg = static_cast<components::logical_plan::node_aggregate_t*>(walk);
+            components::logical_plan::node_group_t* group = nullptr;
+            for (const auto& child : body_agg->children()) {
+                if (child->type() == components::logical_plan::node_type::group_t) {
+                    group = static_cast<components::logical_plan::node_group_t*>(child.get());
+                }
+            }
+            if (group == nullptr) {
+                body_agg->append_child(components::logical_plan::make_node_group(resource));
+                group = static_cast<components::logical_plan::node_group_t*>(body_agg->children().back().get());
+            }
+            std::pmr::vector<components::expressions::expression_ptr> markers{resource};
+            for (auto& conjunct : lifted) {
+                auto* equality = static_cast<compare_expression_t*>(conjunct.get());
+                for (auto* side : {&equality->left(), &equality->right()}) {
+                    auto* key = side_key(*side);
+                    if (key == nullptr || key->path().empty()) {
+                        continue;
+                    }
+                    if (key->path().front() < row_width) {
+                        // Add group_field marker and get_field twin tagged with inner source element.
+                        markers.push_back(components::expressions::make_scalar_expression(
+                            resource,
+                            components::expressions::scalar_type::group_field,
+                            components::expressions::key_t{*key, resource}));
+                        group->append_expression(components::expressions::make_scalar_expression(
+                            resource,
+                            components::expressions::scalar_type::get_field,
+                            components::expressions::key_t{*key, resource}));
+                        if (inner_element != components::expressions::NO_SOURCE_ELEMENT) {
+                            key->set_source_element(inner_element);
+                        }
+                    } else {
+                        // The outer side: keep the element of the outer column the binding found.
+                        const size_t outer_index = key->path().front() - row_width;
+                        if (outer_index < outer_schema.size()) {
+                            key->set_source_element(outer_schema[outer_index].source_element);
+                        }
+                    }
+                }
+            }
+            if (markers.empty()) {
+                return 0;
+            }
+            auto& entries = group->expressions();
+            entries.insert(entries.end(),
+                           std::make_move_iterator(markers.begin()),
+                           std::make_move_iterator(markers.end()));
+            return markers.size();
         }
 
         // A node that is no source element leaves its columns' ids as its inputs set them.
@@ -218,7 +629,6 @@ namespace services::dispatcher {
     }
 
     namespace impl {
-
         components::expressions::expression_ptr
         rewrite_multitype_null_checks(std::pmr::memory_resource* resource,
                                       const components::expressions::expression_ptr& expr,
@@ -427,7 +837,7 @@ namespace services::dispatcher {
                         const storage_parameters& parameters,
                         const named_schema* schema_left,
                         const named_schema* schema_right) {
-            const validation::expression_context_t expression_context{
+            validation::expression_context_t expression_context{
                 context.resource,
                 *schema_left,
                 parameters,
@@ -438,6 +848,7 @@ namespace services::dispatcher {
                 context.column_uses,
                 context.parameter_types,
                 schema_right};
+            expression_context.outer_scope = context.outer_scope;
             expression_ptr expression{expr};
             if (auto error = validation::resolve_expression(expression, expression_context); error.contains_error()) {
                 return error;
@@ -1571,7 +1982,6 @@ namespace services::dispatcher {
             scalar->set_result_type(std::move(typed));
             return core::error_t::no_error();
         }
-
     } // namespace impl
 
     core::error_t check_database_exists(std::pmr::memory_resource* resource,
@@ -2141,6 +2551,26 @@ namespace services::dispatcher {
                     } else {
                         incoming_schema = std::move(node_data_res.value());
                     }
+                    // Position unindexed SELECT columns (e.g. synthetic rewrite refs) against incoming_schema
+                    // when no GROUP BY reshapes the row.
+                    if (node_select != nullptr && node_group == nullptr) {
+                        for (const auto& expression : node_select->expressions()) {
+                            if (!expression || expression->group() != expression_group::scalar) {
+                                continue;
+                            }
+                            auto* projected = static_cast<scalar_expression_t*>(expression.get());
+                            if (projected->type() != scalar_type::get_field || !projected->key().path().empty() ||
+                                projected->key().storage().empty()) {
+                                continue;
+                            }
+                            // Best-effort in-place path binding; unresolved names are handled by the SELECT pass below.
+                            std::ignore = validation::validate_key(resource,
+                                                                   projected->key(),
+                                                                   &incoming_schema,
+                                                                   nullptr,
+                                                                   context.column_uses);
+                        }
+                    }
                 } else if (auto* agg_node = static_cast<node_aggregate_t*>(node);
                            !static_cast<const std::string&>(agg_node->target().collection).empty()) {
                     const auto& agg_relname_s = static_cast<const std::string&>(agg_node->target().collection);
@@ -2379,6 +2809,13 @@ namespace services::dispatcher {
                                 if (field_paths[j].type.has_alias()) {
                                     new_key.storage().push_back(
                                         std::pmr::string(field_paths[j].type.alias(), resource));
+                                }
+                                if (!field_paths[j].path.empty() &&
+                                    field_paths[j].path.front() < incoming_schema.size()) {
+                                    // The expanded key names exactly this column: its source element
+                                    // keeps the reference on this side of a row that holds a namesake.
+                                    new_key.set_source_element(
+                                        incoming_schema[field_paths[j].path.front()].source_element);
                                 }
                                 new_key.set_path(field_paths[j].path);
                                 exprs.insert(exprs.begin() + static_cast<ptrdiff_t>(expr_index + j),
@@ -3202,6 +3639,17 @@ namespace services::dispatcher {
                 if (left_schema.has_error()) {
                     return left_schema;
                 }
+                // Tag outer columns with outer source element so inner namesakes cannot capture them.
+                if (speculative_scalar_join(join_node)) {
+                    if (const auto outer_element = node->children().front()->source_element();
+                        outer_element != components::expressions::NO_SOURCE_ELEMENT) {
+                        for (auto& column : left_schema.value()) {
+                            if (column.source_element == components::expressions::NO_SOURCE_ELEMENT) {
+                                column.source_element = outer_element;
+                            }
+                        }
+                    }
+                }
                 // A nested join on the left is an input with an id of its own but no columns of its own.
                 if (const auto input = node->children().front()->source_element();
                     input != components::expressions::NO_SOURCE_ELEMENT) {
@@ -3241,10 +3689,105 @@ namespace services::dispatcher {
                     }
                     inner_parameters = &*lateral_parameters;
                 }
+                // Validate speculative LATERAL body with outer fallback: no outer hit -> uncorrelated;
+                // lifted equalities -> ordinary join (with GROUP BY for scalars); remaining outer refs -> refuse.
+                std::pmr::vector<expression_ptr> lifted(resource);
+                size_t exposed_keys = 0;
+                const bool speculative_scalar = join_node->type() == join_type::left;
+                if (join_node->is_lateral() && join_node->correlations().empty() &&
+                    ((join_node->type() == join_type::semi || join_node->type() == join_type::anti) ||
+                     speculative_scalar)) {
+                    validation::outer_scope_t outer_level{&left_schema.value()};
+                    validation::validation_context_t body_context = context;
+                    body_context.outer_scope = &outer_level;
+                    auto body_schema =
+                        validate_schema(body_context, node->children().back().get(), *inner_parameters, cte_schemas);
+                    if (body_schema.has_error()) {
+                        return body_schema;
+                    }
+                    const size_t row_width = body_row_width(node->children().back().get(), body_schema.value().size());
+                    node_join_t* mutable_join = const_cast<node_join_t*>(join_node);
+                    if (!outer_level.hit) {
+                        // Uncorrelated body: keep ON = all_true and run once (scalar enforces single_match).
+                        mutable_join->set_lateral(false);
+                        if (speculative_scalar) {
+                            mutable_join->set_single_match(true);
+                        }
+                    } else if (speculative_scalar) {
+                        if (body_has_shape_modifiers(node->children().back().get(), true)) {
+                            return core::error_t(
+                                core::error_code_t::unimplemented_yet,
+                                std::pmr::string{"a correlated scalar body with LIMIT/OFFSET, GROUP BY, HAVING or "
+                                                 "DISTINCT has no supported rewrite",
+                                                 resource});
+                        }
+                        lift_outer_conjuncts(node->children().back().get(), row_width, resource, lifted);
+                        if (lifted.empty() || body_reads_outer(node->children().back().get(), row_width)) {
+                            return core::error_t(
+                                core::error_code_t::unimplemented_yet,
+                                std::pmr::string{"a scalar body may read an outer column only in an equality the "
+                                                 "join can take into its ON",
+                                                 resource});
+                        }
+                        exposed_keys = group_by_lifted_keys(node->children().back().get(),
+                                                            row_width,
+                                                            lifted,
+                                                            left_schema.value(),
+                                                            node->children().back()->source_element(),
+                                                            resource);
+                        mutable_join->set_lateral(false);
+                        mutable_join->expressions().clear();
+                        if (lifted.size() == 1) {
+                            mutable_join->expressions().push_back(lifted.front());
+                        } else {
+                            auto combined = make_compare_union_expression(resource, compare_type::union_and);
+                            for (auto& conjunct : lifted) {
+                                combined->append_child(std::move(conjunct));
+                            }
+                            mutable_join->expressions().push_back(std::move(combined));
+                        }
+                    } else if (body_has_shape_modifiers(node->children().back().get(), false)) {
+                        return core::error_t(
+                            core::error_code_t::unimplemented_yet,
+                            std::pmr::string{"a correlated EXISTS body with LIMIT/OFFSET, GROUP BY, HAVING, "
+                                             "DISTINCT or an aggregate has no supported rewrite",
+                                             resource});
+                    } else {
+                        lift_outer_conjuncts(node->children().back().get(), row_width, resource, lifted);
+                        if (lifted.empty() || body_reads_outer(node->children().back().get(), row_width)) {
+                            return core::error_t(
+                                core::error_code_t::unimplemented_yet,
+                                std::pmr::string{"an EXISTS body may read an outer column only in an equality the "
+                                                 "join can take into its ON",
+                                                 resource});
+                        }
+                        // Correlation now lives in ON (re-resolved over the joined row below); drop lateral flag.
+                        mutable_join->set_lateral(false);
+                        mutable_join->expressions().clear();
+                        if (lifted.size() == 1) {
+                            mutable_join->expressions().push_back(lifted.front());
+                        } else {
+                            auto combined = make_compare_union_expression(resource, compare_type::union_and);
+                            for (auto& conjunct : lifted) {
+                                combined->append_child(std::move(conjunct));
+                            }
+                            mutable_join->expressions().push_back(std::move(combined));
+                        }
+                    }
+                }
                 auto right_schema =
                     validate_schema(context, node->children().back().get(), *inner_parameters, cte_schemas);
                 if (right_schema.has_error()) {
                     return right_schema;
+                }
+                // Tag inner output columns with the derived source element so outer namesakes cannot capture them.
+                if (const auto inner_element = node->children().back()->source_element();
+                    inner_element != components::expressions::NO_SOURCE_ELEMENT) {
+                    for (auto& column : right_schema.value()) {
+                        if (column.source_element == components::expressions::NO_SOURCE_ELEMENT) {
+                            column.source_element = inner_element;
+                        }
+                    }
                 }
                 auto expr_res =
                     impl::validate_schema(context,
@@ -3254,6 +3797,14 @@ namespace services::dispatcher {
                                           &right_schema.value());
                 if (expr_res.has_error()) {
                     return expr_res;
+                }
+                if (exposed_keys > 0 && right_schema.value().size() >= exposed_keys) {
+                    // The ON has read the twins; above the join they are service columns under names no
+                    // outer level holds, so the outer query's own bare namesakes stay alone in the row.
+                    auto& right = right_schema.value();
+                    for (size_t i = 0; i < exposed_keys; i++) {
+                        right[right.size() - 1 - i].type.set_alias("__scalar_key" + std::to_string(i));
+                    }
                 }
 
                 // TODO: merge using join type, because some join types allow duplicate names in result, while others do not
@@ -4128,6 +4679,58 @@ namespace services::dispatcher {
             cte_schemas = &local_cte_schemas;
         }
         auto res = validate_schema_impl(context, node, parameters, cte_schemas, literals);
+        if (!res.has_error() && !node->column_aliases().empty()) {
+            const auto& names = node->column_aliases();
+            if (names.size() > res.value().size()) {
+                return core::error_t(core::error_code_t::sql_parse_error,
+                                     std::pmr::string{"table \"" + node->result_alias() + "\" has " +
+                                                          std::to_string(res.value().size()) +
+                                                          " columns available but " + std::to_string(names.size()) +
+                                                          " columns specified",
+                                                      context.resource});
+            }
+            for (size_t index = 0; index < names.size(); ++index) {
+                res.value()[index].type.set_alias(names[index]);
+            }
+            // Propagate column renames into the physical projection (synthesizing one for a bare star).
+            if (node->type() == node_type::aggregate_t) {
+                node_select_t* select = nullptr;
+                for (const auto& child : node->children()) {
+                    if (child && child->type() == node_type::select_t) {
+                        select = static_cast<node_select_t*>(child.get());
+                        break;
+                    }
+                }
+                if (select == nullptr) {
+                    auto synthesized = make_node_select(node->resource());
+                    for (size_t index = 0; index < res.value().size(); ++index) {
+                        const auto& name = index < names.size() ? names[index]
+                                                                : (res.value()[index].type.has_alias()
+                                                                       ? std::string{res.value()[index].type.alias()}
+                                                                       : std::string{});
+                        components::expressions::key_t key{node->resource(), name};
+                        key.set_path(column_path{{index}, node->resource()});
+                        synthesized->append_expression(
+                            make_scalar_expression(node->resource(),
+                                                   components::expressions::scalar_type::get_field,
+                                                   std::move(key)));
+                    }
+                    node->append_child(std::move(synthesized));
+                } else {
+                    const size_t visible = select->expressions().size() - select->hidden_count;
+                    for (size_t index = 0; index < names.size() && index < visible; ++index) {
+                        // Only the name changes: the key's path and source element are the resolution the
+                        // graph below is built on, so the rename rewrites the last storage link in place.
+                        auto& key = select->expressions()[index]->key();
+                        if (key.storage().empty()) {
+                            key.storage().push_back(std::pmr::string{names[index], node->resource()});
+                        } else {
+                            key.storage().back() = std::pmr::string{names[index], node->resource()};
+                        }
+                    }
+                }
+            }
+        }
         // A source element answers for its output; a join's columns keep the ids of the elements it joins.
         if (!res.has_error() && node->type() != node_type::join_t) {
             stamp_source_element(res.value(), node->source_element());
@@ -4142,5 +4745,4 @@ namespace services::dispatcher {
         }
         return res;
     }
-
 } // namespace services::dispatcher

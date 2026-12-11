@@ -15,7 +15,6 @@
 #include <memory_resource>
 
 namespace services::dispatcher::validation {
-
     // used to address expressions from previous steps, without recomputing them
     struct precomputed_column_t {
         components::expressions::key_t reference;
@@ -45,6 +44,8 @@ namespace services::dispatcher::validation {
         // How the result may be converted to required_type: an assigned value (UPDATE SET) allows assignment casts.
         components::casts::cast_type required_level{components::casts::cast_type::implicit};
         untyped_literals literals{untyped_literals::become_text};
+        // Enclosing outer scope of a LATERAL body; consulted after an inner lookup miss.
+        outer_scope_t* outer_scope{nullptr};
     };
 
     // A result type the validator has set: INVALID is the type of an expression it has not resolved yet.
@@ -55,5 +56,4 @@ namespace services::dispatcher::validation {
     [[nodiscard]] core::error_t resolve_expression(components::expressions::expression_ptr& expression,
                                                    const expression_context_t& context,
                                                    bool* saw_reduction = nullptr);
-
 } // namespace services::dispatcher::validation

@@ -1,9 +1,7 @@
 #include "resolve_operator.hpp"
 
 namespace components::operators {
-
     namespace {
-
         using types::complex_logical_type;
         using types::logical_type;
 
@@ -31,7 +29,6 @@ namespace components::operators {
             const auto* right = rhs.extension_as<types::decimal_logical_type_extension>();
             return left->width() == right->width() && left->scale() == right->scale();
         }
-
     } // namespace
 
     std::optional<resolved_operator_t> resolve_operator(operator_code code, const complex_logical_type& operand) {
@@ -137,16 +134,19 @@ namespace components::operators {
                 return std::nullopt;
             }
             case operator_code::multiply: {
-                if (lhs.type() == logical_type::INTERVAL && types::is_numeric(rhs.type())) {
+                if (lhs.type() == logical_type::INTERVAL &&
+                    (types::is_numeric(rhs.type()) || rhs.type() == logical_type::DECIMAL)) {
                     return resolved_operator_t{lhs};
                 }
-                if (types::is_numeric(lhs.type()) && rhs.type() == logical_type::INTERVAL) {
+                if ((types::is_numeric(lhs.type()) || lhs.type() == logical_type::DECIMAL) &&
+                    rhs.type() == logical_type::INTERVAL) {
                     return resolved_operator_t{rhs};
                 }
                 return std::nullopt;
             }
             case operator_code::divide: {
-                if (lhs.type() == logical_type::INTERVAL && types::is_numeric(rhs.type())) {
+                if (lhs.type() == logical_type::INTERVAL &&
+                    (types::is_numeric(rhs.type()) || rhs.type() == logical_type::DECIMAL)) {
                     return resolved_operator_t{lhs};
                 }
                 return std::nullopt;
@@ -156,5 +156,4 @@ namespace components::operators {
         }
         return std::nullopt;
     }
-
 } // namespace components::operators

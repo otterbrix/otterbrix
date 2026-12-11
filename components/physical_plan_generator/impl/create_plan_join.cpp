@@ -1,6 +1,7 @@
 #include "create_plan_join.hpp"
 
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
 
 #include <components/expressions/clone_expression.hpp>
@@ -17,7 +18,6 @@
 #include <utility>
 
 namespace services::planner::impl {
-
     namespace {
         // has_join marks an unbounded join sub-tree (never tie-broken); has_filter is evidence for the tie-break below.
         // A WHERE (or GROUP BY) a storage took stands as the node_remote_t its table's block reads: it filters as well.
@@ -71,6 +71,18 @@ namespace services::planner::impl {
             return local;
         }
 
+        // Returns 0 (left), 1 (right), or SIZE_MAX if the operand is not a single-side key.
+        size_t hash_operand_side(components::expressions::param_storage& operand, size_t left_width) {
+            return components::planner::optimizer::operand_input(
+                operand,
+                [left_width](const components::expressions::key_t& key) {
+                    if (key.path().size() != 1) {
+                        return SIZE_MAX;
+                    }
+                    return key.path().front() < left_width ? size_t{0} : size_t{1};
+                },
+                SIZE_MAX);
+        }
     } // namespace
 
     plan_result_t create_plan_join(const context_storage_t& context,
@@ -149,16 +161,47 @@ namespace services::planner::impl {
                 }
             }
 
-            // rewrite_hash_joins put the left side's operand first; after a swap the probe is the
-            // logical-right table, so the right operand is the probe key.
-            const auto* on =
-                static_cast<const components::expressions::compare_expression_t*>(node->expressions().front().get());
-            const auto right_operand =
-                on_right_input(resource, on->right(), node->children().front()->output_types().size());
+            // Every straddling eq becomes a hash key; remaining conjuncts form the per-candidate residual.
+            const bool one_key_only = join_node->type() == join_type::semi || join_node->type() == join_type::anti;
+            const size_t left_width = node->children().front()->output_types().size();
+            auto on_conjuncts = components::planner::optimizer::split_conjuncts(resource, node->expressions().front());
+            std::pmr::vector<components::expressions::expression_ptr> key_conjuncts(resource);
+            std::pmr::vector<components::expressions::expression_ptr> residual_conjuncts(resource);
+            for (auto& conjunct : on_conjuncts) {
+                bool keyed = false;
+                if (conjunct && conjunct->group() == components::expressions::expression_group::compare) {
+                    auto* cmp = static_cast<components::expressions::compare_expression_t*>(conjunct.get());
+                    const size_t l = hash_operand_side(cmp->left(), left_width);
+                    const size_t r = hash_operand_side(cmp->right(), left_width);
+                    if (cmp->type() == components::expressions::compare_type::eq && l != SIZE_MAX && r != SIZE_MAX &&
+                        l != r) {
+                        if (l == 1) {
+                            std::swap(cmp->left(), cmp->right());
+                        }
+                        if (!one_key_only || key_conjuncts.empty()) {
+                            key_conjuncts.push_back(conjunct);
+                            keyed = true;
+                        }
+                    }
+                }
+                if (!keyed) {
+                    residual_conjuncts.push_back(conjunct);
+                }
+            }
+            assert(!key_conjuncts.empty() && "a hash join always has its equi-key conjunct");
+            // rewrite_hash_joins put the left side's operand first in each key; after a swap the probe
+            // is the logical-right table, so the right operand is the probe key.
             std::pmr::vector<components::expressions::expression_ptr> probe_keys(resource);
             std::pmr::vector<components::expressions::expression_ptr> build_keys(resource);
-            probe_keys.push_back(key_expression(resource, swap_build_side ? right_operand : on->left()));
-            build_keys.push_back(key_expression(resource, swap_build_side ? on->left() : right_operand));
+            probe_keys.reserve(key_conjuncts.size());
+            build_keys.reserve(key_conjuncts.size());
+            for (const auto& key : key_conjuncts) {
+                const auto* on = static_cast<const components::expressions::compare_expression_t*>(key.get());
+                const auto right_operand = on_right_input(resource, on->right(), left_width);
+                probe_keys.push_back(key_expression(resource, swap_build_side ? right_operand : on->left()));
+                build_keys.push_back(key_expression(resource, swap_build_side ? on->left() : right_operand));
+            }
+            auto residual = components::planner::optimizer::rebuild_conjunction(resource, residual_conjuncts);
             components::operators::operator_ptr hash_join =
                 boost::intrusive_ptr(new components::operators::operator_hash_join_t(resource,
                                                                                      log.clone(),
@@ -166,7 +209,15 @@ namespace services::planner::impl {
                                                                                      std::move(probe_keys),
                                                                                      std::move(build_keys),
                                                                                      swap_build_side,
-                                                                                     join_node->single_match()));
+                                                                                     join_node->single_match(),
+                                                                                     std::move(residual)));
+            if (node->children().back()->has_output_types()) {
+                static_cast<components::operators::operator_hash_join_t*>(hash_join.get())
+                    ->set_build_types(std::pmr::vector<components::types::complex_logical_type>{
+                        node->children().back()->output_types().begin(),
+                        node->children().back()->output_types().end(),
+                        resource});
+            }
             // Cross never carries an equi-key.
             switch (join_node->type()) {
                 case join_type::left:
@@ -217,5 +268,4 @@ namespace services::planner::impl {
         join->set_children(std::move(left), std::move(right));
         return join;
     }
-
 } // namespace services::planner::impl

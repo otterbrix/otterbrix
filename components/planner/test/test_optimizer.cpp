@@ -599,7 +599,6 @@ namespace {
         REQUIRE(cast.has_value());
         return *cast;
     }
-
 } // namespace
 
 TEST_CASE("optimizer::cast_of_a_constant_folds_into_a_new_id") {
@@ -1202,7 +1201,7 @@ TEST_CASE("optimizer::promote_cross_join::comma_join_becomes_inner_hash") {
     REQUIRE(scan_b->output_types().size() == 1);
 
     node_ptr out = components::planner::optimizer::promote_cross_joins(&resource, outer);
-    out = components::planner::optimizer::rewrite_hash_joins(&resource, out);
+    out = components::planner::optimizer::rewrite_hash_joins(&resource, out, nullptr);
 
     REQUIRE(out == outer);
     auto* agg = static_cast<node_aggregate_t*>(out.get());
@@ -2417,7 +2416,7 @@ TEST_CASE("optimizer::hash_join::cast_key_operand_is_hashed") {
                                                                 compare_type::eq,
                                                                 cast_key::widened_k(&resource),
                                                                 pruned_key(&resource, "k2", 3)));
-        auto out = components::planner::optimizer::rewrite_hash_joins(&resource, join);
+        auto out = components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
         REQUIRE(out == join);
         CHECK(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
     }
@@ -2431,7 +2430,7 @@ TEST_CASE("optimizer::hash_join::on_is_normalised_left_operand_first") {
                                                             compare_type::eq,
                                                             pruned_key(&resource, "k2", 3),
                                                             cast_key::widened_k(&resource)));
-    components::planner::optimizer::rewrite_hash_joins(&resource, join);
+    components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
     REQUIRE(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
     auto* on = static_cast<compare_expression_t*>(join->expressions()[0].get());
     CHECK(cast_key::key_under_cast(on->left()).path()[0] == 1);
@@ -2447,7 +2446,7 @@ TEST_CASE("optimizer::hash_join::keys_from_one_side_stay_nested") {
                                                             compare_type::eq,
                                                             cast_key::widened_k(&resource),
                                                             pruned_key(&resource, "a", 0)));
-    components::planner::optimizer::rewrite_hash_joins(&resource, join);
+    components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
     CHECK(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::nested);
 }
 
@@ -2498,7 +2497,7 @@ TEST_CASE("optimizer::promote_cross_join::comma_join_on_narrow_key_becomes_inner
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = components::planner::optimizer::promote_cross_joins(&resource, outer);
-    out = components::planner::optimizer::rewrite_hash_joins(&resource, out);
+    out = components::planner::optimizer::rewrite_hash_joins(&resource, out, nullptr);
 
     REQUIRE(out == outer);
     auto* agg = static_cast<node_aggregate_t*>(out.get());
@@ -2773,7 +2772,7 @@ TEST_CASE("optimizer::eager_aggregation::cast_join_key_is_pushed") {
     join->append_child(b);
     const param_storage cast_k{cast_key::widened(r, eag::col(r, "k", 2))};
     join->append_expression(make_compare_expression(r, compare_type::eq, cast_k, param_storage{eag::col(r, "k", 3)}));
-    components::planner::optimizer::rewrite_hash_joins(r, join);
+    components::planner::optimizer::rewrite_hash_joins(r, join, nullptr);
     REQUIRE(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
 
     auto aexpr = make_aggregate_expression(r, "min", key(r, "m"), eag::col(r, "x", 1));
@@ -2989,4 +2988,120 @@ TEST_CASE("optimizer::fold_constants::update_values") {
     REQUIRE(choice_params.size() == 2);
     REQUIRE(condition_type(choice_params[0]) == compare_type::all_true);
     REQUIRE(as_parameter(choice_params[1]) == fallback);
+}
+
+TEST_CASE("optimizer::hash_join::composite_bare_keys_are_hashed_computed_stays_nested") {
+    auto resource = core::pmr::otterbrix_resource();
+    for (auto type : {join_type::inner, join_type::left}) {
+        auto bare_both = make_compare_union_expression(&resource, compare_type::union_and);
+        bare_both->append_child(make_compare_expression(&resource,
+                                                        compare_type::eq,
+                                                        pruned_key(&resource, "a", 0),
+                                                        pruned_key(&resource, "b", 2)));
+        bare_both->append_child(make_compare_expression(&resource,
+                                                        compare_type::eq,
+                                                        pruned_key(&resource, "k", 1),
+                                                        pruned_key(&resource, "k2", 3)));
+        auto join = cast_key::join_over(&resource, type, bare_both);
+        components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
+        CHECK(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
+
+        auto with_computed = make_compare_union_expression(&resource, compare_type::union_and);
+        with_computed->append_child(make_compare_expression(&resource,
+                                                            compare_type::eq,
+                                                            pruned_key(&resource, "a", 0),
+                                                            pruned_key(&resource, "b", 2)));
+        with_computed->append_child(make_compare_expression(&resource,
+                                                            compare_type::eq,
+                                                            cast_key::widened_k(&resource),
+                                                            pruned_key(&resource, "k2", 3)));
+        auto computed_join = cast_key::join_over(&resource, type, with_computed);
+        components::planner::optimizer::rewrite_hash_joins(&resource, computed_join, nullptr);
+        CHECK(static_cast<node_join_t*>(computed_join.get())->algo() == node_join_t::join_algo::nested);
+    }
+}
+
+TEST_CASE("optimizer::hash_join::semi_anti_with_safe_residual_is_hashed_expression_stays_nested") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto params = make_parameter_node(&resource);
+    const auto one = bigint_literal(params.get(), 1);
+    for (auto type : {join_type::semi, join_type::anti}) {
+        auto safe_on = make_compare_union_expression(&resource, compare_type::union_and);
+        safe_on->append_child(make_compare_expression(&resource,
+                                                      compare_type::eq,
+                                                      pruned_key(&resource, "k", 1),
+                                                      pruned_key(&resource, "k2", 3)));
+        safe_on->append_child(make_compare_expression(&resource,
+                                                      compare_type::ne,
+                                                      pruned_key(&resource, "a", 0),
+                                                      pruned_key(&resource, "b", 2)));
+        auto join = cast_key::join_over(&resource, type, safe_on);
+        components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
+        CHECK(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
+
+        auto sum = make_scalar_expression(&resource, scalar_type::add, key(&resource, "sum"));
+        sum->set_result_type(components::types::complex_logical_type(components::types::logical_type::BIGINT));
+        sum->append_param(pruned_key(&resource, "a", 0));
+        sum->append_param(one);
+        auto expr_on = make_compare_union_expression(&resource, compare_type::union_and);
+        expr_on->append_child(make_compare_expression(&resource,
+                                                      compare_type::eq,
+                                                      pruned_key(&resource, "k", 1),
+                                                      pruned_key(&resource, "k2", 3)));
+        expr_on->append_child(
+            make_compare_expression(&resource, compare_type::ne, expression_ptr(sum), pruned_key(&resource, "b", 2)));
+        auto expr_join = cast_key::join_over(&resource, type, expr_on);
+        components::planner::optimizer::rewrite_hash_joins(&resource, expr_join, nullptr);
+        CHECK(static_cast<node_join_t*>(expr_join.get())->algo() == node_join_t::join_algo::nested);
+    }
+}
+
+TEST_CASE("optimizer::promote_cross_join::common_equality_factored_from_or") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto params = make_parameter_node(&resource);
+    const auto lit1 = bigint_literal(params.get(), 1);
+    const auto lit2 = bigint_literal(params.get(), 2);
+
+    auto make_cross_plan = [&](const expression_ptr& filter) {
+        auto cross = cast_key::join_over(&resource,
+                                         join_type::cross,
+                                         make_compare_expression(&resource, compare_type::all_true));
+        auto root = make_node_aggregate(&resource, qualified_name_t{});
+        root->append_child(cross);
+        root->append_child(make_node_match(&resource, qualified_name_t{}, filter));
+        return root;
+    };
+
+    // (a = b AND k = 1) OR (a = b AND k2 = 2) -> promotes cross join to inner on (a = b).
+    auto b1 = make_compare_union_expression(&resource, compare_type::union_and);
+    b1->append_child(make_compare_expression(&resource,
+                                             compare_type::eq,
+                                             pruned_key(&resource, "a", 0),
+                                             pruned_key(&resource, "b", 2)));
+    b1->append_child(make_compare_expression(&resource, compare_type::eq, pruned_key(&resource, "k", 1), lit1));
+
+    auto b2 = make_compare_union_expression(&resource, compare_type::union_and);
+    b2->append_child(make_compare_expression(&resource,
+                                             compare_type::eq,
+                                             pruned_key(&resource, "a", 0),
+                                             pruned_key(&resource, "b", 2)));
+    b2->append_child(make_compare_expression(&resource, compare_type::eq, pruned_key(&resource, "k2", 3), lit2));
+
+    auto shared_or = make_compare_union_expression(&resource, compare_type::union_or);
+    shared_or->append_child(b1);
+    shared_or->append_child(b2);
+
+    auto promoted = components::planner::optimizer::promote_cross_joins(&resource, make_cross_plan(shared_or));
+    auto* join = static_cast<node_join_t*>(promoted->children().front().get());
+    CHECK(join->type() == join_type::inner);
+
+    // Branch without the shared equality keeps the cross join.
+    auto unshared_or = make_compare_union_expression(&resource, compare_type::union_or);
+    unshared_or->append_child(b1);
+    unshared_or->append_child(
+        make_compare_expression(&resource, compare_type::eq, pruned_key(&resource, "k2", 3), lit2));
+
+    auto kept = components::planner::optimizer::promote_cross_joins(&resource, make_cross_plan(unshared_or));
+    auto* still_cross = static_cast<node_join_t*>(kept->children().front().get());
+    CHECK(still_cross->type() == join_type::cross);
 }

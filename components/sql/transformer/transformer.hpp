@@ -151,7 +151,8 @@ namespace components::sql::transform {
                                                                         RangeVar* name,
                                                                         bool materialized,
                                                                         bool replace,
-                                                                        logical_plan::execution_plan_t* plan);
+                                                                        logical_plan::execution_plan_t* plan,
+                                                                        std::vector<std::string> column_names = {});
         // REFRESH MATERIALIZED VIEW [CONCURRENTLY] mv [WITH NO DATA].
         // Wrapped with catalog_resolve_table(mv) so Pass 1 stamps view_sql from
         // pg_rewrite.ev_action (already supported for relkind='m' by Phase A.A2).

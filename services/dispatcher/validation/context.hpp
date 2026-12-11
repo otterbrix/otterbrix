@@ -11,13 +11,18 @@
 #include <memory_resource>
 
 namespace services::dispatcher::validation {
-
     // Plain SELECT transforms literals into TEXT,
     // but if is included in INSERT, it has to stay untyped
     enum class untyped_literals : uint8_t
     {
         become_text,
         stay_untyped,
+    };
+
+    // Enclosing scope of a LATERAL body; `hit` records whether any name resolved to the outer level.
+    struct outer_scope_t {
+        const named_schema* schema;
+        bool hit{false};
     };
 
     struct validation_context_t {
@@ -33,6 +38,7 @@ namespace services::dispatcher::validation {
         parameter_types_t* parameter_types = nullptr;
         // When set, the RETURNING columns of the statement's INSERT / UPDATE / DELETE.
         named_schema* returning = nullptr;
+        // Consulted only on an inner miss while validating a LATERAL body.
+        outer_scope_t* outer_scope = nullptr;
     };
-
 } // namespace services::dispatcher::validation

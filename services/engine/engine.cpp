@@ -365,12 +365,14 @@ namespace services::engine {
             return core::error_t::no_error();
         }
 
-        core::error_t bootstrap_indexes(engine_parts_t& parts, const services::bootstrap_token_t& token) {
+        core::error_t bootstrap_indexes(engine_parts_t& parts,
+                                        const services::bootstrap_token_t& token,
+                                        const services::disk::pg_class_view_t& classes) {
             OTB_ZONE_N("engine::bootstrap_indexes");
             auto& log = parts.log;
             services::disk::manager_disk_t::bootstrap_t disk{*parts.disk, token};
             services::index::manager_index_t::bootstrap_t index{*parts.index, token};
-            auto live_tables = disk.scan_live_table_oids_sync();
+            const auto live_tables = classes.live_user_tables();
             {
                 OTB_ZONE_N("engine::bootstrap_indexes/engines");
                 for (auto oid : live_tables) {
@@ -443,77 +445,43 @@ namespace services::engine {
                 ++indexes_wired;
             }
 
-            auto dropped = disk.scan_dropped_oids_sync();
-            for (const auto& row : dropped) {
-                index.bootstrap_dropped_sync(row.oid, row.delete_id);
-            }
-
             // No index is rebuilt here: repair needs a mailbox round trip the schedulers aren't running for yet.
             trace(log,
                   "engine::bootstrap_indexes: {} engines, {} indexes wired "
                   "({} skipped: unfinished build; {} skipped: unopenable storage; {} skipped: rebuild owed after a "
-                  "compaction), {} dropped tombstones restored",
+                  "compaction)",
                   live_tables.size(),
                   indexes_wired,
                   indexes_skipped_unfinished,
                   indexes_skipped_unopenable,
-                  indexes_skipped_unrebuilt,
-                  dropped.size());
+                  indexes_skipped_unrebuilt);
             return core::error_t::no_error();
         }
 
-        // System-table replay, before the pools run: storage loaded and created through the bootstrap view.
+        // System-table replay, before the pools run. bootstrap_system_tables_sync loaded or created every system table,
+        // so a record whose table has no storage names none of them.
         class bootstrap_replay_source_t final : public services::disk::replay_storage_source_t {
         public:
             bootstrap_replay_source_t(std::pmr::memory_resource* resource,
                                       services::disk::manager_disk_t::bootstrap_t& disk,
-                                      components::catalog::oid_t table_oid,
-                                      components::catalog::oid_t ns_oid)
+                                      components::catalog::oid_t table_oid)
                 : resource_(resource)
                 , disk_(disk)
-                , table_oid_(table_oid)
-                , ns_oid_(ns_oid) {}
+                , table_oid_(table_oid) {}
 
             services::disk::collection_storage_entry_t* entry() override { return disk_.entry(table_oid_); }
 
-            core::error_t load() override { return disk_.load_storage_for_wal_replay_sync(table_oid_, ns_oid_); }
-
-            core::error_t create(std::vector<components::table::column_definition_t> columns) override {
-                const auto oid_text = std::to_string(static_cast<unsigned>(table_oid_));
-                if (ns_oid_ == components::catalog::INVALID_OID) {
-                    return core::error_t(core::error_code_t::data_corruption,
-                                         std::pmr::string{"table oid " + oid_text +
-                                                              " has no pg_class.relnamespace; its .otbx cannot be "
-                                                              "placed and is not guessed",
-                                                          resource_});
-                }
-                auto otbx = disk_.path_db() / std::to_string(static_cast<unsigned>(ns_oid_)) / oid_text / "table.otbx";
-                std::error_code dir_ec;
-                std::filesystem::create_directories(otbx.parent_path(), dir_ec);
-                if (dir_ec) {
-                    return core::error_t(core::error_code_t::io_error,
-                                         std::pmr::string{"table oid " + oid_text +
-                                                              " has no directory for its .otbx (" + dir_ec.message() +
-                                                              ")",
-                                                          resource_});
-                }
-                // An unreadable relkind is refused, never defaulted to 'r'.
-                auto relkind = disk_.relkind_for_oid_sync(table_oid_);
-                if (relkind.has_error()) {
-                    return core::error_on(resource_, relkind.error());
-                }
-                return disk_.create_storage_disk_sync(table_oid_,
-                                                      ns_oid_,
-                                                      std::move(columns),
-                                                      otbx,
-                                                      relkind.value() == components::catalog::relkind::computed);
+            core::error_t create(std::vector<components::table::column_definition_t>) override {
+                return core::error_t(core::error_code_t::data_corruption,
+                                     std::pmr::string{"oid " + std::to_string(static_cast<unsigned>(table_oid_)) +
+                                                          " is below the first user oid but is no system table",
+                                                      resource_});
             }
 
         private:
             std::pmr::memory_resource* resource_;
             services::disk::manager_disk_t::bootstrap_t& disk_;
             components::catalog::oid_t table_oid_;
-            components::catalog::oid_t ns_oid_;
         };
 
         core::result_wrapper_t<services::dispatcher::dispatcher_seed_t>
@@ -526,11 +494,13 @@ namespace services::engine {
             auto& log = parts.log;
             services::dispatcher::dispatcher_seed_t seed;
             RETURN_IF_ERROR(disk.bootstrap_system_tables_sync());
-            RETURN_IF_ERROR(disk.load_user_table_storages_sync());
+            // pg_class as its file holds it: system-table replay below changes it.
+            VALUE_OR_RETURN(auto stored_classes, disk.read_pg_class_sync());
+            RETURN_IF_ERROR(disk.load_user_table_storages_sync(stored_classes));
             // A .otbx can be lost after crash even though its pg_class row survived (its directory entry
             // isn't fsynced); unrehydrated, a reopened CREATE TABLE IF NOT EXISTS finds the table
             // "exists" and every INSERT silently no-ops.
-            auto rehydrated = disk.rehydrate_missing_user_storages_sync();
+            auto rehydrated = disk.rehydrate_missing_user_storages_sync(stored_classes);
             if (rehydrated.has_error()) {
                 error(log,
                       "engine::bootstrap: the rehydrate walk did not run, so no catalog/storage divergence was "
@@ -545,21 +515,14 @@ namespace services::engine {
             disk.set_manager_wal_sync(parts.wal->address());
 
             // System-table records mutate the catalog user-table restore depends on.
+            std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_header_t*>> user_by_oid;
             if (!parts.wal_journal.records().empty()) {
                 OTB_ZONE_N("engine::replay_wal");
                 std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_header_t*>>
                     system_by_oid;
-                std::unordered_map<components::catalog::oid_t, std::vector<services::wal::record_header_t*>>
-                    user_by_oid;
-                std::unordered_map<components::catalog::oid_t, components::catalog::oid_t> ns_cache;
-                auto ns_for = [&](components::catalog::oid_t oid) {
-                    auto [it, inserted] = ns_cache.try_emplace(oid);
-                    if (inserted) {
-                        it->second = oid < components::catalog::FIRST_USER_OID
-                                         ? services::disk::manager_disk_t::system_dir_oid()
-                                         : disk.relnamespace_for_oid_sync(oid);
-                    }
-                    return it->second;
+                auto ns_for = [&stored_classes](components::catalog::oid_t oid) {
+                    return oid < components::catalog::FIRST_USER_OID ? services::disk::manager_disk_t::system_dir_oid()
+                                                                     : stored_classes.namespace_of(oid);
                 };
                 // An unreadable checkpoint floor is not treated as 0, or records would re-apply checkpointed rows:
                 // it answers nullopt, logged once and cached.
@@ -611,15 +574,14 @@ namespace services::engine {
                     }
                 }
 
-                // Legal only pre-scheduler-start: storage creation mutates the agents' storages with no lock.
+                // Legal only pre-scheduler-start: replay mutates the agents' storages with no lock.
                 auto replay_system_table = [&disk, &log, &journal = parts.wal_journal, resource = parts.resource](
                                                components::catalog::oid_t table_oid,
-                                               components::catalog::oid_t ns_oid,
                                                std::vector<services::wal::record_header_t*>& headers) -> core::error_t {
                     OTB_ZONE_N("engine::replay_wal/table");
                     OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
                     OTB_ZONE_VALUE(headers.size());
-                    bootstrap_replay_source_t source{resource, disk, table_oid, ns_oid};
+                    bootstrap_replay_source_t source{resource, disk, table_oid};
                     services::disk::table_replay_t replay{resource, log, table_oid, source};
                     for (auto* header : headers) {
                         VALUE_OR_RETURN(auto loaded, journal.load(*header));
@@ -640,70 +602,70 @@ namespace services::engine {
                 {
                     OTB_ZONE_N("engine::replay_wal/system_tables");
                     for (auto& [oid, records] : system_by_oid) {
-                        RETURN_IF_ERROR(replay_system_table(oid, ns_for(oid), records));
+                        RETURN_IF_ERROR(replay_system_table(oid, records));
                     }
-                }
-
-                // Dropped buckets: a surviving INSERT would resurrect a phantom storage at a recycled oid.
-                auto alive_user_oids = disk.alive_user_oids_sync();
-                for (auto it = user_by_oid.begin(); it != user_by_oid.end();) {
-                    if (alive_user_oids.count(it->first) == 0) {
-                        trace(log,
-                              "engine::replay: skipping {} WAL records for dropped user oid {}",
-                              it->second.size(),
-                              static_cast<unsigned>(it->first));
-                        it = user_by_oid.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-
-                // Each user table is replayed once the pools run, on the agent that owns it (open_engine).
-                recoveries->reserve(user_by_oid.size());
-                for (const auto& [oid, headers] : user_by_oid) {
-                    services::disk::table_recovery_t job;
-                    job.facts.table_oid = oid;
-                    job.records.reserve(headers.size());
-                    for (const auto* header : headers) {
-                        // Assigned, not copied: a copy-constructed header would allocate from the default resource.
-                        job.records.emplace_back(parts.resource);
-                        job.records.back() = *header;
-                    }
-                    job.segments = parts.wal_journal.segments();
-                    recoveries->push_back(std::move(job));
                 }
 
                 uint64_t physical_count = 0;
                 for (auto& [oid, records] : system_by_oid) physical_count += records.size();
                 if (physical_count > 0) {
                     trace(log,
-                          "engine::replay: replayed {} physical WAL records across {} system tables; {} user tables "
-                          "are replayed once the pools run",
+                          "engine::replay: replayed {} physical WAL records across {} system tables",
                           physical_count,
-                          system_by_oid.size(),
-                          recoveries->size());
+                          system_by_oid.size());
+                }
+            }
+
+            // The catalog final: every step from here reads pg_class from this.
+            VALUE_OR_RETURN(auto classes, disk.read_pg_class_sync());
+
+            // Dropped buckets: a surviving INSERT would resurrect a phantom storage at a recycled oid.
+            for (auto it = user_by_oid.begin(); it != user_by_oid.end();) {
+                if (!classes.alive(it->first)) {
+                    trace(log,
+                          "engine::replay: skipping {} WAL records for dropped user oid {}",
+                          it->second.size(),
+                          static_cast<unsigned>(it->first));
+                    it = user_by_oid.erase(it);
+                } else {
+                    ++it;
                 }
             }
 
             // Its second walk: a never-checkpointed file the catalog did not know before system-table replay.
-            RETURN_IF_ERROR(disk.load_user_table_storages_sync());
+            RETURN_IF_ERROR(disk.load_user_table_storages_sync(classes));
 
-            // Read with the catalog final, and before the pools run: a recovery reads none of it itself.
+            // Each user table is replayed once the pools run, on the agent that owns it (open_engine); what it needs
+            // of the catalog is read here, before the pools run: a recovery reads none of it itself.
             std::vector<components::catalog::oid_t> recovering_oids;
-            recovering_oids.reserve(recoveries->size());
-            for (const auto& job : *recoveries) {
-                recovering_oids.push_back(job.facts.table_oid);
+            recovering_oids.reserve(user_by_oid.size());
+            for (const auto& table : user_by_oid) {
+                recovering_oids.push_back(table.first);
             }
-            auto facts = disk.table_recovery_facts_sync(recovering_oids);
-            for (std::size_t job = 0; job < recoveries->size(); ++job) {
-                (*recoveries)[job].facts = std::move(facts[job]);
+            auto facts = disk.table_recovery_facts_sync(classes, recovering_oids);
+            recoveries->reserve(user_by_oid.size());
+            for (std::size_t position = 0; position < recovering_oids.size(); ++position) {
+                const auto& headers = user_by_oid.at(recovering_oids[position]);
+                services::disk::table_recovery_t job;
+                job.facts = std::move(facts[position]);
+                job.records.reserve(headers.size());
+                for (const auto* header : headers) {
+                    // Assigned, not copied: a copy-constructed header would allocate from the default resource.
+                    job.records.emplace_back(parts.resource);
+                    job.records.back() = *header;
+                }
+                job.segments = parts.wal_journal.segments();
+                recoveries->push_back(std::move(job));
+            }
+            if (!recoveries->empty()) {
+                trace(log, "engine::replay: {} user tables are replayed once the pools run", recoveries->size());
             }
 
             // Re-derives a column drop a crash discarded; must run before bootstrap_indexes opens
             // index stores against this schema. A recovering table is reconciled by its recovery.
             const std::unordered_set<components::catalog::oid_t> recovering(recovering_oids.begin(),
                                                                             recovering_oids.end());
-            RETURN_IF_ERROR(disk.reconcile_storage_with_catalog_sync(recovering));
+            RETURN_IF_ERROR(disk.reconcile_storage_with_catalog_sync(classes, recovering));
 
             RETURN_IF_ERROR(disk.restore_oid_generator_sync());
 
@@ -727,25 +689,36 @@ namespace services::engine {
                 seed.txn_id_high_water = seed.txn_id_reserved_until - 1;
             }
 
-            // Recovers pg_class rows tombstoned by a pre-crash DROP TABLE that never removed the .otbx.
-            auto dropped_oids = disk.scan_dropped_oids_sync();
-            if (!dropped_oids.empty()) {
-                const auto db_root = disk.path_db();
-                for (const auto& row : dropped_oids) {
-                    auto base = db_root / std::to_string(static_cast<unsigned>(row.namespace_oid)) /
-                                std::to_string(static_cast<unsigned>(row.oid));
-                    disk.register_dropped_storage_sync(row.oid, row.delete_id, base / "table.otbx");
-                    index.mark_table_dropped_sync(row.oid, row.delete_id);
+            // Recovers pg_class rows tombstoned by a pre-crash DROP TABLE that never removed the .otbx. The drop's
+            // commit id is not kept, so each is stamped with 1, below every horizon.
+            constexpr std::uint64_t dropped_before_restart = 1;
+            std::size_t dropped_count = 0;
+            for (const auto& [oid, row] : classes.rows) {
+                if (oid < components::catalog::FIRST_USER_OID || row.alive) {
+                    continue;
                 }
+                if (row.namespace_oid == components::catalog::INVALID_OID) {
+                    error(log,
+                          "engine::bootstrap: tombstoned pg_class row oid={} carries no relnamespace; cannot locate "
+                          "its .otbx and refusing to guess",
+                          static_cast<unsigned>(oid));
+                    continue;
+                }
+                disk.register_dropped_storage_sync(
+                    oid,
+                    dropped_before_restart,
+                    services::disk::table_otbx_path(disk.path_db(), row.namespace_oid, oid));
+                index.mark_table_dropped_sync(oid, dropped_before_restart);
+                ++dropped_count;
+            }
+            if (dropped_count > 0) {
                 // on_horizon_advanced can't be called inline (not yet running); arm flags for the first commit.
                 seed.disk_has_dropped = true;
                 seed.index_has_dropped = true;
-                trace(log,
-                      "engine::bootstrap: rebuilt {} dropped storage/index entries from pg_class",
-                      dropped_oids.size());
+                trace(log, "engine::bootstrap: rebuilt {} dropped storage/index entries from pg_class", dropped_count);
             }
 
-            RETURN_IF_ERROR(bootstrap_indexes(parts, token));
+            RETURN_IF_ERROR(bootstrap_indexes(parts, token, classes));
             return seed;
         }
 

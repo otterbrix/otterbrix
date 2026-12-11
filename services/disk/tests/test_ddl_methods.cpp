@@ -1154,13 +1154,12 @@ TEST_CASE("services::disk::ddl::replay_mutations_refuse_when_the_owner_has_no_st
     auto ns_oid = test_create_namespace(fx, "nsreplay");
     std::vector<components::table::column_definition_t> cols;
     cols.emplace_back("id", components::types::complex_logical_type{components::types::logical_type::BIGINT});
-    auto table_oid = test_create_table(fx, ns_oid, "replayed", cols);
+    auto table_oid = test_create_table(fx, ns_oid, "replayed", cols, catalog::relkind::regular, &cols);
     REQUIRE(table_oid >= FIRST_USER_OID);
     const auto otbx = std::filesystem::path(ddl_dir()) / std::to_string(static_cast<unsigned>(ns_oid)) /
                       std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx";
     std::filesystem::create_directories(otbx.parent_path());
-    REQUIRE_FALSE(
-        fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+    REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
     REQUIRE(fx.boot.has_storage(table_oid));
     CHECK(services::disk::apply_journalled_add_columns(&fx.resource,
                                                        fx.boot.entry(table_oid),

@@ -113,8 +113,6 @@ namespace services::disk {
 
         // The startup load passes opened every file but a never-checkpointed one the catalog holds no columns for;
         // all its committed rows are in the WAL, so the record creates its storage, as when no file was written.
-        core::error_t load() override { return core::error_t::no_error(); }
-
         core::error_t create(std::vector<components::table::column_definition_t> columns) override {
             const auto oid_text = std::to_string(static_cast<unsigned>(facts.table_oid));
             if (facts.namespace_oid == components::catalog::INVALID_OID) {
@@ -122,13 +120,6 @@ namespace services::disk {
                                      std::pmr::string{"table oid " + oid_text +
                                                           " has no pg_class.relnamespace; its .otbx cannot be "
                                                           "placed and is not guessed",
-                                                      agent.resource()});
-            }
-            if (!facts.relkind_refusal.empty()) {
-                return core::error_t(core::error_code_t::data_corruption,
-                                     std::pmr::string{"table oid " + oid_text + " has no readable relkind (" +
-                                                          facts.relkind_refusal +
-                                                          "); a storage whose kind is a guess is not created",
                                                       agent.resource()});
             }
             std::error_code dir_ec;

@@ -7,7 +7,6 @@
 
 #include <filesystem>
 #include <memory>
-#include <string>
 #include <vector>
 
 namespace services::disk {
@@ -20,10 +19,8 @@ namespace services::disk {
         components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
         // Where the table's file is, or is created when it was never written.
         std::filesystem::path otbx_path;
-        // pg_class.relkind; '\0' when it could not be read, and relkind_refusal says why: a storage whose kind would
-        // be a guess is not created.
+        // pg_class.relkind; '\0' when pg_class holds no row for the table.
         char relkind{'\0'};
-        std::string relkind_refusal;
         // The live and dropped columns pg_attribute holds, in position order: the storage is reconciled with them.
         std::vector<components::table::column_definition_t> catalog_columns;
     };

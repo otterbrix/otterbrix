@@ -51,18 +51,6 @@ namespace services::disk {
         if (source_.entry() != nullptr) {
             return storage_state_t::existed;
         }
-        // A failed load isn't an absent file: don't create a storage over committed rows.
-        if (auto load_err = source_.load(); load_err.contains_error()) {
-            error(log_,
-                  "replay: table oid={} has a file that did not load ({}) — records for this table are NOT "
-                  "replayed, and no storage is created over it",
-                  static_cast<unsigned>(table_oid_),
-                  load_err.what);
-            return storage_state_t::refused;
-        }
-        if (source_.entry() != nullptr) {
-            return storage_state_t::existed;
-        }
         auto types = record.physical_data.front().types();
         std::vector<components::table::column_definition_t> columns;
         columns.reserve(types.size());
@@ -79,16 +67,6 @@ namespace services::disk {
             return storage_state_t::refused;
         }
         return storage_state_t::created;
-    }
-
-    // No row chunk to create a storage from: a still-missing storage is logged by the change that needs it.
-    void table_replay_t::load_if_missing() {
-        if (source_.entry() != nullptr) {
-            return;
-        }
-        if (auto load_err = source_.load(); load_err.contains_error()) {
-            error(log_, "replay: {}", load_err.what);
-        }
     }
 
     void table_replay_t::apply_insert(wal::record_t& record) {
@@ -147,8 +125,8 @@ namespace services::disk {
         }
     }
 
+    // No row chunk to create a storage from: apply_journalled_delete refuses a missing one.
     void table_replay_t::apply_delete(wal::record_t& record) {
-        load_if_missing();
         flush_delete_commit(record.transaction_id, record.commit_id);
         if (auto del_err = apply_journalled_delete(resource_,
                                                    source_.entry(),
@@ -169,7 +147,6 @@ namespace services::disk {
         if (record.physical_data.empty()) {
             return;
         }
-        load_if_missing();
         // A torn record can name fewer ids than rows; truncate rather than misread.
         std::size_t id_base = 0;
         for (auto& chunk : record.physical_data) {

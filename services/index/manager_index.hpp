@@ -309,8 +309,6 @@ namespace services::index {
                                                          components::index::keys_base_storage_t keys,
                                                          std::pmr::set<std::uint64_t> commit_ids);
 
-        void bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id);
-
         // An index named here holds pre-compact row ids and must not be wired.
         [[nodiscard]] std::pmr::vector<pending_index_rebuild_t> pending_index_rebuilds_sync() const;
 
@@ -462,9 +460,6 @@ namespace services::index {
                                                          components::index::keys_base_storage_t keys,
                                                          std::pmr::set<std::uint64_t> commit_ids) {
             return manager_.bootstrap_index_sync(table_oid, index_oid, type, std::move(keys), std::move(commit_ids));
-        }
-        void bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id) {
-            manager_.bootstrap_dropped_sync(oid, delete_id);
         }
         [[nodiscard]] std::pmr::vector<pending_index_rebuild_t> pending_index_rebuilds_sync() const {
             return manager_.pending_index_rebuilds_sync();

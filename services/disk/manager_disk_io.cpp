@@ -284,9 +284,43 @@ namespace services::disk {
         }
     }
 
+    std::filesystem::path table_otbx_path(const std::filesystem::path& root,
+                                          components::catalog::oid_t namespace_oid,
+                                          components::catalog::oid_t table_oid) {
+        return root / std::to_string(static_cast<unsigned>(namespace_oid)) /
+               std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx";
+    }
+
+    core::result_wrapper_t<wal::id_t> read_checkpoint_sidecar(const std::filesystem::path& otbx_path,
+                                                              std::pmr::memory_resource* resource) {
+        auto sidecar = otbx_path;
+        sidecar += ".wal_id";
+        std::error_code exists_ec;
+        const bool present = std::filesystem::exists(sidecar, exists_ec);
+        if (exists_ec) {
+            return core::error_t(
+                core::error_code_t::io_error,
+                std::pmr::string{"cannot stat the checkpoint sidecar " + sidecar.string() + ": " + exists_ec.message(),
+                                 resource});
+        }
+        if (!present) {
+            return wal::id_t{0};
+        }
+        std::ifstream f(sidecar, std::ios::binary);
+        uint64_t v = 0;
+        if (f && f.read(reinterpret_cast<char*>(&v), sizeof(v)) &&
+            f.gcount() == static_cast<std::streamsize>(sizeof(v))) {
+            return wal::id_t{v};
+        }
+        return core::error_t(core::error_code_t::data_corruption,
+                             std::pmr::string{"the checkpoint sidecar " + sidecar.string() +
+                                                  " exists but does not hold a wal id, so the table's checkpoint "
+                                                  "floor is unknown — it is NOT never-checkpointed",
+                                              resource});
+    }
+
     core::error_t manager_disk_t::create_storage_disk_sync(const bootstrap_t& boot,
                                                            components::catalog::oid_t table_oid,
-                                                           components::catalog::oid_t /*database_oid*/,
                                                            std::vector<components::table::column_definition_t> columns,
                                                            const std::filesystem::path& otbx_path,
                                                            bool is_computed) {
@@ -301,25 +335,6 @@ namespace services::disk {
                                  std::pmr::string{"create_storage_disk_sync: no disk agents to own oid " +
                                                       std::to_string(static_cast<unsigned>(table_oid)),
                                                   resource()});
-        }
-
-        {
-            bool needs_identity = false;
-            for (const auto& col : columns) {
-                if (col.attoid() == components::catalog::INVALID_OID) {
-                    needs_identity = true;
-                    break;
-                }
-            }
-            if (needs_identity) {
-                std::unordered_set<components::catalog::oid_t> wanted;
-                wanted.insert(table_oid);
-                auto cols_by_relid = collect_catalog_columns_sync(boot, wanted);
-                auto found = cols_by_relid.find(table_oid);
-                if (found != cols_by_relid.end()) {
-                    adopt_catalog_identities(columns, found->second);
-                }
-            }
         }
         const std::size_t pool_idx_c = pool_idx_for_oid(table_oid, agents_.size());
         trace(log_,
@@ -351,9 +366,9 @@ namespace services::disk {
     core::error_t
     manager_disk_t::load_storage_disk_sync(const bootstrap_t& boot,
                                            components::catalog::oid_t table_oid,
-                                           components::catalog::oid_t /*database_oid*/,
                                            const std::filesystem::path& otbx_path,
-                                           std::vector<components::table::column_definition_t> catalog_columns) {
+                                           std::vector<components::table::column_definition_t> catalog_columns,
+                                           bool is_computed) {
         OTB_ZONE_N("manager_disk::load_storage_disk_sync");
         OTB_ZONE_VALUE(static_cast<unsigned>(table_oid));
         trace(log_,
@@ -369,72 +384,9 @@ namespace services::disk {
               pool_idx,
               otbx_path.string());
 
-        // Pre-read before the SFBM exists; absent and unreadable must answer differently.
-        auto read_sidecar_wal_id = [&](const std::filesystem::path& base) -> core::result_wrapper_t<wal::id_t> {
-            auto sidecar = base;
-            sidecar += ".wal_id";
-            std::error_code exists_ec;
-            const bool present = std::filesystem::exists(sidecar, exists_ec);
-            if (exists_ec) {
-                return core::error_t(core::error_code_t::io_error,
-                                     std::pmr::string{"load_storage_disk_sync: cannot stat the checkpoint sidecar " +
-                                                          sidecar.string() + ": " + exists_ec.message(),
-                                                      resource()});
-            }
-            if (!present) {
-                return wal::id_t{0};
-            }
-            std::ifstream f(sidecar, std::ios::binary);
-            uint64_t v = 0;
-            if (f && f.read(reinterpret_cast<char*>(&v), sizeof(v)) &&
-                f.gcount() == static_cast<std::streamsize>(sizeof(v))) {
-                return wal::id_t{v};
-            }
-            return core::error_t(
-                core::error_code_t::data_corruption,
-                std::pmr::string{"load_storage_disk_sync: the checkpoint sidecar " + sidecar.string() +
-                                     " exists but does not hold a wal id, so this table's checkpoint floor is "
-                                     "unknown — it is NOT never-checkpointed. The table opens with the floor marked "
-                                     "unreadable and its WAL records are not replayed; both files are left "
-                                     "byte-identical, and the next committed checkpoint rewrites the sidecar.",
-                                 resource()});
-        };
-
-        // Resolved before any open: system tables pass the builtin schema; user tables' columns come from pg_attribute.
-        bool is_computed = false;
-        if (catalog_columns.empty() && table_oid >= components::catalog::FIRST_USER_OID) {
-            std::unordered_set<components::catalog::oid_t> wanted{table_oid};
-            auto resolved = collect_catalog_columns_sync(boot, wanted);
-            if (auto it = resolved.find(table_oid); it != resolved.end()) {
-                catalog_columns = std::move(it->second);
-            }
-            // Computed (relkind='g') tables have a legitimately empty schema; resolving relkind opens a young one
-            // schema-less.
-            if (catalog_columns.empty()) {
-                // Assuming "regular" on a failed relkind read would silently drop a checkpointed table's dynamic-schema
-                // semantics.
-                auto relkind_r = relkind_for_oid_sync(boot, table_oid);
-                if (relkind_r.has_error()) {
-                    error(log_,
-                          "manager_disk_t::load_storage_disk_sync: could not read the relkind of oid {}: {}",
-                          static_cast<unsigned>(table_oid),
-                          relkind_r.error().what.c_str());
-                    return core::error_t(
-                        core::error_code_t::data_corruption,
-                        std::pmr::string{"load_storage_disk_sync: the relkind of oid " +
-                                             std::to_string(static_cast<unsigned>(table_oid)) +
-                                             " could not be read, so " + otbx_path.string() +
-                                             " cannot be opened without guessing whether it is a document table; "
-                                             "refusing. Nothing was modified: " +
-                                             relkind_r.error().what.c_str(),
-                                         resource()});
-                }
-                is_computed = relkind_r.value() == components::catalog::relkind::computed;
-            }
-        }
-
-        // The agent seeds its checkpoint floor from this; an unreadable one only flags the entry, not the open.
-        auto sidecar_r = read_sidecar_wal_id(otbx_path);
+        // The agent seeds its checkpoint floor from this; an unreadable one only flags the entry, not the open: its WAL
+        // records are not replayed, both files stay byte-identical, and the next checkpoint rewrites the sidecar.
+        auto sidecar_r = read_checkpoint_sidecar(otbx_path, resource());
         const bool sidecar_readable = !sidecar_r.has_error();
         if (!sidecar_readable) {
             error(log_,
@@ -591,64 +543,7 @@ namespace services::disk {
                                                       "no sidecar existing",
                                                   resource()});
         }
-        auto sidecar = config_.path / std::to_string(static_cast<unsigned>(database_oid)) /
-                       std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx.wal_id";
-        std::error_code exists_ec;
-        const bool present = std::filesystem::exists(sidecar, exists_ec);
-        if (exists_ec) {
-            return core::error_t(core::error_code_t::io_error,
-                                 std::pmr::string{"peek_checkpoint_wal_id_from_disk: cannot stat " + sidecar.string() +
-                                                      ": " + exists_ec.message(),
-                                                  resource()});
-        }
-        if (!present) {
-            return wal::id_t{0};
-        }
-        std::ifstream f(sidecar, std::ios::binary);
-        uint64_t v = 0;
-        if (f && f.read(reinterpret_cast<char*>(&v), sizeof(v)) &&
-            static_cast<std::streamsize>(sizeof(v)) == f.gcount()) {
-            return wal::id_t{v};
-        }
-        return core::error_t(core::error_code_t::data_corruption,
-                             std::pmr::string{"peek_checkpoint_wal_id_from_disk: the checkpoint sidecar " +
-                                                  sidecar.string() +
-                                                  " exists but does not hold a wal id; its checkpoint floor is "
-                                                  "unknown and replaying this table would re-apply records the "
-                                                  "checkpointed file already holds",
-                                              resource()});
-    }
-
-    core::error_t manager_disk_t::load_storage_for_wal_replay_sync(const bootstrap_t& boot,
-                                                                   components::catalog::oid_t table_oid,
-                                                                   components::catalog::oid_t database_oid) {
-        if (has_storage(boot, table_oid) || table_oid == components::catalog::INVALID_OID ||
-            database_oid == components::catalog::INVALID_OID) {
-            return core::error_t::no_error();
-        }
-        auto otbx_path = config_.path / std::to_string(static_cast<unsigned>(database_oid)) /
-                         std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx";
-        std::error_code otbx_ec;
-        const bool otbx_present = std::filesystem::exists(otbx_path, otbx_ec);
-        if (otbx_ec) {
-            return core::error_t(core::error_code_t::io_error,
-                                 std::pmr::string{"load_storage_for_wal_replay_sync: cannot stat " +
-                                                      otbx_path.string() + ": " + otbx_ec.message(),
-                                                  resource()});
-        }
-        if (!otbx_present) {
-            // Legal here: replay can run ahead of a checkpoint, synthesising the storage from the chunk instead.
-            return core::error_t::no_error();
-        }
-        // Must not be swallowed into a warn, or replay would synthesise over unreachable committed rows.
-        if (auto err = load_storage_disk_sync(boot, table_oid, database_oid, otbx_path, {}); err.contains_error()) {
-            error(log_,
-                  "load_storage_for_wal_replay_sync: failed to load {}: {}",
-                  otbx_path.string(),
-                  err.what.c_str());
-            return err;
-        }
-        return core::error_t::no_error();
+        return read_checkpoint_sidecar(table_otbx_path(config_.path, database_oid, table_oid), resource());
     }
 
 } // namespace services::disk

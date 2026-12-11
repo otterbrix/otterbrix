@@ -381,7 +381,8 @@ TEST_CASE("services::disk::sysboot::unopenable_system_table_refuses_the_start") 
         disk_only_fixture fd3(base);
         REQUIRE_FALSE(fd3.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd3.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fd3.boot.load_user_table_storages_sync().contains_error());
+        REQUIRE_FALSE(fd3.boot.load_user_table_storages_sync(disk_test_helpers::read_ok(fd3.boot.read_pg_class_sync()))
+                          .contains_error());
         auto ns = test_probe::probe_namespace(fd3, fd3.ctx(), std::string("ns_one"));
         CHECK(ns.found);
         auto rows = disk_test_helpers::read_ok(
@@ -558,9 +559,7 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
                                               std::int64_t{components::catalog::pg_attribute_col::attrelid},
                                               def.relation_oid);
         }
-        auto rk = fd.boot.relkind_for_oid_sync(pg_class);
-        REQUIRE_FALSE(rk.has_error());
-        REQUIRE(rk.value() == '\0');
+        REQUIRE(disk_test_helpers::read_ok(fd.boot.read_pg_class_sync()).relkind_of(pg_class) == '\0');
         auto t = test_probe::probe_table(fd, fd.ctx(), ns_oid, std::string("t_old"));
         REQUIRE(t.found);
         auto self = test_probe::probe_table(fd,
@@ -578,7 +577,8 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
         disk_only_fixture fd2(base);
         REQUIRE_FALSE(fd2.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd2.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync().contains_error());
+        REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync(disk_test_helpers::read_ok(fd2.boot.read_pg_class_sync()))
+                          .contains_error());
 
         auto t = test_probe::probe_table(fd2, fd2.ctx(), ns_oid, std::string("t_old"));
         INFO("catching up the catalog must not lose the user table's pg_class row");
@@ -610,7 +610,8 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
         disk_only_fixture fd3(base);
         REQUIRE_FALSE(fd3.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd3.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fd3.boot.load_user_table_storages_sync().contains_error());
+        REQUIRE_FALSE(fd3.boot.load_user_table_storages_sync(disk_test_helpers::read_ok(fd3.boot.read_pg_class_sync()))
+                          .contains_error());
 
         auto cls_rows = disk_test_helpers::read_ok(
             fd3.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, pg_class));

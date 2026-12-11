@@ -285,7 +285,7 @@ TEST_CASE("services::disk::open::an_unreadable_sidecar_is_not_never_checkpointed
         INFO("a sidecar that cannot be read must not answer 'never checkpointed'");
         CHECK(peeked.has_error());
 
-        auto load_err = fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid);
+        auto load_err = fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
         INFO("the .otbx opened fine; a sidecar that did not is no reason to leave the table unloaded");
         CHECK_FALSE(load_err.contains_error());
         CHECK(fx.boot.has_storage(table_oid));
@@ -300,8 +300,9 @@ TEST_CASE("services::disk::open::an_unreadable_sidecar_is_not_never_checkpointed
         REQUIRE(std::filesystem::file_size(sidecar) == 3);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fx.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync().contains_error());
-        auto unclosed = fx.boot.rehydrate_missing_user_storages_sync();
+        const auto classes = read_ok(fx.boot.read_pg_class_sync());
+        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(classes).contains_error());
+        auto unclosed = fx.boot.rehydrate_missing_user_storages_sync(classes);
         REQUIRE_FALSE(unclosed.has_error());
         CHECK(unclosed.value() == 0);
 
@@ -356,8 +357,7 @@ TEST_CASE("services::disk::open::replayed_rows_with_nowhere_to_land_are_refused"
 
     const auto otbx = otbx_at(base, ns_oid, table_oid);
     std::filesystem::create_directories(otbx.parent_path());
-    REQUIRE_FALSE(
-        fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+    REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
     REQUIRE(fx.boot.has_storage(table_oid));
     components::vector::data_chunk_t empty(&fx.resource, types, 1);
     empty.set_cardinality(0);
@@ -424,7 +424,7 @@ TEST_CASE("services::disk::open::a_recovery_creates_its_table_from_its_records_a
     REQUIRE(table_oid >= FIRST_USER_OID);
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
 
-    auto facts = fx.boot.table_recovery_facts_sync({table_oid});
+    auto facts = fx.boot.table_recovery_facts_sync(read_ok(fx.boot.read_pg_class_sync()), {table_oid});
     REQUIRE(facts.size() == 1);
     CHECK(facts.front().otbx_path == otbx_at(base, ns_oid, table_oid));
 
@@ -487,7 +487,7 @@ TEST_CASE("services::disk::open::a_create_that_failed_is_not_reported_as_a_dupli
     auto ns_oid = test_create_namespace(fx, "ns_create");
     std::vector<components::table::column_definition_t> cols;
     cols.emplace_back("value", components::types::complex_logical_type{components::types::logical_type::BIGINT});
-    auto table_oid = test_create_table(fx, ns_oid, "t_create", cols);
+    auto table_oid = test_create_table(fx, ns_oid, "t_create", cols, catalog::relkind::regular, &cols);
     const auto otbx = otbx_at(base, ns_oid, table_oid);
     std::filesystem::create_directories(otbx.parent_path());
 
@@ -497,7 +497,7 @@ TEST_CASE("services::disk::open::a_create_that_failed_is_not_reported_as_a_dupli
         plan.fail_writes_from = 1;
         path_fault_scope_t scope(plan, "/" + std::to_string(static_cast<unsigned>(table_oid)) + "/");
 
-        auto err = fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false);
+        auto err = fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false);
         INFO("a create whose first write was refused must not be reported as an already-owned oid");
         CHECK(err.contains_error());
         CHECK_FALSE(fx.boot.has_storage(table_oid));
@@ -510,11 +510,10 @@ TEST_CASE("services::disk::open::a_create_that_failed_is_not_reported_as_a_dupli
     }
     std::error_code rm_ec;
     std::filesystem::remove(otbx, rm_ec);
-    REQUIRE_FALSE(
-        fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+    REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
     REQUIRE(fx.boot.has_storage(table_oid));
 
-    auto dup = fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false);
+    auto dup = fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false);
     INFO("an oid the owning agent already holds is a legitimate skip, not an error");
     CHECK_FALSE(dup.contains_error());
 
@@ -534,28 +533,22 @@ TEST_CASE("services::disk::open::an_unreadable_relkind_is_not_a_regular_table") 
         ns_oid = test_create_namespace(fx, "ns_doc");
         doc_oid = test_create_computing_table(fx, ns_oid, "t_doc");
         REQUIRE(doc_oid >= FIRST_USER_OID);
-        auto kind = fx.boot.relkind_for_oid_sync(doc_oid);
-        REQUIRE_FALSE(kind.has_error());
-        REQUIRE(kind.value() == catalog::relkind::computed);
+        REQUIRE(read_ok(fx.boot.read_pg_class_sync()).relkind_of(doc_oid) == catalog::relkind::computed);
         fx.checkpoint(services::wal::id_t{50});
     }
 
     {
         open_fixture fx(base);
-        auto kind = fx.boot.relkind_for_oid_sync(doc_oid);
         INFO("pg_class not being loaded must not answer with a relkind");
-        CHECK(kind.has_error());
+        CHECK(fx.boot.read_pg_class_sync().has_error());
     }
 
     {
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        auto unknown = fx.boot.relkind_for_oid_sync(catalog::oid_t{static_cast<unsigned>(FIRST_USER_OID) + 9911});
-        REQUIRE_FALSE(unknown.has_error());
-        CHECK(unknown.value() == '\0');
-        auto kind = fx.boot.relkind_for_oid_sync(doc_oid);
-        REQUIRE_FALSE(kind.has_error());
-        CHECK(kind.value() == catalog::relkind::computed);
+        const auto classes = read_ok(fx.boot.read_pg_class_sync());
+        CHECK(classes.relkind_of(catalog::oid_t{static_cast<unsigned>(FIRST_USER_OID) + 9911}) == '\0');
+        CHECK(classes.relkind_of(doc_oid) == catalog::relkind::computed);
     }
 
     cleanup_refusal_dir();
@@ -599,7 +592,7 @@ TEST_CASE("services::disk::open::rehydrate_states_the_divergence_it_cannot_close
 
     REQUIRE_FALSE(fx.boot.has_storage(orphan));
     {
-        auto first = fx.boot.rehydrate_missing_user_storages_sync();
+        auto first = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
         REQUIRE_FALSE(first.has_error());
         REQUIRE(first.value() == 1);
     }
@@ -607,14 +600,14 @@ TEST_CASE("services::disk::open::rehydrate_states_the_divergence_it_cannot_close
     CHECK_FALSE(fx.boot.has_storage(orphan));
     CHECK_FALSE(std::filesystem::exists(otbx_at(base, ns_oid, orphan)));
 
-    auto unresolved = fx.boot.rehydrate_missing_user_storages_sync();
+    auto unresolved = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
     REQUIRE_FALSE(unresolved.has_error());
     INFO("a table the rehydrate walk could not close must be counted, not skipped in silence");
     CHECK(unresolved.value() == 1);
 
-    REQUIRE_FALSE(fx.boot.load_user_table_storages_sync().contains_error());
+    REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
     REQUIRE_NOTHROW(test_drop_table(fx, orphan));
-    auto closed = fx.boot.rehydrate_missing_user_storages_sync();
+    auto closed = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
     REQUIRE_FALSE(closed.has_error());
     CHECK(closed.value() == 0);
 
@@ -707,7 +700,7 @@ TEST_CASE("services::disk::open::a_table_file_that_does_not_load_refuses_the_sta
 
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-    auto loaded = fx.boot.load_user_table_storages_sync();
+    auto loaded = fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
     INFO("refusal: " << loaded.what.c_str());
     REQUIRE(loaded.contains_error());
     CHECK(loaded.type == core::error_code_t::data_corruption);
@@ -752,9 +745,10 @@ TEST_CASE("services::disk::open::rehydrate_refuses_a_table_directory_it_cannot_e
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+    const auto classes = read_ok(fx.boot.read_pg_class_sync());
 
     std::filesystem::permissions(table_dir, std::filesystem::perms::none);
-    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync();
+    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync(classes);
     std::filesystem::permissions(table_dir, std::filesystem::perms::owner_all);
 
     INFO("rehydrate answered " << (rehydrated.has_error() ? rehydrated.error().what.c_str() : "a count"));
@@ -797,12 +791,13 @@ TEST_CASE("services::disk::open::replay_refuses_a_namespace_directory_it_cannot_
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+    const auto classes = read_ok(fx.boot.read_pg_class_sync());
 
     std::filesystem::permissions(namespace_dir, std::filesystem::perms::none);
-    auto loaded = fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid);
+    auto loaded = fx.boot.load_user_table_storages_sync(classes);
     std::filesystem::permissions(namespace_dir, std::filesystem::perms::owner_all);
 
-    INFO("the replay load answered " << loaded.what.c_str());
+    INFO("the startup load answered " << loaded.what.c_str());
     REQUIRE(loaded.contains_error());
     CHECK(loaded.type == core::error_code_t::io_error);
     CHECK_FALSE(fx.boot.has_storage(table_oid));
@@ -845,11 +840,12 @@ TEST_CASE("services::disk::open::rehydrate_refuses_a_table_directory_it_cannot_c
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+    const auto classes = read_ok(fx.boot.read_pg_class_sync());
 
     std::filesystem::permissions(ns_dir,
                                  std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::replace);
-    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync();
+    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync(classes);
     std::filesystem::permissions(ns_dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
 
     INFO("rehydrate answered " << (rehydrated.has_error() ? rehydrated.error().what.c_str() : "a count"));
@@ -867,9 +863,8 @@ TEST_CASE("services::disk::open::a_rehydrate_walk_that_could_not_run_says_so") {
 
     {
         open_fixture fx(base);
-        auto r = fx.boot.rehydrate_missing_user_storages_sync();
         INFO("a walk that could not read pg_class must not report the count of a clean start");
-        CHECK(r.has_error());
+        CHECK(fx.boot.read_pg_class_sync().has_error());
     }
 
     {
@@ -889,7 +884,7 @@ TEST_CASE("services::disk::open::a_rehydrate_walk_that_could_not_run_says_so") {
                       /*is_computed=*/false)
                 .has_error());
         REQUIRE(fx.boot.has_storage(table_oid));
-        auto r = fx.boot.rehydrate_missing_user_storages_sync();
+        auto r = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
         REQUIRE_FALSE(r.has_error());
         CHECK(r.value() == 0);
     }
@@ -920,47 +915,6 @@ TEST_CASE("services::disk::open::a_sidecar_that_cannot_be_located_is_not_a_sidec
     auto no_namespace = fx.boot.peek_checkpoint_wal_id_from_disk(table_oid, catalog::INVALID_OID);
     INFO("a namespace the catalog does not name gives no directory to look in");
     CHECK(no_namespace.has_error());
-
-    cleanup_refusal_dir();
-}
-
-TEST_CASE("services::disk::open::an_unreadable_relkind_does_not_open_a_document_table_as_regular") {
-    cleanup_refusal_dir();
-    auto base = std::filesystem::path(refusal_dir());
-    std::filesystem::create_directories(base);
-
-    catalog::oid_t doc_oid = catalog::INVALID_OID;
-    catalog::oid_t ns_oid = catalog::INVALID_OID;
-    {
-        open_fixture fx(base);
-        REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        ns_oid = test_create_namespace(fx, "ns_docload");
-        doc_oid = test_create_computing_table(fx, ns_oid, "t_docload");
-        REQUIRE(doc_oid >= FIRST_USER_OID);
-        std::vector<components::table::column_definition_t> no_cols;
-        REQUIRE_FALSE(
-            fx.invoke(&manager_disk_t::create_storage_disk,
-                      components::execution_context_t{session_id_t{}, components::table::transaction_data{0, 0}, {}},
-                      doc_oid,
-                      ns_oid,
-                      qualified_name_t{},
-                      no_cols,
-                      /*is_computed=*/true)
-                .has_error());
-        REQUIRE(fx.boot.has_storage(doc_oid));
-        append_rows(fx, doc_oid, 4);
-        fx.checkpoint(services::wal::id_t{80});
-    }
-
-    const auto otbx = otbx_at(base, ns_oid, doc_oid);
-    REQUIRE(std::filesystem::file_size(otbx) > components::table::storage::BLOCK_START);
-
-    open_fixture fx(base);
-    auto err = fx.boot.load_storage_for_wal_replay_sync(doc_oid, ns_oid);
-    INFO("a relkind that could not be read must not decide the table is not a document one");
-    CHECK(err.contains_error());
-    CHECK_FALSE(fx.boot.has_storage(doc_oid));
-    CHECK(std::filesystem::exists(otbx));
 
     cleanup_refusal_dir();
 }
@@ -1023,8 +977,7 @@ TEST_CASE("services::disk::open::a_replayed_update_with_mismatched_row_ids_is_re
         table_oid = test_create_table(fx, ns_oid, "t_mm", cols, catalog::relkind::regular, &cols);
         const auto otbx = otbx_at(base, ns_oid, table_oid);
         std::filesystem::create_directories(otbx.parent_path());
-        REQUIRE_FALSE(
-            fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+        REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
         append_rows(fx, table_oid, 3, cols.front().attoid());
 
         std::pmr::vector<components::types::complex_logical_type> types(&fx.resource);
@@ -1095,7 +1048,7 @@ TEST_CASE("services::disk::open::a_replayed_update_with_mismatched_row_ids_is_re
     {
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid).contains_error());
+        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
         auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
         CHECK(rows == 3);
         REQUIRE_NOTHROW(test_drop_table(fx, table_oid));
@@ -1121,8 +1074,7 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         table_oid = test_create_table(fx, ns_oid, "t_del", cols, catalog::relkind::regular, &cols);
         const auto otbx = otbx_at(base, ns_oid, table_oid);
         std::filesystem::create_directories(otbx.parent_path());
-        REQUIRE_FALSE(
-            fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+        REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
         append_rows(fx, table_oid, 3, cols.front().attoid());
 
         {
@@ -1199,7 +1151,7 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
     {
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid).contains_error());
+        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
         REQUIRE(fx.boot.has_storage(table_oid));
         REQUIRE_NOTHROW(test_drop_table(fx, table_oid));
     }

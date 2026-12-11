@@ -675,10 +675,6 @@ namespace services::index {
         return core::error_t::no_error();
     }
 
-    void manager_index_t::bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id) {
-        mark_table_dropped_sync(oid, delete_id);
-    }
-
 #ifdef DEV_MODE
     std::pmr::vector<btree_index_agent_t*> manager_index_t::owned_btree_agents_sync() {
         std::pmr::vector<btree_index_agent_t*> agents(resource_);

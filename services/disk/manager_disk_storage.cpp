@@ -227,8 +227,7 @@ namespace services::disk {
               "manager_disk_t::create_storage_disk , session : {} , oid : {}",
               ctx.session.data(),
               static_cast<unsigned>(table_oid));
-        auto otbx_path = config_.path / std::to_string(static_cast<unsigned>(database_oid)) /
-                         std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx";
+        auto otbx_path = table_otbx_path(config_.path, database_oid, table_oid);
         if (!agents_.empty()) {
             const std::size_t pool_idx = pool_idx_for_oid(table_oid, agents_.size());
             auto& agent = agents_[pool_idx];

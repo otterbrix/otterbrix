@@ -244,7 +244,7 @@ TEST_CASE("services::disk::checkpoint_dirty::round_rewrites_only_the_changed_tab
         fresh_disk fd2(dir);
         REQUIRE_FALSE(fd2.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd2.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync().contains_error());
+        REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync(read_ok(fd2.boot.read_pg_class_sync())).contains_error());
 
         REQUIRE(disk_test_helpers::read_ok(
                     fd2.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, tables[0])) == 2 * kRows);
@@ -309,7 +309,7 @@ TEST_CASE("services::disk::checkpoint_dirty::a_round_at_the_held_wal_id_leaves_t
         fresh_disk fd(dir);
         REQUIRE_FALSE(fd.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fd.boot.load_user_table_storages_sync().contains_error());
+        REQUIRE_FALSE(fd.boot.load_user_table_storages_sync(read_ok(fd.boot.read_pg_class_sync())).contains_error());
 
         fd.checkpoint_round(services::wal::id_t{300});
         REQUIRE(read_file_state(sidecar) == held);

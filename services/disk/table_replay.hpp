@@ -21,8 +21,6 @@ namespace services::disk {
         virtual ~replay_storage_source_t() = default;
         // The table's entry; null while the owning agent holds none.
         virtual collection_storage_entry_t* entry() = 0;
-        // Loads the table's file when there is one and it is not loaded yet; refuses when it does not load.
-        virtual core::error_t load() = 0;
         // Creates the storage of a table whose file was never written, from these columns; refuses when it cannot.
         virtual core::error_t create(std::vector<components::table::column_definition_t> columns) = 0;
     };
@@ -48,10 +46,9 @@ namespace services::disk {
             refused
         };
 
-        // A row-carrying record needs its table's storage: loaded from its file, or created from the record's own
+        // A row-carrying record needs its table's storage: the loaded one, or one created from the record's own
         // column types when the file was never written.
         storage_state_t ensure_storage(const wal::record_t& record);
-        void load_if_missing();
         void apply_insert(wal::record_t& record);
         void apply_add_column(wal::record_t& record);
         void apply_delete(wal::record_t& record);

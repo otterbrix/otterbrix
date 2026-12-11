@@ -30,6 +30,7 @@
 #include <fstream>
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -223,11 +224,13 @@ namespace {
                                 const std::pmr::vector<std::int64_t>& row_ids,
                                 const std::vector<components::table::column_definition_t>& cols,
                                 components::vector::data_chunk_t& chunk) {
-        auto updated = fx.boot.update_sync(table_oid,
-                                           row_ids,
-                                           attoids_of(&fx.resource, cols),
-                                           chunk,
-                                           components::table::transaction_data::committed());
+        auto updated = services::disk::apply_journalled_update(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               row_ids,
+                                                               attoids_of(&fx.resource, cols),
+                                                               chunk,
+                                                               components::table::transaction_data::committed());
         return updated.has_error() ? updated.error() : core::error_t::no_error();
     }
 } // namespace
@@ -282,7 +285,7 @@ TEST_CASE("services::disk::open::an_unreadable_sidecar_is_not_never_checkpointed
         INFO("a sidecar that cannot be read must not answer 'never checkpointed'");
         CHECK(peeked.has_error());
 
-        auto load_err = fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid);
+        auto load_err = fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
         INFO("the .otbx opened fine; a sidecar that did not is no reason to leave the table unloaded");
         CHECK_FALSE(load_err.contains_error());
         CHECK(fx.boot.has_storage(table_oid));
@@ -297,8 +300,9 @@ TEST_CASE("services::disk::open::an_unreadable_sidecar_is_not_never_checkpointed
         REQUIRE(std::filesystem::file_size(sidecar) == 3);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fx.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync().contains_error());
-        auto unclosed = fx.boot.rehydrate_missing_user_storages_sync();
+        const auto classes = read_ok(fx.boot.read_pg_class_sync());
+        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(classes).contains_error());
+        auto unclosed = fx.boot.rehydrate_missing_user_storages_sync(classes);
         REQUIRE_FALSE(unclosed.has_error());
         CHECK(unclosed.value() == 0);
 
@@ -342,34 +346,133 @@ TEST_CASE("services::disk::open::replayed_rows_with_nowhere_to_land_are_refused"
         chunk.set_value(0, i, static_cast<std::int64_t>(i));
     }
 
-    auto appended = fx.boot.append_sync(table_oid,
-                                        attoids_of(&fx.resource, cols),
-                                        chunk,
-                                        components::table::transaction_data::committed());
+    auto appended = services::disk::apply_journalled_append(&fx.resource,
+                                                            fx.boot.entry(table_oid),
+                                                            table_oid,
+                                                            attoids_of(&fx.resource, cols),
+                                                            chunk,
+                                                            components::table::transaction_data::committed());
     INFO("five committed rows replayed into a table with no storage must be reported, not returned as row 0");
     CHECK(appended.has_error());
 
     const auto otbx = otbx_at(base, ns_oid, table_oid);
     std::filesystem::create_directories(otbx.parent_path());
-    REQUIRE_FALSE(
-        fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+    REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
     REQUIRE(fx.boot.has_storage(table_oid));
     components::vector::data_chunk_t empty(&fx.resource, types, 1);
     empty.set_cardinality(0);
-    auto nothing = fx.boot.append_sync(table_oid,
-                                       attoids_of(&fx.resource, cols),
-                                       empty,
-                                       components::table::transaction_data::committed());
+    auto nothing = services::disk::apply_journalled_append(&fx.resource,
+                                                           fx.boot.entry(table_oid),
+                                                           table_oid,
+                                                           attoids_of(&fx.resource, cols),
+                                                           empty,
+                                                           components::table::transaction_data::committed());
     CHECK_FALSE(nothing.has_error());
 
-    auto landed = fx.boot.append_sync(table_oid,
-                                      attoids_of(&fx.resource, cols),
-                                      chunk,
-                                      components::table::transaction_data::committed());
+    auto landed = services::disk::apply_journalled_append(&fx.resource,
+                                                          fx.boot.entry(table_oid),
+                                                          table_oid,
+                                                          attoids_of(&fx.resource, cols),
+                                                          chunk,
+                                                          components::table::transaction_data::committed());
     REQUIRE_FALSE(landed.has_error());
     CHECK(landed.value() == 0);
     auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
     CHECK(rows == 5);
+
+    cleanup_refusal_dir();
+}
+
+namespace {
+    services::wal::record_t recovery_insert(open_fixture& fx,
+                                            const std::vector<components::table::column_definition_t>& cols,
+                                            uint64_t rows,
+                                            uint64_t txn_id,
+                                            uint64_t commit_id) {
+        std::pmr::vector<components::types::complex_logical_type> types(&fx.resource);
+        components::types::complex_logical_type type{components::types::logical_type::BIGINT};
+        type.set_alias("value");
+        types.push_back(std::move(type));
+        components::vector::data_chunk_t chunk(&fx.resource, types, rows);
+        chunk.set_cardinality(rows);
+        for (uint64_t row = 0; row < rows; row++) {
+            chunk.set_value(0, row, static_cast<std::int64_t>(row));
+        }
+        services::wal::record_t record(&fx.resource);
+        record.size = 1;
+        record.record_type = services::wal::wal_record_type::PHYSICAL_INSERT;
+        record.transaction_id = txn_id;
+        record.commit_id = commit_id;
+        record.physical_attoids = attoids_of(&fx.resource, cols);
+        record.physical_data.push_back(std::move(chunk));
+        record.physical_row_count = rows;
+        return record;
+    }
+} // namespace
+
+TEST_CASE("services::disk::open::a_recovery_creates_its_table_from_its_records_and_stamps_their_commits") {
+    cleanup_refusal_dir();
+    auto base = std::filesystem::path(refusal_dir());
+    std::filesystem::create_directories(base);
+
+    open_fixture fx(base);
+    REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
+    auto ns_oid = test_create_namespace(fx, "ns_recover");
+    std::vector<components::table::column_definition_t> cols;
+    cols.emplace_back("value", components::types::complex_logical_type{components::types::logical_type::BIGINT});
+    auto table_oid = test_create_table(fx, ns_oid, "t_recover", cols, catalog::relkind::regular, &cols);
+    REQUIRE(table_oid >= FIRST_USER_OID);
+    REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+
+    auto facts = fx.boot.table_recovery_facts_sync(read_ok(fx.boot.read_pg_class_sync()), {table_oid});
+    REQUIRE(facts.size() == 1);
+    CHECK(facts.front().otbx_path == otbx_at(base, ns_oid, table_oid));
+
+    std::pmr::vector<services::wal::record_t> records(&fx.resource);
+    records.push_back(recovery_insert(fx, cols, 7, components::table::TRANSACTION_ID_START + 11, /*commit_id=*/5));
+    services::wal::record_t removal(&fx.resource);
+    removal.size = 1;
+    removal.record_type = services::wal::wal_record_type::PHYSICAL_DELETE;
+    removal.transaction_id = components::table::TRANSACTION_ID_START + 12;
+    removal.commit_id = 6;
+    removal.physical_row_ids.push_back(1);
+    removal.physical_row_count = 1;
+    records.push_back(std::move(removal));
+
+    fx.invoke(&manager_disk_t::storage_recover_begin, session_id_t{}, std::move(facts.front()));
+    fx.invoke(&manager_disk_t::storage_recover_apply, session_id_t{}, table_oid, std::move(records));
+    fx.invoke(&manager_disk_t::storage_recover_finish, session_id_t{}, table_oid);
+
+    REQUIRE(fx.boot.has_storage(table_oid));
+    CHECK(std::filesystem::exists(otbx_at(base, ns_oid, table_oid)));
+    INFO("the inserted rows are visible only once their commit is stamped");
+    CHECK(rows_where_value_is(fx, table_oid, 4) == 1);
+    INFO("the trailing delete is stamped by the finish, with no later record to flush it");
+    CHECK(rows_where_value_is(fx, table_oid, 1) == 0);
+
+    cleanup_refusal_dir();
+}
+
+TEST_CASE("services::disk::open::records_for_a_recovery_that_did_not_begin_are_not_applied") {
+    cleanup_refusal_dir();
+    auto base = std::filesystem::path(refusal_dir());
+    std::filesystem::create_directories(base);
+
+    open_fixture fx(base);
+    REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
+    auto ns_oid = test_create_namespace(fx, "ns_unbegun");
+    std::vector<components::table::column_definition_t> cols;
+    cols.emplace_back("value", components::types::complex_logical_type{components::types::logical_type::BIGINT});
+    auto table_oid = test_create_table(fx, ns_oid, "t_unbegun", cols, catalog::relkind::regular, &cols);
+    REQUIRE(table_oid >= FIRST_USER_OID);
+
+    std::pmr::vector<services::wal::record_t> records(&fx.resource);
+    records.push_back(recovery_insert(fx, cols, 3, /*txn_id=*/0, /*commit_id=*/0));
+    fx.invoke(&manager_disk_t::storage_recover_apply, session_id_t{}, table_oid, std::move(records));
+    fx.invoke(&manager_disk_t::storage_recover_finish, session_id_t{}, table_oid);
+
+    CHECK_FALSE(fx.boot.has_storage(table_oid));
+    CHECK_FALSE(std::filesystem::exists(otbx_at(base, ns_oid, table_oid)));
 
     cleanup_refusal_dir();
 }
@@ -384,7 +487,7 @@ TEST_CASE("services::disk::open::a_create_that_failed_is_not_reported_as_a_dupli
     auto ns_oid = test_create_namespace(fx, "ns_create");
     std::vector<components::table::column_definition_t> cols;
     cols.emplace_back("value", components::types::complex_logical_type{components::types::logical_type::BIGINT});
-    auto table_oid = test_create_table(fx, ns_oid, "t_create", cols);
+    auto table_oid = test_create_table(fx, ns_oid, "t_create", cols, catalog::relkind::regular, &cols);
     const auto otbx = otbx_at(base, ns_oid, table_oid);
     std::filesystem::create_directories(otbx.parent_path());
 
@@ -394,7 +497,7 @@ TEST_CASE("services::disk::open::a_create_that_failed_is_not_reported_as_a_dupli
         plan.fail_writes_from = 1;
         path_fault_scope_t scope(plan, "/" + std::to_string(static_cast<unsigned>(table_oid)) + "/");
 
-        auto err = fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false);
+        auto err = fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false);
         INFO("a create whose first write was refused must not be reported as an already-owned oid");
         CHECK(err.contains_error());
         CHECK_FALSE(fx.boot.has_storage(table_oid));
@@ -407,11 +510,10 @@ TEST_CASE("services::disk::open::a_create_that_failed_is_not_reported_as_a_dupli
     }
     std::error_code rm_ec;
     std::filesystem::remove(otbx, rm_ec);
-    REQUIRE_FALSE(
-        fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+    REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
     REQUIRE(fx.boot.has_storage(table_oid));
 
-    auto dup = fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false);
+    auto dup = fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false);
     INFO("an oid the owning agent already holds is a legitimate skip, not an error");
     CHECK_FALSE(dup.contains_error());
 
@@ -431,28 +533,22 @@ TEST_CASE("services::disk::open::an_unreadable_relkind_is_not_a_regular_table") 
         ns_oid = test_create_namespace(fx, "ns_doc");
         doc_oid = test_create_computing_table(fx, ns_oid, "t_doc");
         REQUIRE(doc_oid >= FIRST_USER_OID);
-        auto kind = fx.boot.relkind_for_oid_sync(doc_oid);
-        REQUIRE_FALSE(kind.has_error());
-        REQUIRE(kind.value() == catalog::relkind::computed);
+        REQUIRE(read_ok(fx.boot.read_pg_class_sync()).relkind_of(doc_oid) == catalog::relkind::computed);
         fx.checkpoint(services::wal::id_t{50});
     }
 
     {
         open_fixture fx(base);
-        auto kind = fx.boot.relkind_for_oid_sync(doc_oid);
         INFO("pg_class not being loaded must not answer with a relkind");
-        CHECK(kind.has_error());
+        CHECK(fx.boot.read_pg_class_sync().has_error());
     }
 
     {
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        auto unknown = fx.boot.relkind_for_oid_sync(catalog::oid_t{static_cast<unsigned>(FIRST_USER_OID) + 9911});
-        REQUIRE_FALSE(unknown.has_error());
-        CHECK(unknown.value() == '\0');
-        auto kind = fx.boot.relkind_for_oid_sync(doc_oid);
-        REQUIRE_FALSE(kind.has_error());
-        CHECK(kind.value() == catalog::relkind::computed);
+        const auto classes = read_ok(fx.boot.read_pg_class_sync());
+        CHECK(classes.relkind_of(catalog::oid_t{static_cast<unsigned>(FIRST_USER_OID) + 9911}) == '\0');
+        CHECK(classes.relkind_of(doc_oid) == catalog::relkind::computed);
     }
 
     cleanup_refusal_dir();
@@ -496,7 +592,7 @@ TEST_CASE("services::disk::open::rehydrate_states_the_divergence_it_cannot_close
 
     REQUIRE_FALSE(fx.boot.has_storage(orphan));
     {
-        auto first = fx.boot.rehydrate_missing_user_storages_sync();
+        auto first = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
         REQUIRE_FALSE(first.has_error());
         REQUIRE(first.value() == 1);
     }
@@ -504,14 +600,14 @@ TEST_CASE("services::disk::open::rehydrate_states_the_divergence_it_cannot_close
     CHECK_FALSE(fx.boot.has_storage(orphan));
     CHECK_FALSE(std::filesystem::exists(otbx_at(base, ns_oid, orphan)));
 
-    auto unresolved = fx.boot.rehydrate_missing_user_storages_sync();
+    auto unresolved = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
     REQUIRE_FALSE(unresolved.has_error());
     INFO("a table the rehydrate walk could not close must be counted, not skipped in silence");
     CHECK(unresolved.value() == 1);
 
-    REQUIRE_FALSE(fx.boot.load_user_table_storages_sync().contains_error());
+    REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
     REQUIRE_NOTHROW(test_drop_table(fx, orphan));
-    auto closed = fx.boot.rehydrate_missing_user_storages_sync();
+    auto closed = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
     REQUIRE_FALSE(closed.has_error());
     CHECK(closed.value() == 0);
 
@@ -604,7 +700,7 @@ TEST_CASE("services::disk::open::a_table_file_that_does_not_load_refuses_the_sta
 
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-    auto loaded = fx.boot.load_user_table_storages_sync();
+    auto loaded = fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
     INFO("refusal: " << loaded.what.c_str());
     REQUIRE(loaded.contains_error());
     CHECK(loaded.type == core::error_code_t::data_corruption);
@@ -649,9 +745,10 @@ TEST_CASE("services::disk::open::rehydrate_refuses_a_table_directory_it_cannot_e
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+    const auto classes = read_ok(fx.boot.read_pg_class_sync());
 
     std::filesystem::permissions(table_dir, std::filesystem::perms::none);
-    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync();
+    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync(classes);
     std::filesystem::permissions(table_dir, std::filesystem::perms::owner_all);
 
     INFO("rehydrate answered " << (rehydrated.has_error() ? rehydrated.error().what.c_str() : "a count"));
@@ -694,12 +791,13 @@ TEST_CASE("services::disk::open::replay_refuses_a_namespace_directory_it_cannot_
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+    const auto classes = read_ok(fx.boot.read_pg_class_sync());
 
     std::filesystem::permissions(namespace_dir, std::filesystem::perms::none);
-    auto loaded = fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid);
+    auto loaded = fx.boot.load_user_table_storages_sync(classes);
     std::filesystem::permissions(namespace_dir, std::filesystem::perms::owner_all);
 
-    INFO("the replay load answered " << loaded.what.c_str());
+    INFO("the startup load answered " << loaded.what.c_str());
     REQUIRE(loaded.contains_error());
     CHECK(loaded.type == core::error_code_t::io_error);
     CHECK_FALSE(fx.boot.has_storage(table_oid));
@@ -742,11 +840,12 @@ TEST_CASE("services::disk::open::rehydrate_refuses_a_table_directory_it_cannot_c
     open_fixture fx(base);
     REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(table_oid));
+    const auto classes = read_ok(fx.boot.read_pg_class_sync());
 
     std::filesystem::permissions(ns_dir,
                                  std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::replace);
-    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync();
+    auto rehydrated = fx.boot.rehydrate_missing_user_storages_sync(classes);
     std::filesystem::permissions(ns_dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
 
     INFO("rehydrate answered " << (rehydrated.has_error() ? rehydrated.error().what.c_str() : "a count"));
@@ -764,9 +863,8 @@ TEST_CASE("services::disk::open::a_rehydrate_walk_that_could_not_run_says_so") {
 
     {
         open_fixture fx(base);
-        auto r = fx.boot.rehydrate_missing_user_storages_sync();
         INFO("a walk that could not read pg_class must not report the count of a clean start");
-        CHECK(r.has_error());
+        CHECK(fx.boot.read_pg_class_sync().has_error());
     }
 
     {
@@ -786,7 +884,7 @@ TEST_CASE("services::disk::open::a_rehydrate_walk_that_could_not_run_says_so") {
                       /*is_computed=*/false)
                 .has_error());
         REQUIRE(fx.boot.has_storage(table_oid));
-        auto r = fx.boot.rehydrate_missing_user_storages_sync();
+        auto r = fx.boot.rehydrate_missing_user_storages_sync(read_ok(fx.boot.read_pg_class_sync()));
         REQUIRE_FALSE(r.has_error());
         CHECK(r.value() == 0);
     }
@@ -817,47 +915,6 @@ TEST_CASE("services::disk::open::a_sidecar_that_cannot_be_located_is_not_a_sidec
     auto no_namespace = fx.boot.peek_checkpoint_wal_id_from_disk(table_oid, catalog::INVALID_OID);
     INFO("a namespace the catalog does not name gives no directory to look in");
     CHECK(no_namespace.has_error());
-
-    cleanup_refusal_dir();
-}
-
-TEST_CASE("services::disk::open::an_unreadable_relkind_does_not_open_a_document_table_as_regular") {
-    cleanup_refusal_dir();
-    auto base = std::filesystem::path(refusal_dir());
-    std::filesystem::create_directories(base);
-
-    catalog::oid_t doc_oid = catalog::INVALID_OID;
-    catalog::oid_t ns_oid = catalog::INVALID_OID;
-    {
-        open_fixture fx(base);
-        REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        ns_oid = test_create_namespace(fx, "ns_docload");
-        doc_oid = test_create_computing_table(fx, ns_oid, "t_docload");
-        REQUIRE(doc_oid >= FIRST_USER_OID);
-        std::vector<components::table::column_definition_t> no_cols;
-        REQUIRE_FALSE(
-            fx.invoke(&manager_disk_t::create_storage_disk,
-                      components::execution_context_t{session_id_t{}, components::table::transaction_data{0, 0}, {}},
-                      doc_oid,
-                      ns_oid,
-                      qualified_name_t{},
-                      no_cols,
-                      /*is_computed=*/true)
-                .has_error());
-        REQUIRE(fx.boot.has_storage(doc_oid));
-        append_rows(fx, doc_oid, 4);
-        fx.checkpoint(services::wal::id_t{80});
-    }
-
-    const auto otbx = otbx_at(base, ns_oid, doc_oid);
-    REQUIRE(std::filesystem::file_size(otbx) > components::table::storage::BLOCK_START);
-
-    open_fixture fx(base);
-    auto err = fx.boot.load_storage_for_wal_replay_sync(doc_oid, ns_oid);
-    INFO("a relkind that could not be read must not decide the table is not a document one");
-    CHECK(err.contains_error());
-    CHECK_FALSE(fx.boot.has_storage(doc_oid));
-    CHECK(std::filesystem::exists(otbx));
 
     cleanup_refusal_dir();
 }
@@ -920,8 +977,7 @@ TEST_CASE("services::disk::open::a_replayed_update_with_mismatched_row_ids_is_re
         table_oid = test_create_table(fx, ns_oid, "t_mm", cols, catalog::relkind::regular, &cols);
         const auto otbx = otbx_at(base, ns_oid, table_oid);
         std::filesystem::create_directories(otbx.parent_path());
-        REQUIRE_FALSE(
-            fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+        REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
         append_rows(fx, table_oid, 3, cols.front().attoid());
 
         std::pmr::vector<components::types::complex_logical_type> types(&fx.resource);
@@ -992,7 +1048,7 @@ TEST_CASE("services::disk::open::a_replayed_update_with_mismatched_row_ids_is_re
     {
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid).contains_error());
+        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
         auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
         CHECK(rows == 3);
         REQUIRE_NOTHROW(test_drop_table(fx, table_oid));
@@ -1018,14 +1074,18 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         table_oid = test_create_table(fx, ns_oid, "t_del", cols, catalog::relkind::regular, &cols);
         const auto otbx = otbx_at(base, ns_oid, table_oid);
         std::filesystem::create_directories(otbx.parent_path());
-        REQUIRE_FALSE(
-            fx.boot.create_storage_disk_sync(table_oid, ns_oid, cols, otbx, /*is_computed=*/false).contains_error());
+        REQUIRE_FALSE(fx.boot.create_storage_disk_sync(table_oid, cols, otbx, /*is_computed=*/false).contains_error());
         append_rows(fx, table_oid, 3, cols.front().attoid());
 
         {
             std::pmr::vector<std::int64_t> id(&fx.resource);
             id.push_back(1);
-            CHECK_FALSE(fx.boot.delete_sync(table_oid, id, 1, components::table::transaction_data::committed())
+            CHECK_FALSE(services::disk::apply_journalled_delete(&fx.resource,
+                                                                fx.boot.entry(table_oid),
+                                                                table_oid,
+                                                                id,
+                                                                1,
+                                                                components::table::transaction_data::committed())
                             .contains_error());
             CHECK(rows_where_value_is(fx, table_oid, 1) == 0);
         }
@@ -1033,7 +1093,12 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         {
             std::pmr::vector<std::int64_t> id(&fx.resource);
             id.push_back(1);
-            auto err = fx.boot.delete_sync(table_oid, id, 1, components::table::transaction_data::committed());
+            auto err = services::disk::apply_journalled_delete(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               id,
+                                                               1,
+                                                               components::table::transaction_data::committed());
             INFO("a replayed delete that deleted 0 of its 1 named row must be refused");
             CHECK(err.contains_error());
         }
@@ -1041,7 +1106,12 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
         {
             std::pmr::vector<std::int64_t> id(&fx.resource);
             id.push_back(0);
-            auto err = fx.boot.delete_sync(table_oid, id, 2, components::table::transaction_data::committed());
+            auto err = services::disk::apply_journalled_delete(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               id,
+                                                               2,
+                                                               components::table::transaction_data::committed());
             INFO("a record whose count outruns its row ids must be refused before anything reads the tail");
             CHECK(err.contains_error());
             CHECK(rows_where_value_is(fx, table_oid, 0) == 1);
@@ -1051,14 +1121,24 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
             std::pmr::vector<std::int64_t> ids(&fx.resource);
             ids.push_back(0);
             ids.push_back(2);
-            auto err = fx.boot.delete_sync(table_oid, ids, 1, components::table::transaction_data::committed());
+            auto err = services::disk::apply_journalled_delete(&fx.resource,
+                                                               fx.boot.entry(table_oid),
+                                                               table_oid,
+                                                               ids,
+                                                               1,
+                                                               components::table::transaction_data::committed());
             INFO("a record naming more row ids than its count must be refused, not half-applied");
             CHECK(err.contains_error());
         }
 
         {
             std::pmr::vector<std::int64_t> no_ids(&fx.resource);
-            CHECK_FALSE(fx.boot.delete_sync(table_oid, no_ids, 0, components::table::transaction_data::committed())
+            CHECK_FALSE(services::disk::apply_journalled_delete(&fx.resource,
+                                                                fx.boot.entry(table_oid),
+                                                                table_oid,
+                                                                no_ids,
+                                                                0,
+                                                                components::table::transaction_data::committed())
                             .contains_error());
         }
 
@@ -1071,7 +1151,7 @@ TEST_CASE("services::disk::open::a_replayed_delete_that_deleted_less_than_named_
     {
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
-        REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(table_oid, ns_oid).contains_error());
+        REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
         REQUIRE(fx.boot.has_storage(table_oid));
         REQUIRE_NOTHROW(test_drop_table(fx, table_oid));
     }
@@ -1217,13 +1297,15 @@ TEST_CASE("services::disk::open::a_refused_journal_record_cancels_the_backfill_p
         configuration::config_wal wal_config(wal_dir);
 
         open_fixture fx(base);
-        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(&fx.resource,
-                                                                                     fx.scheduler,
-                                                                                     wal_config,
-                                                                                     fx.log,
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     configuration::pump_intervals_t{});
+        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(
+            &fx.resource,
+            fx.scheduler,
+            wal_config,
+            fx.log,
+            components::pipeline::no_mailbox(),
+            components::pipeline::no_mailbox(),
+            configuration::pump_intervals_t{},
+            wal_test::journal_ends_on_disk(&fx.resource, wal_config, fx.log));
         fx.boot.set_manager_wal_sync(wal_manager->address());
 
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
@@ -1244,13 +1326,15 @@ TEST_CASE("services::disk::open::a_refused_journal_record_cancels_the_backfill_p
         configuration::config_wal wal_config(wal_dir);
 
         open_fixture fx(base);
-        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(&fx.resource,
-                                                                                     fx.scheduler,
-                                                                                     wal_config,
-                                                                                     fx.log,
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     components::pipeline::no_mailbox(),
-                                                                                     configuration::pump_intervals_t{});
+        auto wal_manager = actor_zeta::spawn<services::wal::manager_wal_replicate_t>(
+            &fx.resource,
+            fx.scheduler,
+            wal_config,
+            fx.log,
+            components::pipeline::no_mailbox(),
+            components::pipeline::no_mailbox(),
+            configuration::pump_intervals_t{},
+            wal_test::journal_ends_on_disk(&fx.resource, wal_config, fx.log));
         fx.boot.set_manager_wal_sync(wal_manager->address());
 
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());

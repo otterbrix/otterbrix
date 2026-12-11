@@ -1357,8 +1357,7 @@ namespace components::sql::transform {
         if (window_node) {
             for (const auto& expression : select_node->expressions()) {
                 if (expression->group() == expression_group::scalar &&
-                    static_cast<const scalar_expression_t*>(expression.get())->type() ==
-                        scalar_type::star_expand) {
+                    static_cast<const scalar_expression_t*>(expression.get())->type() == scalar_type::star_expand) {
                     return core::error_t(
                         core::error_code_t::unimplemented_yet,
                         std::pmr::string{"SELECT * with a window function is not supported yet", resource_});
@@ -1389,15 +1388,15 @@ namespace components::sql::transform {
                                              std::pmr::string{"ORDER BY operator is missing its operand", resource_});
                     }
                     if (nodeTag(sort_node) == T_A_Const && pg_ptr_cast<A_Const>(sort_node)->val.type == T_Integer) {
-                        VALUE_OR_RETURN(auto positional,
-                                        positional_sort_key(intVal(&pg_ptr_cast<A_Const>(sort_node)->val), order, nulls));
+                        VALUE_OR_RETURN(
+                            auto positional,
+                            positional_sort_key(intVal(&pg_ptr_cast<A_Const>(sort_node)->val), order, nulls));
                         sort_exprs.emplace_back(std::move(positional));
                         continue;
                     }
                     if (nodeTag(sort_node) == T_ColumnRef) {
                         auto* col_ref = pg_ptr_cast<ColumnRef>(sort_node);
-                        if (col_ref->fields->lst.size() == 1 &&
-                            nodeTag(col_ref->fields->lst.back().data) == T_String &&
+                        if (col_ref->fields->lst.size() == 1 && nodeTag(col_ref->fields->lst.back().data) == T_String &&
                             window_alias == strVal(col_ref->fields->lst.back().data)) {
                             sort_exprs.emplace_back(make_sort_expression(resource_,
                                                                          expressions::key_t{resource_, window_output},

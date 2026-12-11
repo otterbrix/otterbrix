@@ -57,6 +57,18 @@ namespace services::wal {
 
         segment_scan_t scan_pages();
 
+        /// read_all_records' walk and refusals, keeping each record's header and where it lies (tagged with
+        /// \p segment, the caller's index for this file) instead of decoding it. With \p scan_out, the same read
+        /// also answers scan_pages: pages past a break are still verified (and an unreadable one counts as broken
+        /// there, as in scan_pages), though no record is read from them.
+        core::result_wrapper_t<std::vector<record_header_t>> read_all_headers(uint32_t segment,
+                                                                              segment_scan_t* scan_out = nullptr);
+
+        /// The bytes of the record at \p location (its segment field is the caller's), copied across the data areas
+        /// of the pages it spans. Pages are not re-verified: the record's own CRC, checked when it is decoded, covers
+        /// these bytes.
+        core::error_t read_record_bytes(const record_location_t& location, std::pmr::vector<char>& out);
+
         bool verify_chain();
 
         bool verify_page_checksum(size_t page_index);
@@ -65,7 +77,17 @@ namespace services::wal {
         size_t page_count() const;
 
     private:
-        bool read_page(size_t page_index, char* buf);
+        // Calls visit(bytes, size, page, offset) for every whole record in page order; visit answers false for a
+        // record that does not decode, which refuses the segment as malformed. Stops at the first page that fails its
+        // checksum (STOP-A); with \p scan, verifies the rest for it instead.
+        template<typename visit_t>
+        core::error_t walk_records(visit_t&& visit, segment_scan_t* scan);
+
+        static void note_page(segment_scan_t& scan, size_t page, const wal_page_header_t* verified);
+
+        // The page's bytes, or null when it cannot be read; valid until the next call. Pages are read a window at a
+        // time: one read serves the pages after it.
+        const char* page_bytes(size_t page_index);
         [[nodiscard]] core::error_t malformed(size_t page_index, const char* what) const;
 
         std::pmr::memory_resource* resource_;
@@ -74,6 +96,9 @@ namespace services::wal {
         std::unique_ptr<core::filesystem::file_handle_t> file_;
         size_t file_size_{0};
         core::error_t open_error_;
+        std::pmr::vector<char> window_;
+        size_t window_first_{0};
+        size_t window_pages_{0};
     };
 
 } // namespace services::wal

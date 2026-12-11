@@ -56,18 +56,35 @@ namespace services::index {
                           components::catalog::oid_t table_oid,
                           std::pmr::vector<index_row_range_t> ranges);
 
-        // Not mirrors: commit_deletes defers to on_horizon_advanced to avoid hiding a row a reader still owns.
+        // Not mirrors: the hashed family's commit_deletes defers to on_horizon_advanced to avoid hiding a row a reader
+        // still owns.
         unique_future<core::error_t> commit_inserts(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        unique_future<void> revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid);
-        unique_future<void> revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid);
-        unique_future<void> cleanup_all_versions(session_id_t session, uint64_t lowest_active);
+        // After the WAL commit marker: the ordered family stamps every write of the transaction on these tables.
+        unique_future<core::error_t> publish_commit(execution_context_t ctx,
+                                                    std::pmr::vector<components::catalog::oid_t> table_oids,
+                                                    uint64_t commit_id);
+        // Undo the transaction's writes that `from` covers.
+        unique_future<void> revert_insert(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
+        unique_future<void> revert_delete(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
+        // VACUUM: every agent reclaims what no snapshot at or above `watermark` (compact_watermark()) reads.
+        unique_future<core::error_t> cleanup_all_versions(session_id_t session, uint64_t watermark);
         // Excludes oids mid-GC (dropped_table_agents_); the vacuum operator repopulate_table's each.
         unique_future<std::pmr::vector<components::catalog::oid_t>> all_indexed_oids(session_id_t session);
+
+        // True when no compaction renumbered the table's rows since its indexes were built.
+        unique_future<bool>
+        indexes_built_at(session_id_t session, components::catalog::oid_t table_oid, uint64_t compact_epoch);
+        // For a table whose indexes are kept: a restart refuses to wire an index the marker still names.
+        unique_future<core::error_t> release_rebuild_marker(session_id_t session, components::catalog::oid_t table_oid);
 
         // Re-inserts rows keyed by physical id from chunk.row_ids, not position (compaction shifts positions).
         unique_future<core::error_t> repopulate_table(session_id_t session,
@@ -95,8 +112,7 @@ namespace services::index {
                components::index::keys_base_storage_t keys,
                components::vector::vector_t key,
                components::expressions::compare_type compare,
-               uint64_t txn_id,
-               bool hides_own_deletes,
+               components::table::transaction_data txn,
                components::graph_execution_context context);
         unique_future<core::result_wrapper_t<index_search_result_t>>
         search_with_preferred_type(session_id_t session,
@@ -105,8 +121,7 @@ namespace services::index {
                                    components::vector::vector_t key,
                                    components::expressions::compare_type compare,
                                    components::logical_plan::index_type preferred_index_type,
-                                   uint64_t txn_id,
-                                   bool hides_own_deletes,
+                                   components::table::transaction_data txn,
                                    components::graph_execution_context context);
 
         // Reports the first refusal, or an unflushed index could read as flushed to a truncating checkpoint.
@@ -155,10 +170,13 @@ namespace services::index {
                                                             &index_contract::unmirrored_ranges,
                                                             &index_contract::commit_inserts,
                                                             &index_contract::commit_deletes,
+                                                            &index_contract::publish_commit,
                                                             &index_contract::revert_insert,
                                                             &index_contract::revert_delete,
                                                             &index_contract::cleanup_all_versions,
                                                             &index_contract::all_indexed_oids,
+                                                            &index_contract::indexes_built_at,
+                                                            &index_contract::release_rebuild_marker,
                                                             &index_contract::repopulate_table,
                                                             &index_contract::create_index,
                                                             &index_contract::drop_index,

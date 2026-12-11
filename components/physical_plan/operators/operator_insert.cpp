@@ -42,12 +42,11 @@ namespace components::operators {
             chunk.data = std::move(ordered);
         }
 
-        services::disk::insert_defaults_t
-        insert_defaults_of(std::pmr::memory_resource* resource,
-                           const std::pmr::vector<catalog::oid_t>& attoids,
-                           const logical_plan::insert_column_bindings_t& bindings,
-                           const logical_plan::insert_fill_list_t& fill,
-                           const logical_plan::insert_written_defaults_t& written) {
+        services::disk::insert_defaults_t insert_defaults_of(std::pmr::memory_resource* resource,
+                                                             const std::pmr::vector<catalog::oid_t>& attoids,
+                                                             const logical_plan::insert_column_bindings_t& bindings,
+                                                             const logical_plan::insert_fill_list_t& fill,
+                                                             const logical_plan::insert_written_defaults_t& written) {
             services::disk::insert_defaults_t defaults{std::pmr::vector<catalog::oid_t>{resource},
                                                        std::pmr::vector<services::disk::default_column_t>{resource}};
             defaults.omitted_columns.reserve(fill.size());

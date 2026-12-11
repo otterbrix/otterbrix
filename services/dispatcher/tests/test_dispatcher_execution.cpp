@@ -44,6 +44,7 @@
 #include <services/engine/bootstrap_token_def.hpp>
 #include <services/index/manager_index.hpp>
 #include <services/wal/manager_wal_replicate.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 // dispatcher_dir() carries ::getpid() so parallel ctest shards never share a disk directory.
 
@@ -127,14 +128,15 @@ struct dispatcher_fixture : actor_zeta::actor::actor_mixin<dispatcher_fixture> {
                                                                              disk_config_.btree_memory_limit,
                                                                              configuration::pump_intervals_t{}))
         , wal_config_(disk_path)
-        , manager_wal_(actor_zeta::spawn<manager_wal_replicate_t>(resource,
-                                                                  scheduler_,
-                                                                  wal_config_,
-                                                                  log_,
-                                                                  manager_disk_->address(),
-                                                                  wire_index ? manager_index_->address()
-                                                                             : components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{}))
+        , manager_wal_(actor_zeta::spawn<manager_wal_replicate_t>(
+              resource,
+              scheduler_,
+              wal_config_,
+              log_,
+              manager_disk_->address(),
+              wire_index ? manager_index_->address() : components::pipeline::no_mailbox(),
+              configuration::pump_intervals_t{},
+              wal_test::journal_ends_on_disk(resource, wal_config_, log_)))
         , manager_dispatcher_(actor_zeta::spawn<manager_dispatcher_t>(resource,
                                                                       scheduler_,
                                                                       log_,

@@ -1420,6 +1420,423 @@ TEST_CASE("core::b_plus_tree::segment_tree_remove_charges_a_multi_block_key_once
     }
 }
 
+namespace {
+    // [key u64][row u64][fill]
+    std::string make_keyed_record(uint64_t key, uint64_t row, size_t size, char fill) {
+        std::string record(size, fill);
+        write_unaligned<uint64_t>(record.data(), key);
+        write_unaligned<uint64_t>(record.data() + sizeof(uint64_t), row);
+        return record;
+    }
+
+    block_t::item_data as_item(std::string& record) {
+        return block_t::item_data{record.data(), static_cast<uint32_t>(record.size())};
+    }
+
+    block_t::index_t keyed_record_key(const block_t::item_data& data) {
+        return block_t::index_t(read_unaligned<uint64_t>(data.data));
+    }
+
+    void verify_segment_tree(segment_tree_t& tree, std::vector<std::string>& records, size_t unique_keys) {
+        REQUIRE(tree.count() == records.size());
+        REQUIRE(tree.unique_indices_count() == unique_keys);
+        for (auto& record : records) {
+            REQUIRE(tree.contains(as_item(record)));
+        }
+        size_t stored = 0;
+        for (auto block = tree.begin(); block != tree.end(); block++) {
+            for (auto it = block->begin(); it != block->end(); it++) {
+                stored++;
+            }
+        }
+        REQUIRE(stored == records.size());
+    }
+} // namespace
+
+TEST_CASE("core::b_plus_tree::update") {
+    auto upstream = core::pmr::otterbrix_resource();
+    auto resource = core::pmr::budget_resource_t(&upstream, no_limit);
+
+    SECTION("block") {
+        // [key length][key][payload]: the key is a view into the record, so a shifted record needs its key rebased
+        auto key_getter = [](const block_t::item_data& data) -> block_t::index_t {
+            return block_t::index_t(std::string_view(data.data + 1, static_cast<uint8_t>(data.data[0])));
+        };
+        constexpr size_t key_length = 20;
+        auto make_record = [](const std::string& key, size_t payload_size, char payload) {
+            std::string record;
+            record.push_back(static_cast<char>(key.size()));
+            record += key;
+            record.append(payload_size, payload);
+            return record;
+        };
+
+        std::vector<std::string> records;
+        for (size_t i = 0; i < 50; i++) {
+            records.emplace_back(make_record(gen_random(key_length, i + 1), 8, 'a'));
+        }
+        std::unique_ptr<block_t> block = create_initialize(&resource, key_getter);
+        REQUIRE(block != nullptr);
+        for (auto& record : records) {
+            REQUIRE(block->append(as_item(record)));
+        }
+
+        auto verify = [&](const block_t& checked) {
+            REQUIRE(checked.count() == records.size());
+            for (auto& record : records) {
+                REQUIRE(checked.contains(as_item(record)));
+                REQUIRE(checked.contains_index(key_getter(as_item(record))));
+            }
+            std::vector<std::string> sorted = records;
+            std::sort(sorted.begin(), sorted.end(), [&](std::string& lhs, std::string& rhs) {
+                return key_getter(as_item(lhs)) < key_getter(as_item(rhs));
+            });
+            size_t position = 0;
+            for (auto it = checked.begin(); it != checked.end(); ++it, ++position) {
+                REQUIRE(it->index == key_getter(as_item(sorted[position])));
+                REQUIRE(std::string_view(it->item.data, it->item.size) == sorted[position]);
+            }
+            REQUIRE(position == records.size());
+        };
+
+        // appended 11th: the records appended after it sit at higher offsets and move on a size change
+        constexpr size_t target = 10;
+        const std::string key = records[target].substr(1, key_length);
+
+        INFO("same size");
+        {
+            const size_t available = block->available_memory();
+            std::string updated = make_record(key, 8, 'b');
+            REQUIRE(block->update(key_getter(as_item(updated)), as_item(records[target]), as_item(updated)));
+            records[target] = updated;
+            REQUIRE(block->available_memory() == available);
+            verify(*block);
+        }
+
+        INFO("larger");
+        {
+            const size_t available = block->available_memory();
+            std::string updated = make_record(key, 40, 'c');
+            REQUIRE(block->update(key_getter(as_item(updated)), as_item(records[target]), as_item(updated)));
+            records[target] = updated;
+            REQUIRE(block->available_memory() == available - 32);
+            verify(*block);
+        }
+
+        INFO("smaller");
+        {
+            const size_t available = block->available_memory();
+            std::string updated = make_record(key, 3, 'd');
+            REQUIRE(block->update(key_getter(as_item(updated)), as_item(records[target]), as_item(updated)));
+            records[target] = updated;
+            REQUIRE(block->available_memory() == available + 37);
+            verify(*block);
+        }
+
+        INFO("no record with these bytes");
+        {
+            std::string absent = make_record(key, 3, 'x');
+            std::string updated = make_record(key, 3, 'e');
+            REQUIRE_FALSE(block->update(key_getter(as_item(updated)), as_item(absent), as_item(updated)));
+            verify(*block);
+        }
+
+        INFO("more than the free room");
+        {
+            const size_t available = block->available_memory();
+            std::string updated = make_record(key, 3 + available + 1, 'f');
+            REQUIRE_FALSE(block->update(key_getter(as_item(updated)), as_item(records[target]), as_item(updated)));
+            REQUIRE(block->available_memory() == available);
+            verify(*block);
+        }
+
+        INFO("the rewritten buffer restores");
+        {
+            std::unique_ptr<block_t> restored = create_initialize(&resource, key_getter);
+            REQUIRE(restored != nullptr);
+            std::memcpy(restored->internal_buffer(), block->internal_buffer(), block->block_size());
+            restored->restore_block();
+            REQUIRE(restored->available_memory() == block->available_memory());
+            verify(*restored);
+        }
+    }
+
+    SECTION("segment tree") {
+        path_t testing_directory = scratch_dir("segment_tree_update");
+        local_file_system_t fs = local_file_system_t();
+        if (directory_exists(fs, testing_directory)) {
+            remove_directory(fs, testing_directory);
+        }
+        create_directory(fs, testing_directory);
+
+        constexpr size_t record_size = DEFAULT_BLOCK_SIZE / 32;
+        constexpr size_t unique_keys = 10;
+        // key 1 spans several blocks
+        std::vector<std::string> records;
+        for (uint64_t key = 0; key < unique_keys; key++) {
+            const uint64_t rows = key == 1 ? 40 : 5;
+            for (uint64_t row = 0; row < rows; row++) {
+                records.emplace_back(make_keyed_record(key, row, record_size, 'a'));
+            }
+        }
+
+        auto fname = testing_directory;
+        fname /= "update_file";
+        segment_tree_t tree(&resource,
+                            keyed_record_key,
+                            open_file(fs, fname, file_flags::READ | file_flags::WRITE | file_flags::FILE_CREATE));
+        for (auto& record : records) {
+            REQUIRE(tree.append(as_item(record)));
+        }
+        REQUIRE(tree.blocks_count() > 2);
+        verify_segment_tree(tree, records, unique_keys);
+
+        // past the first block of key 1
+        const size_t target = 5 + 30;
+        const segment_tree_t::index_t key(uint64_t{1});
+
+        INFO("in place");
+        {
+            std::string updated = make_keyed_record(1, 30, record_size, 'b');
+            REQUIRE(tree.update(key, as_item(records[target]), as_item(updated)) == update_result_t::updated);
+            REQUIRE_FALSE(tree.contains(as_item(records[target])));
+            records[target] = updated;
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        INFO("no room in the record's block, then relocated");
+        {
+            std::string updated = make_keyed_record(1, 30, DEFAULT_BLOCK_SIZE - 4096, 'c');
+            REQUIRE(tree.update(key, as_item(records[target]), as_item(updated)) == update_result_t::no_room);
+            verify_segment_tree(tree, records, unique_keys);
+            REQUIRE(tree.relocate(key, as_item(records[target]), as_item(updated)));
+            REQUIRE_FALSE(tree.contains(as_item(records[target])));
+            records[target] = updated;
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        INFO("smaller, in place");
+        {
+            std::string updated = make_keyed_record(1, 30, record_size / 2, 'd');
+            REQUIRE(tree.update(key, as_item(records[target]), as_item(updated)) == update_result_t::updated);
+            REQUIRE_FALSE(tree.contains(as_item(records[target])));
+            records[target] = updated;
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        INFO("no record with these bytes");
+        {
+            std::string absent = make_keyed_record(1, 30, record_size, 'x');
+            std::string updated = make_keyed_record(1, 30, record_size, 'e');
+            REQUIRE(tree.update(key, as_item(absent), as_item(updated)) == update_result_t::absent);
+            REQUIRE_FALSE(tree.relocate(key, as_item(absent), as_item(updated)));
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        INFO("another key");
+        {
+            std::string moved = make_keyed_record(2, 30, records[target].size(), 'k');
+            REQUIRE(tree.update(key, as_item(records[target]), as_item(moved)) == update_result_t::key_changed);
+            REQUIRE_FALSE(tree.relocate(key, as_item(records[target]), as_item(moved)));
+            REQUIRE_FALSE(tree.contains(as_item(moved)));
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        INFO("a block that is not in memory");
+        {
+            REQUIRE(tree.flush());
+            tree.lazy_load();
+            // key 7, row 2
+            const size_t lazy_target = 5 + 40 + 5 * 5 + 2;
+            std::string updated = make_keyed_record(7, 2, record_size, 'f');
+            REQUIRE(tree.update(segment_tree_t::index_t(uint64_t{7}),
+                                as_item(records[lazy_target]),
+                                as_item(updated)) == update_result_t::updated);
+            records[lazy_target] = updated;
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        INFO("written and read back");
+        {
+            REQUIRE(tree.flush());
+            tree.clean_load();
+            REQUIRE(tree.load_failure() == load_failure_t::none);
+            verify_segment_tree(tree, records, unique_keys);
+        }
+
+        if (directory_exists(fs, testing_directory)) {
+            remove_directory(fs, testing_directory);
+        }
+    }
+
+    SECTION("unreadable block") {
+        path_t testing_directory = scratch_dir("segment_tree_update_unreadable");
+        local_file_system_t fs = local_file_system_t();
+        if (directory_exists(fs, testing_directory)) {
+            remove_directory(fs, testing_directory);
+        }
+        create_directory(fs, testing_directory);
+
+        constexpr size_t record_size = DEFAULT_BLOCK_SIZE / 32;
+        std::vector<std::string> records;
+        for (uint64_t key = 0; key < 100; key++) {
+            records.emplace_back(make_keyed_record(key, 0, record_size, 'a'));
+        }
+        auto fname = testing_directory;
+        fname /= "update_unreadable_file";
+        {
+            segment_tree_t tree(&resource,
+                                keyed_record_key,
+                                open_file(fs, fname, file_flags::READ | file_flags::WRITE | file_flags::FILE_CREATE));
+            for (auto& record : records) {
+                REQUIRE(tree.append(as_item(record)));
+            }
+            REQUIRE(tree.blocks_count() > 1);
+            REQUIRE(tree.flush());
+        }
+
+        io_faults_t faults;
+        auto inner = open_file(fs, fname, file_flags::READ | file_flags::WRITE);
+        segment_tree_t tree(&resource,
+                            keyed_record_key,
+                            std::make_unique<faulty_leaf_file_t>(std::move(inner), faults));
+        tree.lazy_load();
+        REQUIRE(tree.load_failure() == load_failure_t::none);
+
+        const segment_tree_t::index_t key(uint64_t{50});
+        std::string updated = make_keyed_record(50, 0, record_size, 'b');
+        std::string grown = make_keyed_record(50, 0, DEFAULT_BLOCK_SIZE - 4096, 'c');
+        faults.refuse_block_reads = true;
+        REQUIRE(tree.update(key, as_item(records[50]), as_item(updated)) == update_result_t::absent);
+        REQUIRE(tree.load_failure() == load_failure_t::io_error);
+        REQUIRE_FALSE(tree.relocate(key, as_item(records[50]), as_item(grown)));
+
+        faults.refuse_block_reads = false;
+        tree.reset_load_failure();
+        REQUIRE(tree.count() == records.size());
+        REQUIRE(tree.contains(as_item(records[50])));
+        REQUIRE_FALSE(tree.contains(as_item(updated)));
+        REQUIRE_FALSE(tree.contains(as_item(grown)));
+        REQUIRE(tree.update(key, as_item(records[50]), as_item(updated)) == update_result_t::updated);
+        REQUIRE(tree.contains(as_item(updated)));
+
+        if (directory_exists(fs, testing_directory)) {
+            remove_directory(fs, testing_directory);
+        }
+    }
+
+    SECTION("btree") {
+        path_t testing_directory = scratch_dir("btree_update");
+        local_file_system_t fs = local_file_system_t();
+        if (directory_exists(fs, testing_directory)) {
+            remove_directory(fs, testing_directory);
+        }
+        create_directory(fs, testing_directory);
+
+        constexpr size_t record_size = 64;
+        constexpr uint64_t unique_keys = 301;
+        std::vector<std::string> records;
+        for (uint64_t key = 0; key < unique_keys; key++) {
+            records.emplace_back(make_keyed_record(key, 0, record_size, 'a'));
+        }
+        // a dozen keys per leaf: the records below sit in different leaves
+        btree_t tree(&resource, fs, testing_directory, keyed_record_key, 12);
+        for (auto& record : records) {
+            REQUIRE(tree.append(as_item(record)));
+        }
+        auto verify = [&]() {
+            REQUIRE(tree.size() == records.size());
+            REQUIRE(tree.unique_indices_count() == unique_keys);
+            for (auto& record : records) {
+                REQUIRE(tree.contains(keyed_record_key(as_item(record)), as_item(record)));
+            }
+        };
+        auto update = [&](uint64_t key, size_t size, char fill) {
+            std::string updated = make_keyed_record(key, 0, size, fill);
+            REQUIRE(tree.update(as_item(records[key]), as_item(updated)));
+            REQUIRE_FALSE(tree.contains(btree_t::index_t(key), as_item(records[key])));
+            records[key] = updated;
+        };
+
+        INFO("in place");
+        for (uint64_t key : {uint64_t{0}, uint64_t{150}, uint64_t{300}}) {
+            update(key, record_size, 'b');
+        }
+        verify();
+
+        INFO("larger than a block");
+        update(151, DEFAULT_BLOCK_SIZE + 4096, 'c');
+        verify();
+
+        INFO("no record with these bytes");
+        {
+            std::string absent = make_keyed_record(20, 0, record_size, 'x');
+            std::string updated = make_keyed_record(20, 0, record_size, 'e');
+            REQUIRE_FALSE(tree.update(as_item(absent), as_item(updated)));
+            verify();
+        }
+
+        INFO("another key");
+        {
+            std::string moved = make_keyed_record(21, 0, record_size, 'k');
+            REQUIRE_FALSE(tree.update(as_item(records[20]), as_item(moved)));
+            REQUIRE_FALSE(tree.contains(btree_t::index_t(uint64_t{21}), as_item(moved)));
+            REQUIRE_FALSE(tree.contains(btree_t::index_t(uint64_t{20}), as_item(moved)));
+            verify();
+        }
+
+        INFO("written and read back");
+        REQUIRE(tree.flush());
+        tree.load();
+        REQUIRE(tree.load_failure() == load_failure_t::none);
+        verify();
+        update(151, record_size, 'd');
+        verify();
+
+        remove_directory(fs, testing_directory);
+    }
+
+    SECTION("btree budget") {
+        core::pmr::budget_resource_t budget(&upstream, no_limit);
+        path_t testing_directory = scratch_dir("btree_update_budget");
+        local_file_system_t fs = local_file_system_t();
+        if (directory_exists(fs, testing_directory)) {
+            remove_directory(fs, testing_directory);
+        }
+        create_directory(fs, testing_directory);
+
+        constexpr size_t record_size = 64;
+        std::vector<std::string> records;
+        for (uint64_t key = 0; key < 10; key++) {
+            records.emplace_back(make_keyed_record(key, 0, record_size, 'a'));
+        }
+        // one leaf: nothing else to evict for room
+        btree_t tree(&budget, fs, testing_directory, keyed_record_key, 12);
+        for (auto& record : records) {
+            REQUIRE(tree.append(as_item(record)));
+        }
+        REQUIRE(budget.set_limit(budget.used() + DEFAULT_BLOCK_SIZE / 2));
+
+        std::string same_size = make_keyed_record(3, 0, record_size, 'b');
+        REQUIRE(tree.update(as_item(records[3]), as_item(same_size)));
+        REQUIRE(tree.contains(btree_t::index_t(uint64_t{3}), as_item(same_size)));
+
+        std::string grown = make_keyed_record(5, 0, DEFAULT_BLOCK_SIZE + 4096, 'c');
+        REQUIRE_FALSE(tree.update(as_item(records[5]), as_item(grown)));
+        REQUIRE(tree.take_memory_shortfall().needed != 0);
+        REQUIRE(tree.size() == records.size());
+        REQUIRE(tree.contains(btree_t::index_t(uint64_t{5}), as_item(records[5])));
+        REQUIRE_FALSE(tree.contains(btree_t::index_t(uint64_t{5}), as_item(grown)));
+
+        REQUIRE(budget.set_limit(no_limit));
+        REQUIRE(tree.update(as_item(records[5]), as_item(grown)));
+        REQUIRE(tree.contains(btree_t::index_t(uint64_t{5}), as_item(grown)));
+        REQUIRE(tree.size() == records.size());
+
+        remove_directory(fs, testing_directory);
+    }
+}
+
 TEST_CASE("core::b_plus_tree::flush_does_not_write_uninitialised_memory") {
     auto upstream = core::pmr::otterbrix_resource();
     auto resource = core::pmr::budget_resource_t(&upstream, no_limit);
@@ -3558,7 +3975,7 @@ TEST_CASE("core::b_plus_tree::a_tampered_leaf_header_is_refused_not_believed") {
     remove_directory(fs, testing_directory);
 }
 
-TEST_CASE("core::b_plus_tree::a_scan_survives_an_allocation_refusal_on_a_lazy_block") {
+TEST_CASE("core::b_plus_tree::reads_of_lazy_blocks_without_room") {
     auto upstream = core::pmr::otterbrix_resource();
     auto resource = core::pmr::budget_resource_t(&upstream, no_limit);
     path_t testing_directory = scratch_dir("btree_oom_lazy_block");
@@ -3594,11 +4011,25 @@ TEST_CASE("core::b_plus_tree::a_scan_survives_an_allocation_refusal_on_a_lazy_bl
     {
         REQUIRE(resource.set_limit(resource.used()));
         std::pmr::vector<uint64_t> starved;
-        REQUIRE(tree.full_scan(&starved, deserialize));
-        REQUIRE(resource.set_limit(no_limit));
+        REQUIRE_FALSE(tree.full_scan(&starved, deserialize));
         CHECK(starved.empty());
-        INFO("the refusal must be on the channel, not swallowed");
-        CHECK(tree.take_load_failure() == load_failure_t::out_of_memory);
+        INFO("the refusal must be reported, not swallowed, and must not poison the tree");
+        CHECK(tree.take_memory_shortfall().needed != 0);
+        CHECK(tree.load_failure() == load_failure_t::none);
+
+        const btree_t::index_t probe(uint64_t(items / 2));
+        CHECK(tree.item_count(probe) == 0);
+        CHECK(tree.take_memory_shortfall().needed != 0);
+
+        std::vector<char> old_item(item_size, 0);
+        write_unaligned<uint64_t>(reinterpret_cast<data_ptr_t>(old_item.data()), items / 2);
+        std::vector<char> new_item = old_item;
+        new_item.back() = 1;
+        CHECK_FALSE(tree.update({reinterpret_cast<data_ptr_t>(old_item.data()), item_size},
+                                {reinterpret_cast<data_ptr_t>(new_item.data()), item_size}));
+        CHECK(tree.take_memory_shortfall().needed != 0);
+        REQUIRE(resource.set_limit(no_limit));
+        CHECK(tree.item_count(probe) == 1);
     }
 
     {
@@ -3615,15 +4046,16 @@ TEST_CASE("core::b_plus_tree::a_scan_survives_an_allocation_refusal_on_a_lazy_bl
 
         REQUIRE(resource.set_limit(resource.used()));
         std::pmr::vector<uint64_t> starved;
-        REQUIRE(reloaded.scan_decending<uint64_t>(btree_t::index_t(uint64_t(0)),
-                                                  btree_t::index_t(uint64_t(items)),
-                                                  items * 2,
-                                                  &starved,
-                                                  deserialize,
-                                                  [](const auto&, const auto&) { return true; }));
+        REQUIRE_FALSE(reloaded.scan_decending<uint64_t>(btree_t::index_t(uint64_t(0)),
+                                                        btree_t::index_t(uint64_t(items)),
+                                                        items * 2,
+                                                        &starved,
+                                                        deserialize,
+                                                        [](const auto&, const auto&) { return true; }));
         REQUIRE(resource.set_limit(no_limit));
         CHECK(starved.empty());
-        CHECK(reloaded.take_load_failure() == load_failure_t::out_of_memory);
+        CHECK(reloaded.take_memory_shortfall().needed != 0);
+        CHECK(reloaded.load_failure() == load_failure_t::none);
     }
 
     remove_directory(fs, testing_directory);

@@ -20,6 +20,8 @@ namespace components::operators {
     // backfill_over_a_mid_batch_hole -- so without this counter a test could not tell that it
     // reached the branch at all, only that the answer happened to be right.
     uint64_t create_index_backfill_partial_copies() noexcept;
+    // Rows fed to the index: index_scan's recheck hides an extra entry
+    uint64_t create_index_backfill_rows() noexcept;
 #endif
 
     // pg_class/pg_index(indisvalid=false)/pg_depend rows are already written by

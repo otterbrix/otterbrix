@@ -1,14 +1,17 @@
 #pragma once
 
 #include <atomic>
+#include <components/catalog/catalog_oids.hpp>
 #include <components/session/session.hpp>
 #include <components/table/transaction.hpp>
+#include <core/result_wrapper.hpp>
 #include <map>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace components::table {
 
@@ -64,7 +67,26 @@ namespace components::table {
         // Resumes txn ids above every id the journal still holds
         void seed_transaction_ids(uint64_t high_water);
 
+        // The id the next transaction gets
+        [[nodiscard]] uint64_t next_transaction_id() const noexcept {
+            return next_transaction_id_.load(std::memory_order_relaxed);
+        }
+
         std::pmr::memory_resource* resource() const noexcept { return resource_; }
+
+        // The user tables whose WAL replay has not ended. A statement naming one is held until it has; CHECKPOINT,
+        // VACUUM and the compact watermark wait for all of them.
+        void begin_recovery(catalog::oid_t table_oid);
+        void end_recovery(catalog::oid_t table_oid);
+        // A replay that failed: every statement from now on is refused with it, as a failed open was.
+        void refuse_after_recovery(core::error_t refusal);
+        // Any table still recovering, or a refusal recorded.
+        [[nodiscard]] bool recovery_pending() const;
+        // Whether any of `table_oids` is still recovering.
+        [[nodiscard]] bool recovering(const std::pmr::vector<catalog::oid_t>& table_oids) const;
+        [[nodiscard]] bool any_recovering() const;
+        // The failed replay's error; no error while none failed.
+        [[nodiscard]] core::error_t recovery_refusal(std::pmr::memory_resource* resource) const;
 
     private:
         // Backs both public horizon readers; requires lock_ held by the caller (not recursive).
@@ -81,6 +103,8 @@ namespace components::table {
         // commit id -> transaction id, for commits allocated by commit() and not yet published
         std::pmr::map<uint64_t, uint64_t> in_flight_commits_;
         std::atomic<uint64_t> published_horizon_{0};
+        std::pmr::unordered_set<catalog::oid_t> recovering_;
+        core::error_t recovery_refusal_{core::error_t::no_error()};
     };
 
 } // namespace components::table

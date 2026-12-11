@@ -203,8 +203,8 @@ namespace components::storage {
             table_.commit_all_deletes(txn_id, commit_id);
         }
 
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) override {
-            table_.revert_all_deletes(txn_id, from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, components::table::revert_from_t from) override {
+            table_.revert_all_deletes(txn_id, from);
         }
 
         std::pmr::memory_resource* resource() const override { return resource_; }

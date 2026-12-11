@@ -23,6 +23,38 @@ namespace services::disk {
     namespace {
         namespace wk = components::catalog::well_known_oid;
 
+        // Present while a fresh catalog is being created: its files are not durable yet, so an open that finds it
+        // discards the directory and creates the catalog again.
+        constexpr const char* catalog_creating_marker = "catalog.creating";
+
+        [[nodiscard]] core::error_t sync_directory(std::pmr::memory_resource* resource,
+                                                   const std::filesystem::path& directory) {
+            local_file_system_t fs;
+            auto handle = open_file(fs, directory, file_flags::READ);
+            if (handle == nullptr || !file_sync(fs, *handle)) {
+                return core::error_t(core::error_code_t::io_error,
+                                     std::pmr::string{"bootstrap REFUSED , the directory " + directory.string() +
+                                                          " could not be fsynced",
+                                                      resource});
+            }
+            return core::error_t::no_error();
+        }
+
+        [[nodiscard]] core::error_t create_durable_marker(std::pmr::memory_resource* resource,
+                                                          const std::filesystem::path& marker) {
+            local_file_system_t fs;
+            auto handle = open_file(fs, marker, file_flags::WRITE | file_flags::FILE_CREATE_NEW);
+            if (handle == nullptr || !file_sync(fs, *handle)) {
+                return core::error_t(
+                    core::error_code_t::io_error,
+                    std::pmr::string{"bootstrap REFUSED , the marker " + marker.string() + " could not be created",
+                                     resource});
+            }
+            handle.reset();
+            RETURN_IF_ERROR(sync_directory(resource, marker.parent_path()));
+            return sync_directory(resource, marker.parent_path().parent_path());
+        }
+
         // The chunk a scan of `col_indices` fills: data[i] holds col_indices[i].
         std::pmr::vector<components::types::complex_logical_type>
         read_types(const components::table::data_table_t& table,
@@ -63,20 +95,19 @@ namespace services::disk {
                                                    core::filesystem::file_flags::WRITE |
                                                        core::filesystem::file_flags::FILE_CREATE_NEW);
             if (tmp == nullptr) {
-                return core::error_t(core::error_code_t::io_error,
-                                     std::pmr::string{"write_checkpoint_sidecar: could not open " +
-                                                          tmp_path.string(),
-                                                      resource});
+                return core::error_t(
+                    core::error_code_t::io_error,
+                    std::pmr::string{"write_checkpoint_sidecar: could not open " + tmp_path.string(), resource});
             }
             auto v = static_cast<std::uint64_t>(wal_id);
             const auto written = tmp->write(&v, sizeof(v));
             if (!written.complete || written.bytes_written != sizeof(v) || !tmp->sync()) {
                 tmp.reset();
                 std::filesystem::remove(tmp_path, rm_ec);
-                return core::error_t(core::error_code_t::io_error,
-                                     std::pmr::string{"write_checkpoint_sidecar: " + sidecar_path.string() +
-                                                          " was NOT updated",
-                                                      resource});
+                return core::error_t(
+                    core::error_code_t::io_error,
+                    std::pmr::string{"write_checkpoint_sidecar: " + sidecar_path.string() + " was NOT updated",
+                                     resource});
             }
             tmp.reset();
             if (!core::filesystem::move_files(fs, tmp_path, sidecar_path)) {
@@ -192,6 +223,20 @@ namespace services::disk {
         OTB_ZONE_N("disk::bootstrap::system_tables");
         const auto sys_db_oid = catalog::well_known_oid::main_database;
         const std::filesystem::path sys_dir = config_.path / std::to_string(static_cast<unsigned>(sys_db_oid));
+        const std::filesystem::path marker = sys_dir / catalog_creating_marker;
+        std::error_code probe_ec;
+        if (std::filesystem::exists(marker, probe_ec)) {
+            warn(log_, "bootstrap: the creation of {} was interrupted; creating the catalog again", sys_dir.string());
+            std::filesystem::remove_all(sys_dir, probe_ec);
+        }
+        // A fresh catalog is written with its syncs deferred: every file once, then one fsync each.
+        const bool fresh = !probe_ec && !std::filesystem::exists(sys_dir, probe_ec) && !probe_ec;
+        if (probe_ec) {
+            return core::error_t(core::error_code_t::io_error,
+                                 std::pmr::string{"bootstrap REFUSED , the pg_catalog directory " + sys_dir.string() +
+                                                      " could not be examined: " + probe_ec.message(),
+                                                  resource()});
+        }
         std::error_code dir_ec;
         std::filesystem::create_directories(sys_dir, dir_ec);
         if (dir_ec) {
@@ -199,6 +244,20 @@ namespace services::disk {
                                  std::pmr::string{"bootstrap REFUSED , the pg_catalog directory " + sys_dir.string() +
                                                       " could not be created: " + dir_ec.message(),
                                                   resource()});
+        }
+        struct create_sync_mode_scope_t {
+            manager_disk_t& manager;
+            const bootstrap_t& boot;
+            void set(components::table::storage::sync_mode_t mode) {
+                for (auto& agent : manager.agents_) {
+                    agent_disk_t::bootstrap_t{*agent, boot}.set_create_sync_mode(mode);
+                }
+            }
+            ~create_sync_mode_scope_t() { set(components::table::storage::sync_mode_t::immediate); }
+        } create_sync_mode{*this, boot};
+        if (fresh) {
+            RETURN_IF_ERROR(create_durable_marker(resource(), marker));
+            create_sync_mode.set(components::table::storage::sync_mode_t::deferred);
         }
 
         auto has_builtin_seed_rows = [](catalog::oid_t tbl_oid) {
@@ -217,11 +276,13 @@ namespace services::disk {
 
         auto bootstrap_one = [&](const components::catalog::system_table_def_t& def) -> core::result_wrapper_t<bool> {
             const auto tbl_oid = def.relation_oid;
+            OTB_ZONE_N("disk::bootstrap::system_table");
+            OTB_ZONE_VALUE(static_cast<unsigned>(tbl_oid));
             if (boot_entry(boot, tbl_oid) != nullptr) {
                 return false;
             }
             bool needs_seeding = false;
-            const auto otbx = sys_dir / std::to_string(static_cast<unsigned>(tbl_oid)) / "table.otbx";
+            const auto otbx = table_otbx_path(config_.path, sys_db_oid, tbl_oid);
             {
                 std::error_code table_dir_ec;
                 std::filesystem::create_directories(otbx.parent_path(), table_dir_ec);
@@ -238,7 +299,7 @@ namespace services::disk {
                           "manager_disk_t::bootstrap_system_tables_sync loading : {} oid={}",
                           std::string(def.name),
                           static_cast<unsigned>(tbl_oid));
-                    if (auto err = load_storage_disk_sync(boot, tbl_oid, sys_db_oid, otbx, def.columns);
+                    if (auto err = load_storage_disk_sync(boot, tbl_oid, otbx, def.columns, /*is_computed=*/false);
                         err.contains_error()) {
                         error(log_,
                               "bootstrap REFUSED , system table {} oid={} could not be opened: {}",
@@ -258,12 +319,8 @@ namespace services::disk {
                           "manager_disk_t::bootstrap_system_tables_sync creating disk : {} oid={}",
                           std::string(def.name),
                           static_cast<unsigned>(tbl_oid));
-                    if (auto create_err = create_storage_disk_sync(boot,
-                                                                   tbl_oid,
-                                                                   sys_db_oid,
-                                                                   def.columns,
-                                                                   otbx,
-                                                                   /*is_computed=*/false);
+                    if (auto create_err =
+                            create_storage_disk_sync(boot, tbl_oid, def.columns, otbx, /*is_computed=*/false);
                         create_err.contains_error()) {
                         error(log_,
                               "bootstrap REFUSED , system table {} oid={} could not be created: {}",
@@ -282,13 +339,14 @@ namespace services::disk {
             return needs_seeding;
         };
 
-        // txn 0: a builtin row is committed the moment it lands, so it needs no commit_append_sync.
+        // txn 0: a builtin row is committed the moment it lands, so it needs no commit stamp.
         auto seed_row = [&](catalog::oid_t tbl_oid, std::string_view tbl_name, components::vector::data_chunk_t& row) {
-            if (auto seeded = append_sync(boot,
-                                          tbl_oid,
-                                          catalog::system_column_attoids(resource(), tbl_oid),
-                                          row,
-                                          components::table::transaction_data::committed());
+            if (auto seeded = apply_journalled_append(resource(),
+                                                      boot_entry(boot, tbl_oid),
+                                                      tbl_oid,
+                                                      catalog::system_column_attoids(resource(), tbl_oid),
+                                                      row,
+                                                      components::table::transaction_data::committed());
                 seeded.has_error()) {
                 error(log_,
                       "bootstrap , builtin row for system table {} oid={} was not written: {}",
@@ -364,8 +422,8 @@ namespace services::disk {
                 if (freshly_created.count(pg_class_oid) != 0) {
                     return true;
                 }
-                auto rk = relkind_for_oid_sync(boot, catalog::well_known_oid::pg_class_table);
-                return !rk.has_error() && rk.value() == '\0';
+                auto classes = read_pg_class_sync(boot);
+                return !classes.has_error() && classes.value().relkind_of(pg_class_oid) == '\0';
             }();
             const bool self_rows_catch_up = self_rows_missing && freshly_created.count(pg_class_oid) == 0;
             if (self_rows_missing) {
@@ -483,97 +541,102 @@ namespace services::disk {
             if (namespace_read_failed) {
                 warn(log_, "bootstrap , main information_schema catch-up skipped , pg_namespace could not be read");
             } else {
-            if (!namespace_present) {
-                auto writes = catalog::build_create_namespace_writes(resource(),
-                                                                     "information_schema",
-                                                                     wk::information_schema_namespace,
-                                                                     wk::main_database);
-                std::unordered_map<catalog::oid_t, std::uint64_t> expected;
-                for (auto& write : writes) {
-                    auto& rows = expected.try_emplace(write.table_oid, rows_in_sync(write.table_oid)).first->second;
-                    rows += write.row.size();
-                    seed_row(write.table_oid, catalog::find_system_table(write.table_oid)->name, write.row);
-                }
-                for (const auto& [table_oid, rows] : expected) {
-                    RETURN_IF_ERROR(require_seeded(table_oid, catalog::find_system_table(table_oid)->name, rows));
-                    if (auto* entry = boot_entry(boot, table_oid); entry != nullptr) {
-                        auto cp_r = entry->table_storage.checkpoint();
-                        if (cp_r.has_error()) {
-                            error(log_,
-                                  "manager_disk bootstrap: information_schema namespace checkpoint failed for oid={}",
-                                  static_cast<unsigned>(table_oid));
-                            return cp_r.error();
+                if (!namespace_present) {
+                    auto writes = catalog::build_create_namespace_writes(resource(),
+                                                                         "information_schema",
+                                                                         wk::information_schema_namespace,
+                                                                         wk::main_database);
+                    std::unordered_map<catalog::oid_t, std::uint64_t> expected;
+                    for (auto& write : writes) {
+                        auto& rows = expected.try_emplace(write.table_oid, rows_in_sync(write.table_oid)).first->second;
+                        rows += write.row.size();
+                        seed_row(write.table_oid, catalog::find_system_table(write.table_oid)->name, write.row);
+                    }
+                    for (const auto& [table_oid, rows] : expected) {
+                        RETURN_IF_ERROR(require_seeded(table_oid, catalog::find_system_table(table_oid)->name, rows));
+                        if (auto* entry = boot_entry(boot, table_oid); entry != nullptr) {
+                            auto cp_r = entry->table_storage.checkpoint();
+                            if (cp_r.has_error()) {
+                                error(
+                                    log_,
+                                    "manager_disk bootstrap: information_schema namespace checkpoint failed for oid={}",
+                                    static_cast<unsigned>(table_oid));
+                                return cp_r.error();
+                            }
                         }
                     }
                 }
-            }
-            const auto views = catalog::information_schema_views();
-            std::vector<bool> missing;
-            missing.reserve(views.size());
-            bool any_missing = false;
-            for (const auto& view : views) {
-                const catalog::oid_t view_oid{static_cast<unsigned>(catalog::FIRST_INFORMATION_SCHEMA_OID) +
-                                              static_cast<std::uint32_t>(view.oid_offset)};
-                auto rk = relkind_for_oid_sync(boot, view_oid);
-                const bool absent = !rk.has_error() && rk.value() == '\0';
-                missing.push_back(absent);
-                any_missing = any_missing || absent;
-            }
-            for (std::size_t index = 0; index < views.size(); ++index) {
-                if (missing[index]) {
-                    continue;
+                const auto views = catalog::information_schema_views();
+                std::vector<bool> missing;
+                missing.reserve(views.size());
+                bool any_missing = false;
+                const auto classes = read_pg_class_sync(boot);
+                for (const auto& view : views) {
+                    const catalog::oid_t view_oid{static_cast<unsigned>(catalog::FIRST_INFORMATION_SCHEMA_OID) +
+                                                  static_cast<std::uint32_t>(view.oid_offset)};
+                    const bool absent = !classes.has_error() && classes.value().relkind_of(view_oid) == '\0';
+                    missing.push_back(absent);
+                    any_missing = any_missing || absent;
                 }
-                const catalog::oid_t view_oid{static_cast<unsigned>(catalog::FIRST_INFORMATION_SCHEMA_OID) +
-                                              static_cast<std::uint32_t>(views[index].oid_offset)};
-                RETURN_IF_ERROR(refresh_information_schema_view_sync(boot,
-                                                                     wk::main_database_name,
-                                                                     wk::main_database,
-                                                                     views[index].name,
-                                                                     view_oid));
-            }
-            if (auto* rewrite_entry = boot_entry(boot, wk::pg_rewrite_table); rewrite_entry != nullptr) {
-                auto cp_r = rewrite_entry->table_storage.checkpoint();
-                if (cp_r.has_error()) {
-                    error(log_,
-                          "manager_disk bootstrap: information_schema body refresh checkpoint failed for pg_rewrite");
-                    return cp_r.error();
-                }
-            }
-            if (any_missing) {
-                const auto demand = catalog::information_schema_oid_demand();
-                std::vector<catalog::oid_t> view_oids;
-                view_oids.reserve(demand);
-                for (std::size_t index = 0; index < demand; ++index) {
-                    view_oids.push_back(catalog::oid_t{static_cast<unsigned>(catalog::FIRST_INFORMATION_SCHEMA_OID) +
-                                                       static_cast<std::uint32_t>(index)});
-                }
-                VALUE_OR_RETURN(auto view_batch, catalog::oid_batch_t::make(resource(), std::move(view_oids), demand));
-                VALUE_OR_RETURN(auto writes,
-                                catalog::build_information_schema_writes(resource(),
+                for (std::size_t index = 0; index < views.size(); ++index) {
+                    if (missing[index]) {
+                        continue;
+                    }
+                    const catalog::oid_t view_oid{static_cast<unsigned>(catalog::FIRST_INFORMATION_SCHEMA_OID) +
+                                                  static_cast<std::uint32_t>(views[index].oid_offset)};
+                    RETURN_IF_ERROR(refresh_information_schema_view_sync(boot,
                                                                          wk::main_database_name,
                                                                          wk::main_database,
-                                                                         wk::information_schema_namespace,
-                                                                         view_batch,
-                                                                         missing));
-                std::unordered_map<catalog::oid_t, std::uint64_t> expected;
-                for (auto& write : writes) {
-                    auto& rows = expected.try_emplace(write.table_oid, rows_in_sync(write.table_oid)).first->second;
-                    rows += write.row.size();
-                    seed_row(write.table_oid, catalog::find_system_table(write.table_oid)->name, write.row);
+                                                                         views[index].name,
+                                                                         view_oid));
                 }
-                for (const auto& [table_oid, rows] : expected) {
-                    RETURN_IF_ERROR(require_seeded(table_oid, catalog::find_system_table(table_oid)->name, rows));
-                    if (auto* entry = boot_entry(boot, table_oid); entry != nullptr) {
-                        auto cp_r = entry->table_storage.checkpoint();
-                        if (cp_r.has_error()) {
-                            error(log_,
-                                  "manager_disk bootstrap: information_schema catch-up checkpoint failed for oid={}",
-                                  static_cast<unsigned>(table_oid));
-                            return cp_r.error();
+                if (auto* rewrite_entry = boot_entry(boot, wk::pg_rewrite_table); rewrite_entry != nullptr) {
+                    auto cp_r = rewrite_entry->table_storage.checkpoint();
+                    if (cp_r.has_error()) {
+                        error(
+                            log_,
+                            "manager_disk bootstrap: information_schema body refresh checkpoint failed for pg_rewrite");
+                        return cp_r.error();
+                    }
+                }
+                if (any_missing) {
+                    const auto demand = catalog::information_schema_oid_demand();
+                    std::vector<catalog::oid_t> view_oids;
+                    view_oids.reserve(demand);
+                    for (std::size_t index = 0; index < demand; ++index) {
+                        view_oids.push_back(
+                            catalog::oid_t{static_cast<unsigned>(catalog::FIRST_INFORMATION_SCHEMA_OID) +
+                                           static_cast<std::uint32_t>(index)});
+                    }
+                    VALUE_OR_RETURN(auto view_batch,
+                                    catalog::oid_batch_t::make(resource(), std::move(view_oids), demand));
+                    VALUE_OR_RETURN(auto writes,
+                                    catalog::build_information_schema_writes(resource(),
+                                                                             wk::main_database_name,
+                                                                             wk::main_database,
+                                                                             wk::information_schema_namespace,
+                                                                             view_batch,
+                                                                             missing));
+                    std::unordered_map<catalog::oid_t, std::uint64_t> expected;
+                    for (auto& write : writes) {
+                        auto& rows = expected.try_emplace(write.table_oid, rows_in_sync(write.table_oid)).first->second;
+                        rows += write.row.size();
+                        seed_row(write.table_oid, catalog::find_system_table(write.table_oid)->name, write.row);
+                    }
+                    for (const auto& [table_oid, rows] : expected) {
+                        RETURN_IF_ERROR(require_seeded(table_oid, catalog::find_system_table(table_oid)->name, rows));
+                        if (auto* entry = boot_entry(boot, table_oid); entry != nullptr) {
+                            auto cp_r = entry->table_storage.checkpoint();
+                            if (cp_r.has_error()) {
+                                error(
+                                    log_,
+                                    "manager_disk bootstrap: information_schema catch-up checkpoint failed for oid={}",
+                                    static_cast<unsigned>(table_oid));
+                                return cp_r.error();
+                            }
                         }
                     }
                 }
-            }
             }
         }
 
@@ -584,11 +647,11 @@ namespace services::disk {
             std::vector<bool> missing;
             missing.reserve(views.size());
             bool any_missing = false;
+            const auto classes = read_pg_class_sync(boot);
             for (const auto& view : views) {
                 const catalog::oid_t view_oid{static_cast<unsigned>(catalog::FIRST_PG_CATALOG_VIEW_OID) +
                                               static_cast<std::uint32_t>(view.oid_offset)};
-                auto rk = relkind_for_oid_sync(boot, view_oid);
-                const bool absent = !rk.has_error() && rk.value() == '\0';
+                const bool absent = !classes.has_error() && classes.value().relkind_of(view_oid) == '\0';
                 missing.push_back(absent);
                 any_missing = any_missing || absent;
             }
@@ -799,6 +862,23 @@ namespace services::disk {
                 }
             }
         }
+        if (fresh) {
+            for (auto& agent : agents_) {
+                RETURN_IF_ERROR(agent_disk_t::bootstrap_t{*agent, boot}.make_durable());
+            }
+            for (auto tbl_oid : freshly_created) {
+                RETURN_IF_ERROR(sync_directory(resource(), sys_dir / std::to_string(static_cast<unsigned>(tbl_oid))));
+            }
+            RETURN_IF_ERROR(sync_directory(resource(), sys_dir));
+            std::error_code remove_ec;
+            if (!std::filesystem::remove(marker, remove_ec) || remove_ec) {
+                return core::error_t(
+                    core::error_code_t::io_error,
+                    std::pmr::string{"bootstrap REFUSED , the marker " + marker.string() + " could not be removed",
+                                     resource()});
+            }
+            RETURN_IF_ERROR(sync_directory(resource(), sys_dir));
+        }
         return core::error_t::no_error();
     }
 
@@ -884,10 +964,10 @@ namespace services::disk {
     }
 
     core::error_t manager_disk_t::refresh_information_schema_view_sync(const bootstrap_t& boot,
-                                                                      const std::string& database,
-                                                                      catalog::oid_t database_oid,
-                                                                      std::string_view view_name,
-                                                                      catalog::oid_t view_oid) {
+                                                                       const std::string& database,
+                                                                       catalog::oid_t database_oid,
+                                                                       std::string_view view_name,
+                                                                       catalog::oid_t view_oid) {
         const auto expected = catalog::information_schema_view_body(database, database_oid, view_name);
         if (expected.empty()) {
             return core::error_t::no_error();
@@ -938,22 +1018,24 @@ namespace services::disk {
         if (!differs || row_ids.empty() || first_rule_oid == catalog::INVALID_OID) {
             return core::error_t::no_error();
         }
-        RETURN_IF_ERROR(delete_sync(boot,
-                                    wk::pg_rewrite_table,
-                                    row_ids,
-                                    static_cast<uint64_t>(row_ids.size()),
-                                    components::table::transaction_data::committed()));
+        RETURN_IF_ERROR(apply_journalled_delete(resource(),
+                                                entry,
+                                                wk::pg_rewrite_table,
+                                                row_ids,
+                                                static_cast<uint64_t>(row_ids.size()),
+                                                components::table::transaction_data::committed()));
         auto row = catalog::build_view_rewrite_row(resource(),
                                                    first_rule_oid,
                                                    std::string{view_name},
                                                    view_oid,
                                                    catalog::relkind::view,
                                                    expected);
-        auto appended = append_sync(boot,
-                                    wk::pg_rewrite_table,
-                                    catalog::system_column_attoids(resource(), wk::pg_rewrite_table),
-                                    row.row,
-                                    components::table::transaction_data::committed());
+        auto appended = apply_journalled_append(resource(),
+                                                entry,
+                                                wk::pg_rewrite_table,
+                                                catalog::system_column_attoids(resource(), wk::pg_rewrite_table),
+                                                row.row,
+                                                components::table::transaction_data::committed());
         if (appended.has_error()) {
             return appended.error();
         }
@@ -961,11 +1043,10 @@ namespace services::disk {
     }
 
     core::error_t manager_disk_t::bootstrap_missing_information_schema_views_sync(const bootstrap_t& boot,
-                                                                                 wal::id_t checkpoint_wal_id) {
+                                                                                  wal::id_t checkpoint_wal_id) {
         OTB_ZONE_N("disk::bootstrap::information_schema_views");
-        const auto scan_table = [&](catalog::oid_t table_oid,
-                                    const std::vector<std::uint64_t>& columns,
-                                    auto&& read) -> core::error_t {
+        const auto scan_table =
+            [&](catalog::oid_t table_oid, const std::vector<std::uint64_t>& columns, auto&& read) -> core::error_t {
             auto* entry = boot_entry(boot, table_oid);
             if (entry == nullptr) {
                 return core::error_t::no_error();
@@ -1007,19 +1088,22 @@ namespace services::disk {
             std::string name;
         };
         std::vector<database_row_t> databases;
-        if (auto read = scan_table(wk::pg_database_table, {0, 1, 2}, [&](const auto& chunk, uint64_t row) {
-                if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
-                    return;
-                }
-                if (!chunk.template get_value<std::string_view>(2, row).empty()) {
-                    return; // a connection's database has no information_schema of its own
-                }
-                const auto oid = chunk.template get_value<catalog::oid_t>(0, row);
-                if (oid == wk::main_database) {
-                    return;
-                }
-                databases.push_back({oid, std::string{chunk.template get_value<std::string_view>(1, row)}});
-            });
+        if (auto read = scan_table(
+                wk::pg_database_table,
+                {0, 1, 2},
+                [&](const auto& chunk, uint64_t row) {
+                    if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
+                        return;
+                    }
+                    if (!chunk.template get_value<std::string_view>(2, row).empty()) {
+                        return; // a connection's database has no information_schema of its own
+                    }
+                    const auto oid = chunk.template get_value<catalog::oid_t>(0, row);
+                    if (oid == wk::main_database) {
+                        return;
+                    }
+                    databases.push_back({oid, std::string{chunk.template get_value<std::string_view>(1, row)}});
+                });
             read.contains_error()) {
             // A failed catalog read is not "there is nothing to catch up": start as before this step.
             warn(log_,
@@ -1030,19 +1114,21 @@ namespace services::disk {
         for (const auto& database : databases) {
             catalog::oid_t namespace_oid = catalog::INVALID_OID;
             if (auto read =
-                    scan_table(wk::pg_namespace_table, {0, 1, 2}, [&](const auto& chunk, uint64_t row) {
-                        if (namespace_oid != catalog::INVALID_OID || chunk.is_null(0, row) ||
-                            chunk.is_null(1, row) || chunk.is_null(2, row)) {
-                            return;
-                        }
-                        if (chunk.template get_value<catalog::oid_t>(2, row) != database.oid) {
-                            return;
-                        }
-                        if (chunk.template get_value<std::string_view>(1, row) != "information_schema") {
-                            return;
-                        }
-                        namespace_oid = chunk.template get_value<catalog::oid_t>(0, row);
-                    });
+                    scan_table(wk::pg_namespace_table,
+                               {0, 1, 2},
+                               [&](const auto& chunk, uint64_t row) {
+                                   if (namespace_oid != catalog::INVALID_OID || chunk.is_null(0, row) ||
+                                       chunk.is_null(1, row) || chunk.is_null(2, row)) {
+                                       return;
+                                   }
+                                   if (chunk.template get_value<catalog::oid_t>(2, row) != database.oid) {
+                                       return;
+                                   }
+                                   if (chunk.template get_value<std::string_view>(1, row) != "information_schema") {
+                                       return;
+                                   }
+                                   namespace_oid = chunk.template get_value<catalog::oid_t>(0, row);
+                               });
                 read.contains_error()) {
                 warn(log_,
                      "bootstrap , information_schema catch-up for database {} skipped , pg_namespace could not be "
@@ -1055,19 +1141,22 @@ namespace services::disk {
                 continue;
             }
             std::vector<std::string> existing_views;
-            if (auto read = scan_table(wk::pg_class_table, {2, 1, 3}, [&](const auto& chunk, uint64_t row) {
-                    if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
-                        return;
-                    }
-                    if (chunk.template get_value<catalog::oid_t>(0, row) != namespace_oid) {
-                        return;
-                    }
-                    const auto kind = chunk.template get_value<std::string_view>(2, row);
-                    if (kind.size() != 1 || kind.front() != 'v') {
-                        return;
-                    }
-                    existing_views.emplace_back(chunk.template get_value<std::string_view>(1, row));
-                });
+            if (auto read =
+                    scan_table(wk::pg_class_table,
+                               {2, 1, 3},
+                               [&](const auto& chunk, uint64_t row) {
+                                   if (chunk.is_null(0, row) || chunk.is_null(1, row) || chunk.is_null(2, row)) {
+                                       return;
+                                   }
+                                   if (chunk.template get_value<catalog::oid_t>(0, row) != namespace_oid) {
+                                       return;
+                                   }
+                                   const auto kind = chunk.template get_value<std::string_view>(2, row);
+                                   if (kind.size() != 1 || kind.front() != 'v') {
+                                       return;
+                                   }
+                                   existing_views.emplace_back(chunk.template get_value<std::string_view>(1, row));
+                               });
                 read.contains_error()) {
                 warn(log_,
                      "bootstrap , information_schema catch-up for database {} skipped , pg_class could not be read: {}",
@@ -1088,8 +1177,8 @@ namespace services::disk {
             }
             // The views that exist keep their OIDs; their stored bodies may predate a body change.
             for (const auto& view : views) {
-                bool present = std::find(existing_views.begin(), existing_views.end(), view.name) !=
-                               existing_views.end();
+                bool present =
+                    std::find(existing_views.begin(), existing_views.end(), view.name) != existing_views.end();
                 if (!present) {
                     continue;
                 }
@@ -1110,11 +1199,8 @@ namespace services::disk {
                 if (view_oid == catalog::INVALID_OID) {
                     continue;
                 }
-                RETURN_IF_ERROR(refresh_information_schema_view_sync(boot,
-                                                                     database.name,
-                                                                     database.oid,
-                                                                     view.name,
-                                                                     view_oid));
+                RETURN_IF_ERROR(
+                    refresh_information_schema_view_sync(boot, database.name, database.oid, view.name, view_oid));
                 touched_rewrite = true;
             }
             if (!any_missing) {
@@ -1141,11 +1227,12 @@ namespace services::disk {
                 touched[wk::pg_rewrite_table] = true;
             }
             for (auto& write : writes) {
-                auto appended = append_sync(boot,
-                                            write.table_oid,
-                                            catalog::system_column_attoids(resource(), write.table_oid),
-                                            write.row,
-                                            components::table::transaction_data::committed());
+                auto appended = apply_journalled_append(resource(),
+                                                        boot_entry(boot, write.table_oid),
+                                                        write.table_oid,
+                                                        catalog::system_column_attoids(resource(), write.table_oid),
+                                                        write.row,
+                                                        components::table::transaction_data::committed());
                 if (appended.has_error()) {
                     error(log_,
                           "manager_disk bootstrap: information_schema row for database oid={} was not written: {}",
@@ -1232,7 +1319,8 @@ namespace services::disk {
         return max_commit_id;
     }
 
-    core::error_t manager_disk_t::load_user_table_storages_sync(const bootstrap_t& boot) {
+    core::error_t manager_disk_t::load_user_table_storages_sync(const bootstrap_t& boot,
+                                                                const pg_class_view_t& classes) {
         OTB_ZONE_N("disk::bootstrap::load_user_table_storages");
         const auto listing_refused = [this](const core::error_t& why) {
             return core::error_t(core::error_code_t::io_error,
@@ -1251,6 +1339,12 @@ namespace services::disk {
             return core::error_t::no_error();
         }
         // Layout: ${config_.path}/${database_oid}/${table_oid}/table.otbx; system tables are already loaded here.
+        struct table_file_t {
+            catalog::oid_t oid;
+            catalog::oid_t database_oid;
+            std::filesystem::path otbx;
+        };
+        std::vector<table_file_t> files;
         auto databases = core::filesystem::list_dir(resource(), config_.path);
         if (databases.has_error()) {
             return listing_refused(databases.error());
@@ -1298,113 +1392,95 @@ namespace services::disk {
                     }
                     continue;
                 }
-                trace(log_,
-                      "manager_disk_t::load_user_table_storages_sync : oid={} db_oid={}",
-                      static_cast<unsigned>(tbl_oid),
-                      static_cast<unsigned>(db_oid));
-                // A never-checkpointed .otbx whose rows are still in the WAL is deferred there, not an error;
-                // any other refusal stops the start of the whole database.
-                if (auto err = load_storage_disk_sync(boot, tbl_oid, db_oid, otbx, {}); err.contains_error()) {
-                    error(log_,
-                          "load_user_table_storages_sync: oid={} did not load, the start is refused: {}",
-                          static_cast<unsigned>(tbl_oid),
-                          err.what.c_str());
-                    return err;
-                }
+                files.push_back(table_file_t{tbl_oid, db_oid, std::move(otbx)});
+            }
+        }
+        if (files.empty()) {
+            return core::error_t::no_error();
+        }
+
+        // One pg_attribute read for every file found, not one per file.
+        std::unordered_set<catalog::oid_t> wanted;
+        wanted.reserve(files.size());
+        for (const auto& file : files) {
+            wanted.insert(file.oid);
+        }
+        auto cols_by_relid = collect_catalog_columns_sync(boot, wanted);
+        for (auto& file : files) {
+            trace(log_,
+                  "manager_disk_t::load_user_table_storages_sync : oid={} db_oid={}",
+                  static_cast<unsigned>(file.oid),
+                  static_cast<unsigned>(file.database_oid));
+            std::vector<components::table::column_definition_t> columns;
+            if (auto found = cols_by_relid.find(file.oid); found != cols_by_relid.end()) {
+                columns = std::move(found->second);
+            }
+            // Computed (relkind='g') tables have a legitimately empty schema; the relkind opens a young one schema-less.
+            const bool is_computed = columns.empty() && classes.relkind_of(file.oid) == catalog::relkind::computed;
+            // A never-checkpointed .otbx whose rows are still in the WAL is deferred there, not an error;
+            // any other refusal stops the start of the whole database.
+            if (auto err = load_storage_disk_sync(boot, file.oid, file.otbx, std::move(columns), is_computed);
+                err.contains_error()) {
+                error(log_,
+                      "load_user_table_storages_sync: oid={} did not load, the start is refused: {}",
+                      static_cast<unsigned>(file.oid),
+                      err.what.c_str());
+                return err;
             }
         }
         return core::error_t::no_error();
     }
 
-    core::result_wrapper_t<std::size_t> manager_disk_t::rehydrate_missing_user_storages_sync(const bootstrap_t& boot) {
+    core::result_wrapper_t<std::size_t>
+    manager_disk_t::rehydrate_missing_user_storages_sync(const bootstrap_t& boot, const pg_class_view_t& classes) {
         OTB_ZONE_N("disk::bootstrap::rehydrate_missing_storages");
         // The early returns below use error_t, not 0 — 0 is also what a healthy, empty database answers.
         std::size_t unclosed = 0;
 
-        // pg_class layout: [oid, relname, relnamespace, relkind, relstoragemode]; avoids misplacing the .otbx.
-        std::vector<std::pair<catalog::oid_t, catalog::oid_t>> need_oids; // (table oid, namespace oid)
-        {
-            auto* cls_entry = boot_entry(boot, pg_class_oid);
-            if (cls_entry == nullptr) {
-                return core::error_t(core::error_code_t::io_error,
-                                     std::pmr::string{"rehydrate_missing_user_storages_sync: pg_class is not loaded — "
-                                                      "no alive table can be named, so no lost .otbx can be recreated",
-                                                      resource()});
+        struct lost_table_t {
+            catalog::oid_t oid;
+            catalog::oid_t namespace_oid;
+        };
+        std::vector<lost_table_t> need_oids;
+        for (const auto& [oid, row] : classes.rows) {
+            if (oid < catalog::FIRST_USER_OID || !row.alive || has_storage(boot, oid)) {
+                continue;
             }
-            auto& cls_table = cls_entry->table_storage.table();
-            if (cls_table.column_count() < 4) {
-                return core::error_t(core::error_code_t::data_corruption,
-                                     std::pmr::string{"rehydrate_missing_user_storages_sync: pg_class carries only " +
-                                                          std::to_string(cls_table.column_count()) +
-                                                          " columns and cannot be scanned for alive tables",
-                                                      resource()});
+            const char relkind = row.relkind == '\0' ? catalog::relkind::regular : row.relkind;
+            // Only relkinds with physical row storage; views, computed tables, sequences etc. have none.
+            if (relkind != catalog::relkind::regular && relkind != catalog::relkind::materialized_view) {
+                continue;
             }
-            if (cls_table.calculate_size() == 0) {
-                return std::size_t{0};
+            if (row.namespace_oid == catalog::INVALID_OID) {
+                // The namespace names the directory the file must be recreated in; nothing else implies it.
+                error(log_,
+                      "manager_disk_t::rehydrate_missing_user_storages_sync: pg_class row oid={} "
+                      "carries no relnamespace; cannot place its .otbx and refusing to guess",
+                      static_cast<unsigned>(oid));
+                ++unclosed;
+                continue;
             }
-            const auto remote_namespaces = remote_namespace_oids_sync(boot);
-            core::pmr::otterbrix_resource scan_resource;
-            // [oid, relnamespace, relkind]
-            std::vector<components::table::storage_index_t> col_indices;
-            col_indices.emplace_back(static_cast<int64_t>(0));
-            col_indices.emplace_back(static_cast<int64_t>(2));
-            col_indices.emplace_back(static_cast<int64_t>(3));
-            components::table::table_scan_state scan_state(&scan_resource);
-            cls_table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
-            auto chunk_types = read_types(cls_table, col_indices, &scan_resource);
-            while (true) {
-                components::vector::data_chunk_t chunk(&scan_resource,
-                                                       chunk_types,
-                                                       components::vector::DEFAULT_VECTOR_CAPACITY);
-                cls_table.scan(chunk, scan_state);
-                if (chunk.size() == 0)
-                    break;
-                for (uint64_t i = 0; i < chunk.size(); ++i) {
-                    if (chunk.is_null(0, i))
-                        continue;
-                    const auto oid = chunk.get_value<catalog::oid_t>(0, i);
-                    if (oid < catalog::FIRST_USER_OID)
-                        continue;
-                    if (has_storage(boot, oid))
-                        continue;
-                    const bool rk_null = chunk.is_null(2, i);
-                    const auto rk_v = rk_null ? std::string_view{} : chunk.get_value<std::string_view>(2, i);
-                    const char relkind = (rk_null || rk_v.empty()) ? catalog::relkind::regular : rk_v.front();
-                    // Only relkinds with physical row storage; views, computed tables, sequences etc. have none.
-                    if (relkind != catalog::relkind::regular && relkind != catalog::relkind::materialized_view) {
-                        continue;
-                    }
-                    if (chunk.is_null(1, i)) {
-                        // The namespace names the directory the file must be recreated in; nothing else implies it.
-                        error(log_,
-                              "manager_disk_t::rehydrate_missing_user_storages_sync: pg_class row oid={} "
-                              "carries no relnamespace; cannot place its .otbx and refusing to guess",
-                              static_cast<unsigned>(oid));
-                        ++unclosed;
-                        continue;
-                    }
-                    const auto ns_oid = chunk.get_value<catalog::oid_t>(1, i);
-                    if (remote_namespaces.contains(ns_oid)) {
-                        continue;
-                    }
-                    need_oids.emplace_back(oid, ns_oid);
-                }
+            if (classes.remote_namespaces.contains(row.namespace_oid)) {
+                continue;
             }
+            need_oids.push_back(lost_table_t{oid, row.namespace_oid});
         }
         if (need_oids.empty()) {
             return unclosed;
         }
+        std::sort(need_oids.begin(), need_oids.end(), [](const lost_table_t& left, const lost_table_t& right) {
+            return left.oid < right.oid;
+        });
 
         std::unordered_set<catalog::oid_t> wanted;
         wanted.reserve(need_oids.size());
         for (const auto& need : need_oids) {
-            wanted.insert(need.first);
+            wanted.insert(need.oid);
         }
         auto cols_by_relid = collect_catalog_columns_sync(boot, wanted);
 
         for (const auto& [oid, ns_oid] : need_oids) {
-            auto otbx = config_.path / std::to_string(static_cast<unsigned>(ns_oid)) /
-                        std::to_string(static_cast<unsigned>(oid)) / "table.otbx";
+            auto otbx = table_otbx_path(config_.path, ns_oid, oid);
 
             // Recreates a table whose .otbx was LOST (unfsynced dir entry after a crash) — not one PRESENT but
             // refused by the loader, which is still every byte the operator has; creating over it destroys that.
@@ -1470,7 +1546,7 @@ namespace services::disk {
                                                           ") could not be created: " + dir_ec.message(),
                                                       resource()});
             }
-            if (auto err = create_storage_disk_sync(boot, oid, ns_oid, std::move(defs), otbx, /*is_computed=*/false);
+            if (auto err = create_storage_disk_sync(boot, oid, std::move(defs), otbx, /*is_computed=*/false);
                 err.contains_error()) {
                 error(log_,
                       "manager_disk_t::rehydrate_missing_user_storages_sync: could not recreate the lost .otbx of "
@@ -1487,14 +1563,21 @@ namespace services::disk {
     // (several columns pack per 256 KiB block), so a column must leave via table_storage_t::drop_column before
     // its blocks are armed. Compared by attoid, never name: a RENAME's catalog half is durable at the WAL commit
     // marker, its storage half only at the table's next checkpoint.
-    core::error_t manager_disk_t::reconcile_storage_with_catalog_sync(const bootstrap_t& boot) {
+    core::error_t
+    manager_disk_t::reconcile_storage_with_catalog_sync(const bootstrap_t& boot,
+                                                        const pg_class_view_t& classes,
+                                                        const std::unordered_set<catalog::oid_t>& recovering) {
         OTB_ZONE_N("disk::bootstrap::reconcile_with_catalog");
-        auto live_oids = scan_live_table_oids_sync(boot);
+        auto live_oids = classes.live_user_tables();
         std::unordered_set<catalog::oid_t> wanted;
         std::pmr::vector<catalog::oid_t> ordered{resource()};
         for (auto oid : live_oids) {
             // Not an error: rehydrate already recreated everything the catalog describes and whose file was lost.
             if (!has_storage(boot, oid)) {
+                continue;
+            }
+            // Reconciled by its recovery, once its records are replayed.
+            if (recovering.contains(oid)) {
                 continue;
             }
             if (wanted.insert(oid).second) {
@@ -1516,120 +1599,155 @@ namespace services::disk {
         }
 
         for (auto oid : ordered) {
-            auto* owned = boot_entry(boot, oid);
-            if (owned == nullptr || owned->storage == nullptr) {
-                continue;
-            }
-            if (owned->table_storage.construction_failed()) {
-                continue; // the load already refused this file loudly
-            }
-
             auto it = cols_by_relid.find(oid);
-            if (it == cols_by_relid.end() || it->second.empty()) {
-                error(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} is a live 'r'/'m' table with "
-                      "{} storage column(s) but NO live pg_attribute column — refusing to read that as a "
-                      "drop; nothing was released",
-                      static_cast<unsigned>(oid),
-                      owned->table_storage.table().column_count());
-                continue;
-            }
-
-            std::size_t catalog_unidentified = 0;
-            for (const auto& def : it->second) {
-                if (def.attoid() == catalog::INVALID_OID) {
-                    ++catalog_unidentified;
-                }
-            }
-            if (catalog_unidentified != 0) {
-                error(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} has {} of {} live "
-                      "pg_attribute column(s) with NO attoid — refusing to reconcile a catalog whose "
-                      "columns are not identified; nothing was released",
-                      static_cast<unsigned>(oid),
-                      catalog_unidentified,
-                      it->second.size());
-                continue;
-            }
-
-            auto& loaded_table = owned->table_storage.table();
-            const auto& layout = it->second;
-            if (loaded_table.columns().size() > layout.size()) {
-                error(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} holds {} storage column(s) and "
-                      "its catalog {} — the storage schema is left as it loaded",
-                      static_cast<unsigned>(oid),
-                      loaded_table.columns().size(),
-                      layout.size());
-                continue;
-            }
-            bool identities_agree = true;
-            for (uint64_t position = 0; position < loaded_table.columns().size(); position++) {
-                auto stored = loaded_table.columns()[position].attoid();
-                if (stored != catalog::INVALID_OID && stored != layout[position].attoid()) {
-                    error(log_,
-                          "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} position {} holds attoid {} "
-                          "in the storage and {} in the catalog — the storage schema is left as it loaded",
-                          static_cast<unsigned>(oid),
-                          position,
-                          static_cast<unsigned>(stored),
-                          static_cast<unsigned>(layout[position].attoid()));
-                    identities_agree = false;
-                    break;
-                }
-            }
-            if (!identities_agree) {
-                continue;
-            }
-
-            struct storage_rename_t {
-                std::string from;
-                std::string to;
-            };
-            std::vector<storage_rename_t> to_rename;
-            for (size_t position = 0; position < loaded_table.columns().size(); position++) {
-                const auto& column = loaded_table.columns()[position];
-                const auto& def = layout[position];
-                if (column.attoid() == catalog::INVALID_OID) {
-                    loaded_table.stamp_column_identity(position, def.attoid());
-                }
-                // A NOT NULL whose storage flag a crash discarded (ALTER ... ADD PRIMARY KEY)
-                if (def.is_not_null()) {
-                    loaded_table.adopt_column_not_null(position);
-                }
-                // A drop whose storage stamp a crash discarded
-                if (def.dropped_at() != components::table::NOT_DELETED_ID &&
-                    column.dropped_at() == components::table::NOT_DELETED_ID) {
-                    loaded_table.stamp_column_dropped(position, def.dropped_at(), 0);
-                    continue;
-                }
-                if (def.dropped_at() == components::table::NOT_DELETED_ID && def.name() != column.name()) {
-                    to_rename.push_back(storage_rename_t{column.name(), def.name()});
-                }
-            }
-
-            // After the drop stamps: a rename looks among live columns only// name is not the one it takes.
-            for (const auto& r : to_rename) {
-                auto renamed = owned->rename_column(r.from, r.to);
-                if (renamed.has_error()) {
-                    error(log_,
-                          "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} could not repair the "
-                          "storage name of column '{}' to '{}': {} — the column and its data are untouched",
-                          static_cast<unsigned>(oid),
-                          r.from,
-                          r.to,
-                          renamed.error().what);
-                    continue;
-                }
-                trace(log_,
-                      "manager_disk_t::reconcile_storage_with_catalog_sync: oid={} repaired the storage name "
-                      "'{}' -> '{}' from the catalog (a RENAME whose storage half a crash discarded)",
-                      static_cast<unsigned>(oid),
-                      r.from,
-                      r.to);
-            }
+            reconcile_storage_entry(log_,
+                                    oid,
+                                    boot_entry(boot, oid),
+                                    it == cols_by_relid.end() ? nullptr : &it->second);
         }
         return core::error_t::no_error();
+    }
+
+    void reconcile_storage_entry(log_t& log,
+                                 catalog::oid_t oid,
+                                 collection_storage_entry_t* owned,
+                                 const std::vector<components::table::column_definition_t>* catalog_columns) {
+        OTB_ZONE_N("disk::reconcile_storage_entry");
+        if (owned == nullptr || owned->storage == nullptr) {
+            return;
+        }
+        if (owned->table_storage.construction_failed()) {
+            return; // the load already refused this file loudly
+        }
+
+        if (catalog_columns == nullptr || catalog_columns->empty()) {
+            error(log,
+                  "disk::reconcile: oid={} is a live 'r'/'m' table with "
+                  "{} storage column(s) but NO live pg_attribute column — refusing to read that as a "
+                  "drop; nothing was released",
+                  static_cast<unsigned>(oid),
+                  owned->table_storage.table().column_count());
+            return;
+        }
+
+        std::size_t catalog_unidentified = 0;
+        for (const auto& def : *catalog_columns) {
+            if (def.attoid() == catalog::INVALID_OID) {
+                ++catalog_unidentified;
+            }
+        }
+        if (catalog_unidentified != 0) {
+            error(log,
+                  "disk::reconcile: oid={} has {} of {} live "
+                  "pg_attribute column(s) with NO attoid — refusing to reconcile a catalog whose "
+                  "columns are not identified; nothing was released",
+                  static_cast<unsigned>(oid),
+                  catalog_unidentified,
+                  catalog_columns->size());
+            return;
+        }
+
+        auto& loaded_table = owned->table_storage.table();
+        const auto& layout = *catalog_columns;
+        if (loaded_table.columns().size() > layout.size()) {
+            error(log,
+                  "disk::reconcile: oid={} holds {} storage column(s) and "
+                  "its catalog {} — the storage schema is left as it loaded",
+                  static_cast<unsigned>(oid),
+                  loaded_table.columns().size(),
+                  layout.size());
+            return;
+        }
+        bool identities_agree = true;
+        for (uint64_t position = 0; position < loaded_table.columns().size(); position++) {
+            auto stored = loaded_table.columns()[position].attoid();
+            if (stored != catalog::INVALID_OID && stored != layout[position].attoid()) {
+                error(log,
+                      "disk::reconcile: oid={} position {} holds attoid {} "
+                      "in the storage and {} in the catalog — the storage schema is left as it loaded",
+                      static_cast<unsigned>(oid),
+                      position,
+                      static_cast<unsigned>(stored),
+                      static_cast<unsigned>(layout[position].attoid()));
+                identities_agree = false;
+                break;
+            }
+        }
+        if (!identities_agree) {
+            return;
+        }
+
+        struct storage_rename_t {
+            std::string from;
+            std::string to;
+        };
+        std::vector<storage_rename_t> to_rename;
+        for (size_t position = 0; position < loaded_table.columns().size(); position++) {
+            const auto& column = loaded_table.columns()[position];
+            const auto& def = layout[position];
+            if (column.attoid() == catalog::INVALID_OID) {
+                loaded_table.stamp_column_identity(position, def.attoid());
+            }
+            // A NOT NULL whose storage flag a crash discarded (ALTER ... ADD PRIMARY KEY)
+            if (def.is_not_null()) {
+                loaded_table.adopt_column_not_null(position);
+            }
+            // A drop whose storage stamp a crash discarded
+            if (def.dropped_at() != components::table::NOT_DELETED_ID &&
+                column.dropped_at() == components::table::NOT_DELETED_ID) {
+                loaded_table.stamp_column_dropped(position, def.dropped_at(), 0, 0);
+                continue;
+            }
+            if (def.dropped_at() == components::table::NOT_DELETED_ID && def.name() != column.name()) {
+                to_rename.push_back(storage_rename_t{column.name(), def.name()});
+            }
+        }
+
+        // After the drop stamps: a rename looks among live columns only// name is not the one it takes.
+        for (const auto& r : to_rename) {
+            auto renamed = owned->rename_column(r.from, r.to);
+            if (renamed.has_error()) {
+                error(log,
+                      "disk::reconcile: oid={} could not repair the "
+                      "storage name of column '{}' to '{}': {} — the column and its data are untouched",
+                      static_cast<unsigned>(oid),
+                      r.from,
+                      r.to,
+                      renamed.error().what);
+                continue;
+            }
+            trace(log,
+                  "disk::reconcile: oid={} repaired the storage name "
+                  "'{}' -> '{}' from the catalog (a RENAME whose storage half a crash discarded)",
+                  static_cast<unsigned>(oid),
+                  r.from,
+                  r.to);
+        }
+    }
+
+    std::vector<table_recovery_facts_t>
+    manager_disk_t::table_recovery_facts_sync(const bootstrap_t& boot,
+                                              const pg_class_view_t& classes,
+                                              const std::vector<catalog::oid_t>& oids) {
+        OTB_ZONE_N("disk::bootstrap::table_recovery_facts");
+        std::unordered_set<catalog::oid_t> wanted(oids.begin(), oids.end());
+        auto cols_by_relid = collect_catalog_columns_sync(boot, wanted);
+        std::vector<table_recovery_facts_t> facts;
+        facts.reserve(oids.size());
+        for (auto oid : oids) {
+            table_recovery_facts_t table;
+            table.table_oid = oid;
+            table.namespace_oid = classes.namespace_of(oid);
+            if (table.namespace_oid != catalog::INVALID_OID) {
+                table.otbx_path = table_otbx_path(config_.path, table.namespace_oid, oid);
+            }
+            table.relkind = classes.relkind_of(oid);
+            if (auto found = cols_by_relid.find(oid); found != cols_by_relid.end()) {
+                table.catalog_columns = std::move(found->second);
+            }
+            facts.push_back(std::move(table));
+        }
+        return facts;
     }
 
     std::unordered_map<components::catalog::oid_t, std::vector<components::table::column_definition_t>>
@@ -1837,141 +1955,125 @@ namespace services::disk {
         return found;
     }
 
-    std::pmr::vector<components::catalog::oid_t> manager_disk_t::scan_live_table_oids_sync(const bootstrap_t& boot) {
-        OTB_ZONE_N("disk::bootstrap::scan_live_table_oids");
-        std::pmr::vector<components::catalog::oid_t> live{resource_};
-        auto* entry = boot_entry(boot, pg_class_oid);
-        if (entry == nullptr) {
-            return live;
-        }
-        auto& table = entry->table_storage.table();
-        if (table.column_count() < 4 || table.calculate_size() == 0) {
-            return live;
-        }
-        const auto remote_namespaces = remote_namespace_oids_sync(boot);
-        core::pmr::otterbrix_resource scan_resource;
-        // [oid, relkind, relnamespace]
-        std::vector<components::table::storage_index_t> col_indices;
-        col_indices.emplace_back(static_cast<int64_t>(0));
-        col_indices.emplace_back(static_cast<int64_t>(3));
-        col_indices.emplace_back(static_cast<int64_t>(2));
-        components::table::table_scan_state scan_state(&scan_resource);
-        table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
-        auto chunk_types = read_types(table, col_indices, &scan_resource);
-        while (true) {
-            components::vector::data_chunk_t chunk(&scan_resource,
-                                                   chunk_types,
-                                                   components::vector::DEFAULT_VECTOR_CAPACITY);
-            table.scan(chunk, scan_state);
-            if (chunk.size() == 0)
-                break;
-            for (uint64_t i = 0; i < chunk.size(); ++i) {
-                if (chunk.is_null(0, i) || chunk.is_null(1, i))
-                    continue;
-                const auto seen = chunk.get_value<catalog::oid_t>(0, i);
-                if (seen < catalog::FIRST_USER_OID)
-                    continue;
-                const auto kind = chunk.get_value<std::string_view>(1, i);
-                if (kind.size() != 1)
-                    continue;
-                const char k = kind.front();
-                if (k != catalog::relkind::regular && k != catalog::relkind::materialized_view)
-                    continue;
-                if (!chunk.is_null(2, i) && remote_namespaces.contains(chunk.get_value<catalog::oid_t>(2, i)))
-                    continue;
-                live.push_back(seen);
+    pg_class_view_t::pg_class_view_t(std::pmr::memory_resource* resource)
+        : rows(resource)
+        , remote_namespaces(resource) {}
+
+    catalog::oid_t pg_class_view_t::namespace_of(catalog::oid_t oid) const {
+        auto it = rows.find(oid);
+        return it == rows.end() || !it->second.alive ? catalog::INVALID_OID : it->second.namespace_oid;
+    }
+
+    char pg_class_view_t::relkind_of(catalog::oid_t oid) const {
+        auto it = rows.find(oid);
+        return it == rows.end() || !it->second.alive ? '\0' : it->second.relkind;
+    }
+
+    bool pg_class_view_t::alive(catalog::oid_t oid) const {
+        auto it = rows.find(oid);
+        return it != rows.end() && it->second.alive;
+    }
+
+    std::pmr::vector<catalog::oid_t> pg_class_view_t::live_user_tables() const {
+        std::pmr::vector<catalog::oid_t> live{rows.get_allocator().resource()};
+        for (const auto& [oid, row] : rows) {
+            if (oid < catalog::FIRST_USER_OID || !row.alive) {
+                continue;
             }
+            if (row.relkind != catalog::relkind::regular && row.relkind != catalog::relkind::materialized_view) {
+                continue;
+            }
+            if (remote_namespaces.contains(row.namespace_oid)) {
+                continue;
+            }
+            live.push_back(oid);
         }
+        std::sort(live.begin(), live.end());
         return live;
     }
 
-    core::result_wrapper_t<char> manager_disk_t::relkind_for_oid_sync(const bootstrap_t& boot,
-                                                                      components::catalog::oid_t table_oid) {
-        char result = '\0';
+    core::result_wrapper_t<pg_class_view_t> manager_disk_t::read_pg_class_sync(const bootstrap_t& boot) {
+        OTB_ZONE_N("disk::bootstrap::read_pg_class");
         auto* entry = boot_entry(boot, pg_class_oid);
         if (entry == nullptr) {
             return core::error_t(core::error_code_t::io_error,
-                                 std::pmr::string{"relkind_for_oid_sync: pg_class is not loaded; the relkind of oid " +
-                                                      std::to_string(static_cast<unsigned>(table_oid)) +
-                                                      " is unknown, not 'regular'",
+                                 std::pmr::string{"read_pg_class_sync: pg_class is not loaded; no table it names can "
+                                                  "be known, nor its kind",
                                                   resource()});
         }
         auto& table = entry->table_storage.table();
         if (table.column_count() < 4) {
-            return core::error_t(
-                core::error_code_t::data_corruption,
-                std::pmr::string{"relkind_for_oid_sync: pg_class carries only " + std::to_string(table.column_count()) +
-                                     " columns and cannot hold a relkind; the relkind of oid " +
-                                     std::to_string(static_cast<unsigned>(table_oid)) + " is unknown, not 'regular'",
-                                 resource()});
+            return core::error_t(core::error_code_t::data_corruption,
+                                 std::pmr::string{"read_pg_class_sync: pg_class carries only " +
+                                                      std::to_string(table.column_count()) +
+                                                      " columns and cannot hold a namespace and a relkind",
+                                                  resource()});
         }
+        pg_class_view_t view{resource()};
         if (table.calculate_size() == 0) {
-            return result;
+            return view;
         }
+        view.remote_namespaces = remote_namespace_oids_sync(boot);
+
         core::pmr::otterbrix_resource scan_resource;
         std::vector<components::table::storage_index_t> col_indices;
-        col_indices.emplace_back(static_cast<int64_t>(0));
-        col_indices.emplace_back(static_cast<int64_t>(3));
-        components::table::table_scan_state scan_state(&scan_resource);
-        table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
+        col_indices.emplace_back(static_cast<int64_t>(catalog::pg_class_col::oid));
+        col_indices.emplace_back(static_cast<int64_t>(catalog::pg_class_col::relnamespace));
+        col_indices.emplace_back(static_cast<int64_t>(catalog::pg_class_col::relkind));
         auto chunk_types = read_types(table, col_indices, &scan_resource);
-        while (true) {
-            components::vector::data_chunk_t chunk(&scan_resource,
-                                                   chunk_types,
-                                                   components::vector::DEFAULT_VECTOR_CAPACITY);
-            table.scan(chunk, scan_state);
-            if (chunk.size() == 0)
-                break;
-            for (uint64_t i = 0; i < chunk.size(); ++i) {
-                if (chunk.is_null(0, i) || chunk.is_null(1, i))
+        const auto take = [&view](const components::vector::data_chunk_t& chunk, bool alive) {
+            for (uint64_t position = 0; position < chunk.size(); ++position) {
+                if (chunk.is_null(0, position)) {
                     continue;
-                const auto seen = chunk.get_value<catalog::oid_t>(0, i);
-                if (seen != table_oid)
-                    continue;
-                const auto kind = chunk.get_value<std::string_view>(1, i);
-                if (kind.size() == 1) {
-                    result = kind.front();
+                }
+                pg_class_row_t row;
+                row.alive = alive;
+                if (!chunk.is_null(1, position)) {
+                    row.namespace_oid = chunk.get_value<catalog::oid_t>(1, position);
+                }
+                if (!chunk.is_null(2, position)) {
+                    const auto kind = chunk.get_value<std::string_view>(2, position);
+                    if (kind.size() == 1) {
+                        row.relkind = kind.front();
+                    }
+                }
+                const auto oid = chunk.get_value<catalog::oid_t>(0, position);
+                if (alive) {
+                    view.rows.insert_or_assign(oid, row);
+                } else {
+                    view.rows.try_emplace(oid, row);
                 }
             }
-        }
-        return result;
-    }
-
-    components::catalog::oid_t manager_disk_t::relnamespace_for_oid_sync(const bootstrap_t& boot,
-                                                                         components::catalog::oid_t table_oid) {
-        auto result = catalog::INVALID_OID;
-        auto* entry = boot_entry(boot, pg_class_oid);
-        if (entry == nullptr) {
-            return result;
-        }
-        auto& table = entry->table_storage.table();
-        if (table.column_count() < 3 || table.calculate_size() == 0) {
-            return result;
-        }
-        core::pmr::otterbrix_resource scan_resource;
-        std::vector<components::table::storage_index_t> col_indices;
-        col_indices.emplace_back(static_cast<int64_t>(0));
-        col_indices.emplace_back(static_cast<int64_t>(2));
-        components::table::table_scan_state scan_state(&scan_resource);
-        table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
-        auto chunk_types = read_types(table, col_indices, &scan_resource);
-        while (true) {
-            components::vector::data_chunk_t chunk(&scan_resource,
-                                                   chunk_types,
-                                                   components::vector::DEFAULT_VECTOR_CAPACITY);
-            table.scan(chunk, scan_state);
-            if (chunk.size() == 0)
-                break;
-            for (uint64_t i = 0; i < chunk.size(); ++i) {
-                if (chunk.is_null(0, i) || chunk.is_null(1, i))
-                    continue;
-                const auto seen = chunk.get_value<catalog::oid_t>(0, i);
-                if (seen != table_oid)
-                    continue;
-                result = chunk.get_value<catalog::oid_t>(1, i);
+        };
+        {
+            components::table::table_scan_state scan_state(&scan_resource);
+            table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
+            while (true) {
+                components::vector::data_chunk_t chunk(&scan_resource,
+                                                       chunk_types,
+                                                       components::vector::DEFAULT_VECTOR_CAPACITY);
+                table.scan(chunk, scan_state);
+                if (chunk.size() == 0) {
+                    break;
+                }
+                take(chunk, true);
             }
         }
-        return result;
+        // COMMITTED_ROWS keeps the tombstones the scan above skips: a dropped table's row, until VACUUM.
+        {
+            components::table::table_scan_state scan_state(&scan_resource);
+            table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
+            while (true) {
+                components::vector::data_chunk_t chunk(&scan_resource,
+                                                       chunk_types,
+                                                       components::vector::DEFAULT_VECTOR_CAPACITY);
+                if (!table.create_index_scan(scan_state, chunk, components::table::table_scan_type::COMMITTED_ROWS)) {
+                    break;
+                }
+                take(chunk, false);
+            }
+        }
+        return view;
     }
 
     core::result_wrapper_t<std::pmr::vector<pg_index_row_t>>
@@ -2129,104 +2231,6 @@ namespace services::disk {
             }
         }
 
-        return result;
-    }
-
-    std::unordered_set<components::catalog::oid_t> manager_disk_t::alive_user_oids_sync(const bootstrap_t& boot) {
-        OTB_ZONE_N("disk::bootstrap::alive_user_oids");
-        std::unordered_set<components::catalog::oid_t> alive;
-        auto* entry = boot_entry(boot, pg_class_oid);
-        if (entry == nullptr) {
-            return alive;
-        }
-        auto& table = entry->table_storage.table();
-        if (table.column_count() == 0 || table.calculate_size() == 0) {
-            return alive;
-        }
-        core::pmr::otterbrix_resource scan_resource;
-        std::vector<components::table::storage_index_t> col_indices;
-        col_indices.emplace_back(static_cast<int64_t>(0));
-        components::table::table_scan_state scan_state(&scan_resource);
-        table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
-        std::pmr::vector<components::types::complex_logical_type> types(&scan_resource);
-        types.push_back(table.columns()[0].type());
-        while (true) {
-            components::vector::data_chunk_t chunk(&scan_resource, types, components::vector::DEFAULT_VECTOR_CAPACITY);
-            table.scan(chunk, scan_state);
-            if (chunk.size() == 0)
-                break;
-            for (uint64_t i = 0; i < chunk.size(); ++i) {
-                if (chunk.is_null(0, i))
-                    continue;
-                const auto seen = chunk.get_value<catalog::oid_t>(0, i);
-                if (seen >= catalog::FIRST_USER_OID) {
-                    alive.insert(seen);
-                }
-            }
-        }
-        return alive;
-    }
-
-    std::pmr::vector<dropped_class_row_t> manager_disk_t::scan_dropped_oids_sync(const bootstrap_t& boot) {
-        OTB_ZONE_N("disk::bootstrap::scan_dropped_oids");
-        // Scans pg_class with COMMITTED_ROWS (includes tombstones), then set-differences against alive_user_oids_sync.
-        std::pmr::vector<dropped_class_row_t> result{resource_};
-        auto* entry = boot_entry(boot, pg_class_oid);
-        if (entry == nullptr) {
-            return result;
-        }
-        auto& table = entry->table_storage.table();
-        if (table.column_count() < 3 || table.calculate_size() == 0) {
-            return result;
-        }
-        core::pmr::otterbrix_resource scan_resource;
-        std::vector<components::table::storage_index_t> col_indices;
-        col_indices.emplace_back(static_cast<int64_t>(0)); // pg_class.oid, then pg_class.relnamespace
-        col_indices.emplace_back(static_cast<int64_t>(2));
-
-        // create_index_scan is used since it exposes table_scan_type; plain scan APIs omit tombstones.
-        std::unordered_map<components::catalog::oid_t, components::catalog::oid_t> ns_by_user_oid;
-        {
-            components::table::table_scan_state scan_state(&scan_resource);
-            table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
-            auto chunk_types = read_types(table, col_indices, &scan_resource);
-            while (true) {
-                components::vector::data_chunk_t chunk(&scan_resource,
-                                                       chunk_types,
-                                                       components::vector::DEFAULT_VECTOR_CAPACITY);
-                const bool produced =
-                    table.create_index_scan(scan_state, chunk, components::table::table_scan_type::COMMITTED_ROWS);
-                if (!produced) {
-                    break;
-                }
-                for (uint64_t i = 0; i < chunk.size(); ++i) {
-                    if (chunk.is_null(0, i))
-                        continue;
-                    const auto seen = chunk.get_value<catalog::oid_t>(0, i);
-                    if (seen < catalog::FIRST_USER_OID) {
-                        continue;
-                    }
-                    const auto ns = chunk.is_null(1, i) ? catalog::INVALID_OID : chunk.get_value<catalog::oid_t>(1, i);
-                    ns_by_user_oid[seen] = ns;
-                }
-            }
-        }
-
-        // delete_id is a sentinel 1, not a real commit id.
-        const auto alive = alive_user_oids_sync(boot);
-        for (const auto& [oid, ns_oid] : ns_by_user_oid) {
-            if (alive.count(oid) != 0) {
-                continue;
-            }
-            if (ns_oid == catalog::INVALID_OID) {
-                error(log_,
-                      "manager_disk_t::scan_dropped_oids_sync: tombstoned pg_class row oid={} carries no "
-                      "relnamespace; cannot locate its .otbx and refusing to guess",
-                      static_cast<unsigned>(oid));
-                continue;
-            }
-            result.push_back(dropped_class_row_t{oid, ns_oid, static_cast<std::uint64_t>(1)});
-        }
         return result;
     }
 

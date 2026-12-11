@@ -911,8 +911,7 @@ namespace services::dispatcher::validation {
                         if (family == 0) {
                             family = current;
                         } else if (family != current) {
-                            fail(core::error_code_t::unimplemented_yet,
-                                 "CASE branches have different type families");
+                            fail(core::error_code_t::unimplemented_yet, "CASE branches have different type families");
                             return;
                         }
                     }

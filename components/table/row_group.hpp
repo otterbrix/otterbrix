@@ -85,6 +85,8 @@ namespace components::table {
 
         // Point-fetch visibility gate asked BEFORE fetch_row gathers; no version manager means every row is visible.
         bool is_visible(const transaction_data& txn, int64_t row_id);
+        // The same gate for fetch_visibility_t::UNDELETED
+        bool is_undeleted(const transaction_data& txn, int64_t row_id);
 
         uint64_t delete_stamp(int64_t row_id);
         void fill_stamps(int64_t row_id, uint64_t count, uint64_t* inserted, uint64_t* deleted);
@@ -109,7 +111,7 @@ namespace components::table {
                              uint64_t command_id);
         void commit_delete(uint64_t commit_id, uint64_t vector_idx, const delete_info& info);
         void commit_all_deletes(uint64_t txn_id, uint64_t commit_id);
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, revert_from_t from);
 
         uint64_t committed_row_count();
         bool has_version_above(uint64_t watermark);

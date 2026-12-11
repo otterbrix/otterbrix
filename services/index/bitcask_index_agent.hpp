@@ -82,19 +82,25 @@ namespace services::index {
 
         unique_future<void> drop(session_id_t session);
         unique_future<core::error_t> clear(session_id_t session);
-        unique_future<core::error_t> stage_inserts(session_id_t session, uint64_t txn_id, key_batch_t values);
-        unique_future<core::error_t> stage_deletes(session_id_t session, uint64_t txn_id, key_batch_t values);
+        unique_future<core::error_t>
+        stage_inserts(session_id_t session, components::table::transaction_data txn, key_batch_t values);
+        unique_future<core::error_t>
+        stage_deletes(session_id_t session, components::table::transaction_data txn, key_batch_t values);
         unique_future<core::error_t> commit_inserts(session_id_t session, uint64_t txn_id, uint64_t commit_id);
         unique_future<core::error_t> commit_deletes(session_id_t session, uint64_t txn_id, uint64_t commit_id);
-        unique_future<core::error_t> revert_inserts(session_id_t session, uint64_t txn_id);
-        unique_future<core::error_t> revert_deletes(session_id_t session, uint64_t txn_id);
+        // Drop the staged writes `from` covers: the newest parts of the transaction's bucket.
+        unique_future<core::error_t>
+        revert_inserts(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
+        unique_future<core::error_t>
+        revert_deletes(session_id_t session, uint64_t txn_id, components::table::revert_from_t from);
         unique_future<core::result_wrapper_t<std::pmr::vector<int64_t>>>
         read_rows(session_id_t session,
                   components::expressions::compare_type compare,
                   components::vector::vector_t key,
-                  uint64_t txn_id,
-                  bool hides_own_deletes);
+                  components::table::transaction_data txn);
         unique_future<core::error_t> force_flush(session_id_t session);
+        // Nothing to reclaim: the store keeps no version stamps, and its erases follow the horizon.
+        unique_future<core::error_t> sweep_versions(session_id_t session, uint64_t watermark);
 
         // Order must match btree_index_agent_t's dispatch_traits exactly: msg_id positions are what
         // let manager_index_t send to a bare address across both families.
@@ -108,7 +114,8 @@ namespace services::index {
                                                        &bitcask_index_agent_t::revert_inserts,
                                                        &bitcask_index_agent_t::revert_deletes,
                                                        &bitcask_index_agent_t::read_rows,
-                                                       &bitcask_index_agent_t::force_flush>;
+                                                       &bitcask_index_agent_t::force_flush,
+                                                       &bitcask_index_agent_t::sweep_versions>;
 
         auto make_type() const noexcept -> const char*;
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
@@ -127,10 +134,23 @@ namespace services::index {
         bitcask_index_disk_t store_;
         bool is_dropped_{false};
 
-        // One staged batch per transaction
-        using pending_txn_map_t = std::pmr::unordered_map<uint64_t, key_batch_t>;
+        // The writes of one sub-transaction and command, in staging order
+        struct staged_part_t {
+            uint64_t sub_id;
+            uint64_t command_id;
+            key_batch_t values;
+        };
+        // Sub and command ids never decrease along it, so an undo takes a suffix
+        using staged_parts_t = std::pmr::vector<staged_part_t>;
+        using pending_txn_map_t = std::pmr::unordered_map<uint64_t, staged_parts_t>;
         pending_txn_map_t pending_inserts_;
         pending_txn_map_t pending_deletes_;
+
+        void
+        stage_(pending_txn_map_t& buckets, const components::table::transaction_data& txn, const key_batch_t& values);
+        void revert_(pending_txn_map_t& buckets, uint64_t txn_id, components::table::revert_from_t from);
+        // The bucket as one batch, for the commit's single txn-log frame; `merged` holds it when there are several parts.
+        [[nodiscard]] key_batch_t& whole_batch_(staged_parts_t& parts, key_batch_t* merged);
 
         // Publishes/erases the ({txn_id}, 0) pair; `apply` is the only difference between insert and delete.
         template<typename ApplyFn>

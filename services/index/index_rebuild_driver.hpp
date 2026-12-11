@@ -33,7 +33,8 @@ namespace services::index {
 
     // Must run after compaction (which renumbers rows an index still keys by the old id) and before
     // WAL truncation (test_checkpoint_rebuild_before_truncate), so a refused rebuild still stops the
-    // round before the journal it would need is destroyed.
+    // round before the journal it would need is destroyed. Rebuilds only the tables a compaction renumbered since
+    // their indexes were built (manager_index_t::indexes_built_at).
     [[nodiscard]] actor_zeta::unique_future<core::error_t>
     repopulate_indexes_after_compaction(std::pmr::memory_resource* resource,
                                         actor_zeta::actor::address_t disk_address,

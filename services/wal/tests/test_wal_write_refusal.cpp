@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <thread>
@@ -30,6 +31,7 @@
 #include "wal_test_attoids.hpp"
 #include <components/log/test/test_log.hpp>
 #include <core/tests/wait_ready.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 // Injected via services::wal::dev_set_wal_file_interposer: nullptr models an unopenable segment
 // (the same value local_file_system.cpp's open_file returns for it), and
@@ -78,6 +80,21 @@ namespace {
         }
     };
 
+    void break_page_crc(const std::filesystem::path& seg, size_t data_page_index) {
+        std::fstream file(seg, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(file.is_open());
+        const auto offset = static_cast<std::streamoff>(data_page_index * PAGE_SIZE + PAGE_HEADER_SIZE + 7);
+        file.seekg(offset);
+        char byte = 0;
+        file.read(&byte, 1);
+        REQUIRE(file.good());
+        byte = static_cast<char>(byte ^ 0x5a);
+        file.seekp(offset);
+        file.write(&byte, 1);
+        file.flush();
+        REQUIRE(file.good());
+    }
+
     template<typename F>
     decltype(auto) await_ready(F& fut) {
         REQUIRE(test_helpers::wait_ready(fut));
@@ -114,13 +131,15 @@ namespace {
             , log_(make_test_log())
             , scheduler_(new actor_zeta::shared_work(2, 1000))
             , config_(make_config(path, max_segment_size, wipe))
-            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                                  scheduler_.get(),
-                                                                  config_,
-                                                                  log_,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{})) {
+            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(
+                  &resource_,
+                  scheduler_.get(),
+                  config_,
+                  log_,
+                  components::pipeline::no_mailbox(),
+                  components::pipeline::no_mailbox(),
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource_, config_, log_))) {
             scheduler_->start();
         }
 
@@ -563,21 +582,41 @@ TEST_CASE("wal::refusal::an_add_column_whose_attoids_do_not_match_its_columns_is
 
 TEST_CASE("wal::refusal::current_wal_id_under_a_recovery_error") {
     const auto path = base_path() / "current_id_recovery_error";
+    const auto db_dir = configuration::config_wal(path).path / std::to_string(static_cast<unsigned>(kMainDb));
     {
-        wal_env_t env(path);
-        auto insert_fut = env.send_insert(/*txn_id=*/1000, /*rows=*/3);
-        REQUIRE_FALSE(await_ready(insert_fut).has_error());
-        auto commit_fut = env.send_commit(/*txn_id=*/1000, wal_sync_mode::FULL);
-        REQUIRE_FALSE(await_ready(commit_fut).has_error());
-        auto cur_fut = env.send_current_wal_id();
-        auto written = await_ready(cur_fut);
-        REQUIRE_FALSE(written.has_error());
-        REQUIRE(written.value() > 0);
+        wal_env_t env(path, /*max_segment_size=*/8192);
+        for (uint64_t i = 0; i < 20; ++i) {
+            auto fut = env.send_insert(/*txn_id=*/1000 + i, /*rows=*/40, i * 40);
+            REQUIRE_FALSE(await_ready(fut).has_error());
+        }
     }
+    REQUIRE(std::filesystem::exists(db_dir / segment_name(2)));
+    break_page_crc(db_dir / segment_name(0), 1);
 
+    // Behind the break replay does not reach it, so the startup scan does not refuse; the journal end does.
     wal_fault_scope_t fault;
-    fault.refuse_open_marker = segment_name(0);
+    fault.refuse_open_marker = segment_name(2);
     wal_env_t env(path, /*max_segment_size=*/0, /*wipe=*/false);
     auto cur_fut = env.send_current_wal_id();
     REQUIRE(await_ready(cur_fut).has_error());
+}
+
+TEST_CASE("wal::refusal::a_segment_replay_needs_that_does_not_open_refuses_the_startup_scan") {
+    const auto path = base_path() / "scan_refuses_unopened_segment";
+    const auto db_dir = configuration::config_wal(path).path / std::to_string(static_cast<unsigned>(kMainDb));
+    {
+        wal_env_t env(path, /*max_segment_size=*/8192);
+        for (uint64_t i = 0; i < 20; ++i) {
+            auto fut = env.send_insert(/*txn_id=*/1100 + i, /*rows=*/40, i * 40);
+            REQUIRE_FALSE(await_ready(fut).has_error());
+        }
+    }
+    REQUIRE(std::filesystem::exists(db_dir / segment_name(2)));
+
+    wal_fault_scope_t fault;
+    fault.refuse_open_marker = segment_name(2);
+    core::pmr::otterbrix_resource resource;
+    auto log = make_test_log();
+    wal_reader_t reader(&resource, configuration::config_wal(path), log);
+    REQUIRE(reader.scan_committed_records().has_error());
 }

@@ -633,7 +633,7 @@ TEST_CASE("services::index::index_disk::scan_range_answers_every_comparison") {
     REQUIRE(probe(compare_type::eq, 4).empty());
 }
 
-// Without id_of's `ok` channel, a refused key leaves `pos` on the bad byte and the row-id read
+// Without read_record_tail's `ok` channel, a refused key leaves `pos` on the bad byte and the row-id read
 // takes the key's own payload instead -- indistinguishable from a real row 0.
 TEST_CASE("services::index::index_disk::a_leaf_record_whose_key_will_not_decode_fails_the_read") {
     using components::expressions::compare_type;
@@ -651,7 +651,7 @@ TEST_CASE("services::index::index_disk::a_leaf_record_whose_key_will_not_decode_
         tree.load();
 
         auto good = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t(7)));
-        components::index::codec::append_le<int64_t>(good, int64_t{5});
+        services::index::append_record_tail(&good, int64_t{5}, services::index::direct_write_stamps);
         REQUIRE(tree.append(reinterpret_cast<core::b_plus_tree::data_ptr_t>(good.data()),
                             static_cast<uint32_t>(good.size())));
 
@@ -758,7 +758,7 @@ TEST_CASE("services::index::index_disk::the_tree_holds_no_descriptor_per_leaf_at
         // DEFAULT_NODE_CAPACITY unique keys per leaf; 1500 distinct keys force >= 11 leaves.
         for (int i = 1; i <= 1500; ++i) {
             auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{i}));
-            components::index::codec::append_le<int64_t>(record, int64_t{i});
+            services::index::append_record_tail(&record, int64_t{i}, services::index::direct_write_stamps);
             REQUIRE_FALSE(
                 index
                     .insert_bulk_unchecked(
@@ -832,7 +832,7 @@ TEST_CASE("services::index::index_disk::btree_inserts_past_its_memory_limit") {
                                     btree_index_disk_t::default_flush_threshold_,
                                     core::b_plus_tree::segment_tree_t::header_size + 4096);
     auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{7}));
-    components::index::codec::append_le<int64_t>(record, int64_t{7});
+    services::index::append_record_tail(&record, int64_t{7}, services::index::direct_write_stamps);
     const core::b_plus_tree::btree_t::item_data item{record.data(), static_cast<uint32_t>(record.size())};
 
     CHECK(index.insert_bulk_unchecked(item).contains_error());
@@ -865,7 +865,7 @@ TEST_CASE("services::index::index_disk::btree_reopened_under_a_limit_its_load_do
     {
         auto index = btree_index_disk_t(path, &resource, btree_index_disk_t::default_flush_threshold_, 4096);
         auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{keys}));
-        components::index::codec::append_le<int64_t>(record, int64_t{keys});
+        services::index::append_record_tail(&record, int64_t{keys}, services::index::direct_write_stamps);
         const core::b_plus_tree::btree_t::item_data item{record.data(), static_cast<uint32_t>(record.size())};
 
         CHECK(index.insert_bulk_unchecked(item).contains_error());
@@ -884,4 +884,236 @@ TEST_CASE("services::index::index_disk::btree_reopened_under_a_limit_its_load_do
     }
 
     std::filesystem::remove_all(path);
+}
+
+TEST_CASE("services::index::btree_record") {
+    using services::index::append_record_tail;
+    using services::index::read_record_tail;
+    using services::index::record_stamps_t;
+    using services::index::record_tail_size;
+
+    auto resource = core::pmr::otterbrix_resource();
+    const record_stamps_t stamps{11, 12, 13, 14};
+    const auto item_of = [](std::pmr::string& record) {
+        return core::b_plus_tree::btree_t::item_data{record.data(), static_cast<uint32_t>(record.size())};
+    };
+
+    SECTION("round trip") {
+        const auto round_trip = [&](const components::vector::vector_t& key) {
+            auto record = services::index::tests::key_bytes(&resource, key);
+            const size_t key_size = record.size();
+            append_record_tail(&record, int64_t{-5}, stamps);
+            REQUIRE(record.size() == key_size + record_tail_size);
+
+            bool ok = true;
+            const auto tail = read_record_tail(item_of(record), &ok);
+            REQUIRE(ok);
+            CHECK(tail.row_id == -5);
+            CHECK(tail.stamps.insert_id == 11);
+            CHECK(tail.stamps.delete_id == 12);
+            CHECK(tail.stamps.insert_command == 13);
+            CHECK(tail.stamps.delete_command == 14);
+            const auto probe = services::index::tests::tree_probe(&resource, key);
+            CHECK(services::index::item_key_getter(item_of(record)) == probe.value);
+        };
+        round_trip(make_scalar(&resource, int64_t{-3}));
+        round_trip(make_scalar(&resource, padded_string(7)));
+    }
+
+    SECTION("short tail") {
+        auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{7}));
+        components::index::codec::append_le<int64_t>(record, int64_t{5});
+        bool ok = true;
+        [[maybe_unused]] const auto tail = read_record_tail(item_of(record), &ok);
+        CHECK_FALSE(ok);
+    }
+
+    SECTION("long tail") {
+        auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, int64_t{7}));
+        append_record_tail(&record, int64_t{5}, stamps);
+        record.push_back('\0');
+        bool ok = true;
+        [[maybe_unused]] const auto tail = read_record_tail(item_of(record), &ok);
+        CHECK_FALSE(ok);
+    }
+
+    SECTION("undecodable key") {
+        std::pmr::string record(&resource);
+        components::index::codec::append_le<uint8_t>(record, uint8_t{200});
+        append_record_tail(&record, int64_t{5}, stamps);
+        bool ok = true;
+        [[maybe_unused]] const auto tail = read_record_tail(item_of(record), &ok);
+        CHECK_FALSE(ok);
+    }
+}
+
+TEST_CASE("services::index::btree_index_disk::visibility") {
+    using components::expressions::compare_type;
+    using components::table::ABORTED_ID;
+    using components::table::NOT_DELETED_ID;
+    using components::table::TRANSACTION_ID_START;
+    using services::index::record_stamps_t;
+
+    auto resource = core::pmr::otterbrix_resource();
+    std::filesystem::path path{index_fixture_path("visibility")};
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+    auto index = btree_index_disk_t(path, &resource);
+
+    const uint64_t own = TRANSACTION_ID_START + 1;
+    const uint64_t other = TRANSACTION_ID_START + 2;
+    const auto put_stamped = [&](const components::vector::vector_t& key, int64_t row_id, record_stamps_t stamps) {
+        auto record = services::index::tests::key_bytes(&resource, key);
+        services::index::append_record_tail(&record, row_id, stamps);
+        REQUIRE_FALSE(
+            index
+                .insert_bulk_unchecked(
+                    core::b_plus_tree::btree_t::item_data{record.data(), static_cast<uint32_t>(record.size())})
+                .contains_error());
+    };
+    const auto sorted_rows = [](btree_index_disk_t::result rows) {
+        std::vector<int64_t> out(rows.begin(), rows.end());
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    const auto five = make_scalar(&resource, int64_t{5});
+    const auto find_as = [&](const components::table::transaction_data& reader) {
+        const auto probe = services::index::tests::tree_probe(&resource, five);
+        btree_index_disk_t::result rows(&resource);
+        REQUIRE_FALSE(index.find(probe.value, reader, rows).contains_error());
+        return sorted_rows(std::move(rows));
+    };
+
+    SECTION("stamps") {
+        put_stamped(five, 1, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 2, record_stamps_t{other, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 3, record_stamps_t{ABORTED_ID, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 4, record_stamps_t{0, 100, 0, 0});
+        put_stamped(five, 5, record_stamps_t{own, NOT_DELETED_ID, 1, 0});
+        put_stamped(five, 6, record_stamps_t{200, NOT_DELETED_ID, 0, 0});
+        put_stamped(five, 7, record_stamps_t{0, own, 0, 2});
+
+        components::table::transaction_data reader{own, 0};
+        reader.snapshot_horizon = 150;
+        CHECK(find_as(reader) == std::vector<int64_t>{1, 5});
+
+        reader.sees_commands_before = 2;
+        CHECK(find_as(reader) == std::vector<int64_t>{1, 5, 7});
+        reader.sees_commands_before = 1;
+        CHECK(find_as(reader) == std::vector<int64_t>{1, 7});
+
+        components::table::transaction_data committing{TRANSACTION_ID_START + 3, 0};
+        committing.snapshot_horizon = 250;
+        committing.committing.push_back(other);
+        CHECK(find_as(committing) == std::vector<int64_t>{1, 2, 6, 7});
+    }
+
+    SECTION("null run") {
+        const auto null_key =
+            make_null(&resource, components::types::complex_logical_type{components::types::logical_type::BIGINT});
+        put_stamped(five, 1, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(null_key, 2, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(null_key, 3, record_stamps_t{other, NOT_DELETED_ID, 0, 0});
+        put_stamped(null_key, 4, record_stamps_t{other, NOT_DELETED_ID, 0, 0});
+
+        const components::table::transaction_data reader{own, 0};
+        const auto scan_as = [&](compare_type compare, int64_t key) {
+            const auto probe = services::index::tests::tree_probe(&resource, make_scalar(&resource, key));
+            btree_index_disk_t::result rows(&resource);
+            REQUIRE_FALSE(index.scan_range(compare, probe.value, reader, rows).contains_error());
+            return sorted_rows(std::move(rows));
+        };
+        // Counting every stored null would cut the non-null rows off the end of the answer
+        CHECK(scan_as(compare_type::gt, 0) == std::vector<int64_t>{1});
+        CHECK(scan_as(compare_type::gte, 5) == std::vector<int64_t>{1});
+        CHECK(scan_as(compare_type::ne, 7) == std::vector<int64_t>{1});
+    }
+}
+
+TEST_CASE("services::index::btree_index_disk::sweep") {
+    using components::table::ABORTED_ID;
+    using components::table::NOT_DELETED_ID;
+    using components::table::TRANSACTION_ID_START;
+    using services::index::record_stamps_t;
+    using services::index::sweep_counts_t;
+
+    auto resource = core::pmr::otterbrix_resource();
+    std::filesystem::path path{index_fixture_path("sweep")};
+    std::filesystem::remove_all(path);
+    std::filesystem::create_directories(path);
+    auto index = btree_index_disk_t(path, &resource);
+
+    const uint64_t live = TRANSACTION_ID_START + 1;
+    const uint64_t dead = TRANSACTION_ID_START + 2;
+    const uint64_t watermark = 150;
+    std::pmr::vector<uint64_t> live_txns(&resource);
+    live_txns.push_back(live);
+
+    const auto put_stamped = [&](int64_t key, int64_t row_id, record_stamps_t stamps) {
+        auto record = services::index::tests::key_bytes(&resource, make_scalar(&resource, key));
+        services::index::append_record_tail(&record, row_id, stamps);
+        REQUIRE_FALSE(
+            index
+                .insert_bulk_unchecked(
+                    core::b_plus_tree::btree_t::item_data{record.data(), static_cast<uint32_t>(record.size())})
+                .contains_error());
+    };
+    const auto sweep = [&] {
+        sweep_counts_t counts;
+        REQUIRE_FALSE(index.sweep_versions(watermark, live_txns, &counts).contains_error());
+        return counts;
+    };
+    const auto find_as = [&](const components::table::transaction_data& reader) {
+        const auto probe = services::index::tests::tree_probe(&resource, make_scalar(&resource, int64_t{5}));
+        btree_index_disk_t::result rows(&resource);
+        REQUIRE_FALSE(index.find(probe.value, reader, rows).contains_error());
+        std::vector<int64_t> out(rows.begin(), rows.end());
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+
+    SECTION("stamps") {
+        put_stamped(5, 1, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        put_stamped(5, 2, record_stamps_t{ABORTED_ID, NOT_DELETED_ID, 0, 0});
+        put_stamped(5, 3, record_stamps_t{0, 100, 0, 0});
+        put_stamped(5, 4, record_stamps_t{0, 200, 0, 0});
+        put_stamped(5, 5, record_stamps_t{live, NOT_DELETED_ID, 1, 0});
+        put_stamped(5, 6, record_stamps_t{dead, NOT_DELETED_ID, 1, 0});
+        put_stamped(5, 7, record_stamps_t{0, dead, 0, 2});
+        put_stamped(5, 8, record_stamps_t{0, live, 0, 1});
+
+        const auto counts = sweep();
+        CHECK(counts.removed == 3);
+        CHECK(counts.given_back == 1);
+
+        components::table::transaction_data old_reader{TRANSACTION_ID_START + 3, 0};
+        old_reader.snapshot_horizon = 199;
+        CHECK(find_as(old_reader) == std::vector<int64_t>{1, 4, 7, 8});
+        // A reused id would read the dead transaction's stamps as its own
+        CHECK(find_as(components::table::transaction_data{dead, 0}) == std::vector<int64_t>{1, 7, 8});
+        CHECK(find_as(components::table::transaction_data{live, 0}) == std::vector<int64_t>{1, 5, 7});
+
+        const auto again = sweep();
+        CHECK(again.removed == 0);
+        CHECK(again.given_back == 0);
+    }
+
+    SECTION("batches") {
+        constexpr int64_t per_key = 1500;
+        put_stamped(5, 0, record_stamps_t{0, NOT_DELETED_ID, 0, 0});
+        for (int64_t row = 1; row <= per_key; ++row) {
+            put_stamped(5, row, record_stamps_t{ABORTED_ID, NOT_DELETED_ID, 0, 0});
+            put_stamped(6, row, record_stamps_t{0, dead, 0, 1});
+            put_stamped(7, row, record_stamps_t{dead, NOT_DELETED_ID, 0, 0});
+        }
+
+        const auto counts = sweep();
+        CHECK(counts.removed == uint64_t{2 * per_key});
+        CHECK(counts.given_back == uint64_t{per_key});
+        CHECK(find_as(components::table::transaction_data{dead, 0}) == std::vector<int64_t>{0});
+
+        const auto again = sweep();
+        CHECK(again.removed == 0);
+        CHECK(again.given_back == 0);
+    }
 }

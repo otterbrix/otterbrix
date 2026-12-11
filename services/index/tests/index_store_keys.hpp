@@ -10,6 +10,7 @@
 #include <components/vector/vector_operations.hpp>
 #include <services/index/bitcask_index_disk.hpp>
 #include <services/index/btree_index_disk.hpp>
+#include <services/index/btree_record_codec.hpp>
 #include <services/index/index_types.hpp>
 
 #include <cstdint>
@@ -80,7 +81,7 @@ namespace services::index::tests {
         const auto error =
             for_each_key_bytes(key, 1, &record, [](size_t, std::string_view) { return core::error_t::no_error(); });
         REQUIRE_FALSE(error.contains_error());
-        record.append(reinterpret_cast<const char*>(&row_id), sizeof(row_id));
+        append_record_tail(&record, row_id, direct_write_stamps);
         REQUIRE_FALSE(
             store
                 .insert_bulk_unchecked(
@@ -93,7 +94,7 @@ namespace services::index::tests {
         const auto error =
             for_each_key_bytes(key, 1, &record, [](size_t, std::string_view) { return core::error_t::no_error(); });
         REQUIRE_FALSE(error.contains_error());
-        record.append(reinterpret_cast<const char*>(&row_id), sizeof(row_id));
+        append_record_tail(&record, row_id, direct_write_stamps);
         REQUIRE_FALSE(
             store
                 .remove_bulk_unchecked(
@@ -121,27 +122,11 @@ namespace services::index::tests {
         return probe;
     }
 
-    inline btree_index_disk_t::result find(const btree_index_disk_t& store, const components::vector::vector_t& key) {
-        const auto probe = tree_probe(store.resource(), key);
-        return store.find(probe.value);
-    }
-
+    // Every read below is as a reader of all committed rows
     inline core::error_t
     find(const btree_index_disk_t& store, const components::vector::vector_t& key, btree_index_disk_t::result& res) {
         const auto probe = tree_probe(store.resource(), key);
-        return store.find(probe.value, res);
-    }
-
-    inline btree_index_disk_t::result lower_bound(const btree_index_disk_t& store,
-                                                  const components::vector::vector_t& key) {
-        const auto probe = tree_probe(store.resource(), key);
-        return store.lower_bound(probe.value);
-    }
-
-    inline btree_index_disk_t::result upper_bound(const btree_index_disk_t& store,
-                                                  const components::vector::vector_t& key) {
-        const auto probe = tree_probe(store.resource(), key);
-        return store.upper_bound(probe.value);
+        return store.find(probe.value, components::table::transaction_data::committed(), res);
     }
 
     inline core::error_t scan_range(const btree_index_disk_t& store,
@@ -149,7 +134,28 @@ namespace services::index::tests {
                                     const components::vector::vector_t& key,
                                     btree_index_disk_t::result& res) {
         const auto probe = tree_probe(store.resource(), key);
-        return store.scan_range(compare, probe.value, res);
+        return store.scan_range(compare, probe.value, components::table::transaction_data::committed(), res);
+    }
+
+    inline btree_index_disk_t::result find(const btree_index_disk_t& store, const components::vector::vector_t& key) {
+        btree_index_disk_t::result rows(store.resource());
+        REQUIRE_FALSE(find(store, key, rows).contains_error());
+        return rows;
+    }
+
+    // Not STL semantics: lower_bound(k) is key < k, upper_bound(k) is key > k.
+    inline btree_index_disk_t::result lower_bound(const btree_index_disk_t& store,
+                                                  const components::vector::vector_t& key) {
+        btree_index_disk_t::result rows(store.resource());
+        REQUIRE_FALSE(scan_range(store, components::expressions::compare_type::lt, key, rows).contains_error());
+        return rows;
+    }
+
+    inline btree_index_disk_t::result upper_bound(const btree_index_disk_t& store,
+                                                  const components::vector::vector_t& key) {
+        btree_index_disk_t::result rows(store.resource());
+        REQUIRE_FALSE(scan_range(store, components::expressions::compare_type::gt, key, rows).contains_error());
+        return rows;
     }
 
 } // namespace services::index::tests

@@ -897,21 +897,22 @@ namespace host_actor {
             co_return;
         }
 
-        unique_future<core::error_t>
-        abort_transaction(execution_context_t ctx, uint64_t from_sub_id, std::pmr::set<components::catalog::oid_t>) {
+        unique_future<core::error_t> abort_transaction(execution_context_t ctx,
+                                                       components::table::revert_from_t from,
+                                                       std::pmr::set<components::catalog::oid_t>) {
             std::lock_guard<std::mutex> guard(state_mutex_);
-            journal_.push_back("abort " + std::to_string(from_sub_id));
+            journal_.push_back("abort " + std::to_string(from.sub_id));
             open_cursors_at_abort_.push_back(cursors_.size());
             auto found = transactions_.find(ctx.txn.transaction_id);
             if (found == transactions_.end()) {
                 co_return core::error_t::no_error();
             }
             auto& undo = found->second.undo;
-            while (!undo.empty() && undo.back().sub_id >= from_sub_id) {
+            while (!undo.empty() && from.covers(undo.back().sub_id, undo.back().command_id)) {
                 revert(undo.back());
                 undo.pop_back();
             }
-            if (from_sub_id == 0) {
+            if (from.whole_transaction()) {
                 transactions_.erase(found);
             }
             co_return core::error_t::no_error();
@@ -1438,6 +1439,7 @@ namespace host_actor {
             std::size_t position{0};
             table_t table{};
             uint64_t sub_id{0};
+            uint64_t command_id{0};
         };
 
         struct transaction_state_t {
@@ -1569,7 +1571,9 @@ namespace host_actor {
                     if (!std::holds_alternative<core::parameter_id_t>(param)) {
                         continue;
                     }
-                    found.emplace_back(i, components::vector::vector_t{parameters.at(std::get<core::parameter_id_t>(param))});
+                    found.emplace_back(
+                        i,
+                        components::vector::vector_t{parameters.at(std::get<core::parameter_id_t>(param))});
                 }
             }
             return found;
@@ -1947,6 +1951,7 @@ namespace host_actor {
         }
         void remember(const execution_context_t& ctx, undo_t undo) {
             undo.sub_id = ctx.txn.sub_id;
+            undo.command_id = ctx.txn.command_id;
             transactions_[ctx.txn.transaction_id].undo.push_back(std::move(undo));
         }
         void revert(const undo_t& undo) {

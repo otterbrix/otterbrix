@@ -15,6 +15,14 @@ namespace components::table::storage {
     class buffer_handle_t;
     class buffer_manager_t;
 
+    // deferred: the file's syncs are skipped until make_durable(), so its writes are durable only after that one sync.
+    // Only for a file nothing depends on before then: one whose creation a crash discards whole.
+    enum class sync_mode_t : uint8_t
+    {
+        immediate,
+        deferred
+    };
+
     class block_manager_t {
     public:
         block_manager_t() = delete;
@@ -72,6 +80,8 @@ namespace components::table::storage {
         virtual bool is_remote() { return false; }
         // Data and metadata blocks must reach the DEVICE before the root naming them becomes durable.
         [[nodiscard]] virtual core::result_wrapper_t<bool> file_sync() = 0;
+        // Ends a deferred span with one sync covering every write made in it; nothing to do otherwise.
+        [[nodiscard]] virtual core::result_wrapper_t<bool> make_durable() { return true; }
         [[nodiscard]] virtual core::result_wrapper_t<bool> truncate();
 
         // One handle per block: a live slot is handed back, an expired one is overwritten. A dead handle

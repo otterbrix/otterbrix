@@ -35,8 +35,6 @@ namespace components::logical_plan {
         return stream.str();
     }
 
-    node_window_ptr make_node_window(std::pmr::memory_resource* resource) {
-        return {new node_window_t{resource}};
-    }
+    node_window_ptr make_node_window(std::pmr::memory_resource* resource) { return {new node_window_t{resource}}; }
 
 } // namespace components::logical_plan

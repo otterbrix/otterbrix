@@ -80,4 +80,50 @@ namespace services::wal {
         bool is_part() const { return record_type != whole_record_type(record_type); }
     };
 
+    // Where one encoded record lies: its first byte at `offset` into the data area of data page `page` of segment
+    // `segment` (an index into the reader's segment list), `size` bytes in all, continuing across the data areas of
+    // the pages after it.
+    struct record_location_t {
+        uint32_t segment{0};
+        uint64_t page{0};
+        uint32_t offset{0};
+        uint64_t size{0};
+    };
+
+    // A record without its payload: what the commit filter, the part join and the checkpoint floors decide on.
+    // Its payload is read back through `locations` (one per part, in part order) only when it is replayed. Only
+    // COMMIT and ROLLBACK_TO markers have their record CRC checked here; a DML record's CRC is checked when it is
+    // decoded.
+    struct record_header_t final {
+        explicit record_header_t(std::pmr::memory_resource* resource)
+            : locations(resource) {}
+
+        size_tt size{0};
+        // As stored: verified for markers only.
+        crc32_t crc32{0};
+        id_t id{0};
+        uint64_t transaction_id{0};
+        uint64_t commit_id{0};
+        uint64_t sub_id{0};
+        wal_record_type record_type{wal_record_type::COMMIT};
+        components::catalog::oid_t table_oid{components::catalog::INVALID_OID};
+        uint64_t physical_row_start{0};
+        uint64_t physical_row_count{0};
+        uint32_t part_index{0};
+        uint32_t part_count{1};
+        std::pmr::vector<record_location_t> locations;
+
+        bool is_corrupt{false};
+
+        bool is_valid() const { return size > 0 && !is_corrupt; }
+        bool is_commit_marker() const { return record_type == wal_record_type::COMMIT; }
+        bool is_rollback_to_marker() const { return record_type == wal_record_type::ROLLBACK_TO; }
+        bool is_physical() const {
+            return record_type == wal_record_type::PHYSICAL_INSERT || record_type == wal_record_type::PHYSICAL_DELETE ||
+                   record_type == wal_record_type::PHYSICAL_UPDATE ||
+                   record_type == wal_record_type::PHYSICAL_ADD_COLUMN || is_part();
+        }
+        bool is_part() const { return record_type != whole_record_type(record_type); }
+    };
+
 } // namespace services::wal

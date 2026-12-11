@@ -164,10 +164,10 @@ namespace services::disk {
         // ctx.txn ended: what it kept for `tables` goes.
         unique_future<void> storage_release_prepared(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t> tables);
-        // ROLLBACK of ctx.txn (from_sub_id 0) or ROLLBACK TO its savepoint `from_sub_id`: the writes of that level and
-        // above to `tables` are undone.
+        // ROLLBACK of ctx.txn, ROLLBACK TO one of its savepoints, or the undo of one of its statements: the writes to
+        // `tables` that `from` covers are undone.
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);
 
         // Which nodes of `block` the storage takes; `parameters` are the statement's, a correlated one (kind execution)

@@ -263,7 +263,8 @@ TEST_CASE("services::index::manager::a catchup record the registry cannot place 
     }
 
     {
-        auto revert = manager->revert_insert(ctx_for(session, build_txn), kTableOid);
+        auto revert =
+            manager->revert_insert(ctx_for(session, build_txn), kTableOid, components::table::revert_from_t{});
         REQUIRE(revert.is_ready());
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
@@ -336,7 +337,8 @@ TEST_CASE("services::index::manager::a staging record naming an unregistered ind
     {
         auto agents = boot.owned_btree_agents_sync();
         REQUIRE(agents.size() == 1);
-        auto revert = manager->revert_insert(ctx_for(session, build_txn), kTableOid);
+        auto revert =
+            manager->revert_insert(ctx_for(session, build_txn), kTableOid, components::table::revert_from_t{});
         settle(revert, agents.front());
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
@@ -423,12 +425,13 @@ TEST_CASE("services::index::manager::a catchup staging the agent refused fails t
     std::filesystem::remove_all(path);
 }
 
-// An entry must leave the deferred-erase queue only after the erase succeeds, or a refused erase is never retried.
-TEST_CASE("services::index::manager::a refused deferred erase is re-queued, not forgotten") {
+// A btree delete is stamped at commit; a flush the disk refuses there must reach the committer, and the stamp must
+// survive for the next flush.
+TEST_CASE("services::index::manager::btree commit refusal") {
     test_helpers::skip_under_root();
     auto resource = core::pmr::otterbrix_resource();
     auto log = make_test_log();
-    const auto path = fresh_index_root("index_manager_deferred_erase_requeue");
+    const auto path = fresh_index_root("index_manager_btree_commit_refusal");
 
     auto scheduler = std::make_unique<actor_zeta::shared_work>(1, 100);
     auto manager = actor_zeta::spawn<manager_index_t>(&resource,
@@ -470,7 +473,7 @@ TEST_CASE("services::index::manager::a refused deferred erase is re-queued, not 
     {
         std::pmr::vector<components::catalog::oid_t> oids(&resource);
         oids.emplace_back(kTableOid);
-        auto fut = manager->commit_inserts(ctx_for(session, insert_txn), std::move(oids), /*commit_id=*/100);
+        auto fut = manager->publish_commit(ctx_for(session, insert_txn), std::move(oids), /*commit_id=*/100);
         settle(fut, agent);
         REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
     }
@@ -485,44 +488,32 @@ TEST_CASE("services::index::manager::a refused deferred erase is re-queued, not 
         settle(fut, agent);
         REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
     }
-    const auto queued_before = services::index::index_deferred_deletes();
-    {
-        std::pmr::vector<components::catalog::oid_t> oids(&resource);
-        oids.emplace_back(kTableOid);
-        auto fut = manager->commit_deletes(ctx_for(session, delete_txn), std::move(oids), /*commit_id=*/200);
-        settle(fut, agent);
-        REQUIRE_FALSE(std::move(fut).take_ready().contains_error());
-    }
-    REQUIRE(services::index::index_deferred_deletes() == queued_before + 1);
 
-    // The publish will fail: the tree's metadata file refuses the write.
+    // The commit's flush will fail: the tree's metadata file refuses the write.
     const auto metadata_path = path / std::to_string(static_cast<unsigned>(kTableOid)) /
                                std::to_string(static_cast<unsigned>(kIndexOid)) / "metadata";
     REQUIRE(std::filesystem::exists(metadata_path));
     std::filesystem::permissions(metadata_path, std::filesystem::perms::owner_read);
 
     {
-        auto sweep = manager->on_horizon_advanced(/*new_horizon=*/1000);
-        settle(sweep, agent);
+        std::pmr::vector<components::catalog::oid_t> oids(&resource);
+        oids.emplace_back(kTableOid);
+        auto fut = manager->publish_commit(ctx_for(session, delete_txn), std::move(oids), /*commit_id=*/200);
+        settle(fut, agent);
+        INFO("the refused flush must reach the committer");
+        REQUIRE(std::move(fut).take_ready().contains_error());
     }
-    INFO("an erase the agent refused must still be OWED: the entry stays queued for the next horizon");
-    REQUIRE(services::index::index_deferred_deletes() == queued_before + 1);
 
     std::filesystem::permissions(metadata_path,
                                  std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    {
-        auto sweep = manager->on_horizon_advanced(/*new_horizon=*/1001);
-        settle(sweep, agent);
-    }
-    REQUIRE(services::index::index_deferred_deletes() == queued_before);
+    REQUIRE_FALSE(ask<&index_agent_contract::force_flush>(agent, session).contains_error());
 
     {
         auto answer = ask<&index_agent_contract::read_rows>(agent,
                                                             session,
                                                             compare_type::gte,
                                                             make_scalar(&resource, int64_t{10}),
-                                                            reader_txn,
-                                                            true);
+                                                            components::table::transaction_data{reader_txn, 0});
         REQUIRE_FALSE(answer.has_error());
         auto rows = std::move(answer.value());
         std::vector<int64_t> out(rows.begin(), rows.end());

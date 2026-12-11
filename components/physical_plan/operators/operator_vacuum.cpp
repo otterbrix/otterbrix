@@ -7,6 +7,7 @@
 #include <components/table/column_state.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <services/disk/manager_disk.hpp>
+#include <services/dispatcher/dispatcher.hpp>
 #include <services/index/manager_index.hpp>
 #include <services/wal/manager_wal_replicate.hpp>
 
@@ -41,11 +42,24 @@ namespace components::operators {
         }
 
         if (ctx->index_address != actor_zeta::address_t::empty_address()) {
+            // Index stamps are commit ids: the sweep needs the visible-to-all horizon, not a start time. 0 when no
+            // dispatcher is wired (test topologies), which reclaims only what was never versioned.
+            std::uint64_t watermark = 0;
+            if (ctx->current_message_sender != actor_zeta::address_t::empty_address()) {
+                auto [_wm, wmf] =
+                    actor_zeta::otterbrix::send(ctx->current_message_sender,
+                                                &services::dispatcher::manager_dispatcher_t::txn_compact_watermark_msg);
+                watermark = co_await std::move(wmf);
+            }
             auto [_cv, cvf] = actor_zeta::otterbrix::send(ctx->index_address,
                                                           &services::index::manager_index_t::cleanup_all_versions,
                                                           ctx->session,
-                                                          lowest);
-            co_await std::move(cvf);
+                                                          watermark);
+            if (auto swept = co_await std::move(cvf); swept.contains_error()) {
+                set_error(std::move(swept));
+                mark_failed();
+                co_return;
+            }
         }
 
         // The rest of this operator is the pg_computed_column GC, which needs the DISK actor

@@ -35,6 +35,7 @@
 #include <core/date/date_types.hpp>
 #include <services/collection/context_storage.hpp>
 #include <services/collection/explain/explain_renderer.hpp>
+#include <services/disk/table_recovery.hpp>
 #include <services/dispatcher/validation/schema.hpp>
 #include <span>
 #include <stack>
@@ -328,9 +329,15 @@ namespace services::collection::executor {
         [[nodiscard]] unique_future<core::result_wrapper_t<components::operators::chunks_vector_t>>
         run_subplan(components::operators::operator_ptr root, components::pipeline::context_t* ctx) override;
 
+        // Re-applies one user table's committed WAL records on the disk agent that owns it: the records are read and
+        // decoded here, a batch at a time. A record that cannot be read refuses the recovery; one whose parts disagree
+        // is logged and skipped.
+        unique_future<core::error_t> recover_table(services::disk::table_recovery_t job);
+
         using dispatch_traits = actor_zeta::dispatch_traits<&executor_t::execute_plan_full,
                                                             &executor_t::apply_registry_changes,
-                                                            &executor_t::set_explain_renderer>;
+                                                            &executor_t::set_explain_renderer,
+                                                            &executor_t::recover_table>;
 
         auto make_type() const noexcept -> const char*;
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
@@ -381,6 +388,12 @@ namespace services::collection::executor {
                                components::logical_plan::execution_plan_t& plan);
 
         // The functions a view body calls are the ones CREATE bound it to (pg_proc read by the 'f' rows' oids).
+        // While a user table may still be replaying its WAL: waits until none the statement names is (`every_table`:
+        // until none is), and answers the refusal of a replay that failed.
+        unique_future<core::error_t> await_recovered_(components::session::session_id_t session,
+                                                      const services::dispatcher::txn_session_context_t& session_ctx,
+                                                      const components::logical_plan::catalog_resolves_t& resolves,
+                                                      bool every_table);
         unique_future<core::error_t> pin_functions_(components::session::session_id_t session,
                                                     components::table::transaction_data txn,
                                                     const components::compute::function_registry_t& functions,

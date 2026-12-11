@@ -28,6 +28,7 @@
 #include "wal_test_attoids.hpp"
 #include <components/log/test/test_log.hpp>
 #include <core/tests/wait_ready.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 using namespace services::wal;
 using namespace components::session;
@@ -74,13 +75,15 @@ struct test_wal_worker {
             configuration::config_wal c(path);
             return c;
         }())
-        , manager_(actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                              scheduler_.get(),
-                                                              config_,
-                                                              log_,
-                                                              components::pipeline::no_mailbox(),
-                                                              components::pipeline::no_mailbox(),
-                                                              configuration::pump_intervals_t{})) {
+        , manager_(
+              actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
+                                                         scheduler_.get(),
+                                                         config_,
+                                                         log_,
+                                                         components::pipeline::no_mailbox(),
+                                                         components::pipeline::no_mailbox(),
+                                                         configuration::pump_intervals_t{},
+                                                         wal_test::journal_ends_on_disk(&resource_, config_, log_))) {
         std::filesystem::remove_all(path_);
         std::filesystem::create_directories(path_);
         scheduler_->start();
@@ -315,13 +318,15 @@ TEST_CASE("wal_worker::corruption_stop") {
         auto scheduler = std::make_unique<actor_zeta::shared_work>(3, 1000);
         configuration::config_wal config(test_path);
 
-        auto manager = actor_zeta::spawn<manager_wal_replicate_t>(&resource,
-                                                                  scheduler.get(),
-                                                                  config,
-                                                                  log,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{});
+        auto manager =
+            actor_zeta::spawn<manager_wal_replicate_t>(&resource,
+                                                       scheduler.get(),
+                                                       config,
+                                                       log,
+                                                       components::pipeline::no_mailbox(),
+                                                       components::pipeline::no_mailbox(),
+                                                       configuration::pump_intervals_t{},
+                                                       wal_test::journal_ends_on_disk(&resource, config, log));
         scheduler->start();
 
         for (int i = 0; i < 5; ++i) {
@@ -388,7 +393,8 @@ TEST_CASE("wal_worker::corruption_stop") {
                                                               log,
                                                               components::pipeline::no_mailbox(),
                                                               components::pipeline::no_mailbox(),
-                                                              configuration::pump_intervals_t{});
+                                                              configuration::pump_intervals_t{},
+                                                              wal_test::journal_ends_on_disk(&resource, config, log));
     scheduler->start();
 
     auto [needs_sched, fut_records] = actor_zeta::otterbrix::send(manager->address(),
@@ -424,13 +430,15 @@ TEST_CASE("wal_worker::crc_chain_startup") {
         auto scheduler = std::make_unique<actor_zeta::shared_work>(3, 1000);
         configuration::config_wal config(test_path);
 
-        auto manager = actor_zeta::spawn<manager_wal_replicate_t>(&resource,
-                                                                  scheduler.get(),
-                                                                  config,
-                                                                  log,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{});
+        auto manager =
+            actor_zeta::spawn<manager_wal_replicate_t>(&resource,
+                                                       scheduler.get(),
+                                                       config,
+                                                       log,
+                                                       components::pipeline::no_mailbox(),
+                                                       components::pipeline::no_mailbox(),
+                                                       configuration::pump_intervals_t{},
+                                                       wal_test::journal_ends_on_disk(&resource, config, log));
         scheduler->start();
 
         {
@@ -479,13 +487,15 @@ TEST_CASE("wal_worker::crc_chain_startup") {
         auto scheduler = std::make_unique<actor_zeta::shared_work>(3, 1000);
         configuration::config_wal config(test_path);
 
-        auto manager = actor_zeta::spawn<manager_wal_replicate_t>(&resource,
-                                                                  scheduler.get(),
-                                                                  config,
-                                                                  log,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{});
+        auto manager =
+            actor_zeta::spawn<manager_wal_replicate_t>(&resource,
+                                                       scheduler.get(),
+                                                       config,
+                                                       log,
+                                                       components::pipeline::no_mailbox(),
+                                                       components::pipeline::no_mailbox(),
+                                                       configuration::pump_intervals_t{},
+                                                       wal_test::journal_ends_on_disk(&resource, config, log));
         scheduler->start();
 
         auto [ns1, fut_records] = actor_zeta::otterbrix::send(manager->address(),
@@ -536,7 +546,8 @@ TEST_CASE("wal_worker::segment_rotation") {
                                                               log,
                                                               components::pipeline::no_mailbox(),
                                                               components::pipeline::no_mailbox(),
-                                                              configuration::pump_intervals_t{});
+                                                              configuration::pump_intervals_t{},
+                                                              wal_test::journal_ends_on_disk(&resource, config, log));
     scheduler->start();
 
     actor_zeta::unique_future<core::result_wrapper_t<services::wal::id_t>> last_fut;
@@ -634,7 +645,8 @@ TEST_CASE("wal_worker::fsync_full_mode") {
                                                               log,
                                                               components::pipeline::no_mailbox(),
                                                               components::pipeline::no_mailbox(),
-                                                              configuration::pump_intervals_t{});
+                                                              configuration::pump_intervals_t{},
+                                                              wal_test::journal_ends_on_disk(&resource, config, log));
     scheduler->start();
 
     {
@@ -697,7 +709,8 @@ TEST_CASE("wal_worker::fsync_off_mode") {
                                                               log,
                                                               components::pipeline::no_mailbox(),
                                                               components::pipeline::no_mailbox(),
-                                                              configuration::pump_intervals_t{});
+                                                              configuration::pump_intervals_t{},
+                                                              wal_test::journal_ends_on_disk(&resource, config, log));
     scheduler->start();
 
     {

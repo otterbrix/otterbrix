@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace services::index {
 
@@ -71,8 +72,7 @@ namespace services::index {
         }
         frame_header_t header{frame_magic, 0, txn_id, commit_id, payload.size()};
         header.crc = frame_crc(header, payload);
-        std::pmr::string frame(resource_);
-        frame.resize(sizeof(header) + payload.size());
+        std::pmr::vector<char> frame(sizeof(header) + payload.size(), resource_);
         std::memcpy(frame.data(), &header, sizeof(header));
         if (!payload.empty()) {
             std::memcpy(frame.data() + sizeof(header), payload.data(), payload.size());

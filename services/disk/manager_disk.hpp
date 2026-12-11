@@ -723,15 +723,15 @@ namespace services::disk {
         // system_views() since). Runs after WAL replay and restore_oid_generator_sync: its OIDs come from that
         // generator, and its checkpoint advances the tables' replay floor to `checkpoint_wal_id` (the highest
         // replayed id), so a crash before the next full checkpoint does not replay the rows it wrote.
-        [[nodiscard]] core::error_t
-        bootstrap_missing_information_schema_views_sync(const bootstrap_t& boot, wal::id_t checkpoint_wal_id);
+        [[nodiscard]] core::error_t bootstrap_missing_information_schema_views_sync(const bootstrap_t& boot,
+                                                                                    wal::id_t checkpoint_wal_id);
         // Rewrites `view_oid`'s stored pg_rewrite body when it differs from the body system_views() builds for
         // `database` (a view appended or changed since the catalog was made).
         [[nodiscard]] core::error_t refresh_information_schema_view_sync(const bootstrap_t& boot,
-                                                                        const std::string& database,
-                                                                        components::catalog::oid_t database_oid,
-                                                                        std::string_view view_name,
-                                                                        components::catalog::oid_t view_oid);
+                                                                         const std::string& database,
+                                                                         components::catalog::oid_t database_oid,
+                                                                         std::string_view view_name,
+                                                                         components::catalog::oid_t view_oid);
 
         // An unreadable pg_attribute is an error
         [[nodiscard]] core::result_wrapper_t<std::uint64_t> max_persisted_commit_id_sync(const bootstrap_t& boot);

@@ -923,9 +923,8 @@ namespace components::sql::transform {
                 auto null_id = plan->parameters->add_parameter(
                     vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA}),
                     vector::parameter_kind::literal);
-                auto expr = make_scalar_expression(resource_,
-                                                   scalar_type::case_expr,
-                                                   expressions::key_t{resource_, "nullif"});
+                auto expr =
+                    make_scalar_expression(resource_, scalar_type::case_expr, expressions::key_t{resource_, "nullif"});
                 expr->append_param(expression_ptr(condition));
                 expr->append_param(null_id);
                 expr->append_param(left);
@@ -1322,8 +1321,7 @@ namespace components::sql::transform {
             return expression_ptr{};
         }
         auto* call = pg_ptr_cast<FuncCall>(node->arg);
-        if (!call->funcname || call->funcname->lst.empty() ||
-            nodeTag(call->funcname->lst.back().data) != T_String ||
+        if (!call->funcname || call->funcname->lst.empty() || nodeTag(call->funcname->lst.back().data) != T_String ||
             std::string_view{strVal(call->funcname->lst.back().data)} != "current_schemas") {
             return expression_ptr{};
         }
@@ -1341,22 +1339,21 @@ namespace components::sql::transform {
         auto* index = pg_ptr_cast<A_Indices>(node->indirection->lst.front().data);
         VALUE_OR_RETURN(auto index_text, indices_to_str(resource_, index));
         if (index_text != "1") {
-            return core::error_t{core::error_code_t::unimplemented_yet,
-                                 std::pmr::string{"current_schemas(...)[" + std::string{index_text} +
-                                                      "] is not supported yet: only [1]",
-                                                  resource_}};
+            return core::error_t{
+                core::error_code_t::unimplemented_yet,
+                std::pmr::string{"current_schemas(...)[" + std::string{index_text} + "] is not supported yet: only [1]",
+                                 resource_}};
         }
         VALUE_OR_RETURN(auto include, get_value(resource_, pg_ptr_cast<Node>(call->args->lst.front().data)));
         if (include.get_value<bool>(0)) {
             // PostgreSQL's current_schemas(true) always starts with the implicit pg_catalog.
-            return as_expression(param_storage{plan->parameters->add_parameter(
-                vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
-                vector::parameter_kind::literal)});
+            return as_expression(param_storage{
+                plan->parameters->add_parameter(vector::make_scalar(resource_, std::string_view{"pg_catalog"}),
+                                                vector::parameter_kind::literal)});
         }
         // current_schemas(false)[1] is the first schema of search_path, as current_schema().
-        return expression_ptr{make_function_expression(
-            resource_,
-            function_qualified_name_t{core::function_name_t{"current_schema"}})};
+        return expression_ptr{
+            make_function_expression(resource_, function_qualified_name_t{core::function_name_t{"current_schema"}})};
     }
 
     core::result_wrapper_t<expression_ptr> transformer::transform_a_indirection(A_Indirection* node,

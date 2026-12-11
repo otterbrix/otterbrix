@@ -2338,8 +2338,7 @@ namespace {
         return core::error_t::no_error();
     }
 
-    core::pmr::polymorphic_unique_ptr<vector_function>
-    make_current_user_func(std::pmr::memory_resource* resource) {
+    core::pmr::polymorphic_unique_ptr<vector_function> make_current_user_func(std::pmr::memory_resource* resource) {
         function_doc doc{resource, "Current user", "current_user -> text", {}, false};
         auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
                                                                       "current_user",
@@ -2354,9 +2353,13 @@ namespace {
         return fn;
     }
 
-    core::pmr::polymorphic_unique_ptr<vector_function>
-    make_privilege_func(std::pmr::memory_resource* resource, const std::string& name) {
-        function_doc doc{resource, "Privilege check", "has_*_privilege(...) -> bool; no roles, always true", {"arg"}, false};
+    core::pmr::polymorphic_unique_ptr<vector_function> make_privilege_func(std::pmr::memory_resource* resource,
+                                                                           const std::string& name) {
+        function_doc doc{resource,
+                         "Privilege check",
+                         "has_*_privilege(...) -> bool; no roles, always true",
+                         {"arg"},
+                         false};
         auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
                                                                       name,
                                                                       arity::var_args(2),

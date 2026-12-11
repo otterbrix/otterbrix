@@ -25,9 +25,8 @@ namespace components::operators {
         output_types_.assign(types.begin(), types.end());
     }
 
-    core::error_t operator_window_t::push(pipeline::context_t* /*ctx*/,
-                                          vector::data_chunk_t&& input,
-                                          chunks_vector_t& /*out*/) {
+    core::error_t
+    operator_window_t::push(pipeline::context_t* /*ctx*/, vector::data_chunk_t&& input, chunks_vector_t& /*out*/) {
         OTB_ZONE_N("op::window::push");
         // The planner's sort (present when there is anything to order by) has already put the
         // rows in window order; the partition boundaries are only known in finalize(), which
@@ -46,8 +45,7 @@ namespace components::operators {
         }
 
         const size_t input_width = buffered_.front().data.size();
-        const auto number_type = output_types_.size() > input_width ? output_types_.back()
-                                                                   : window_number_type();
+        const auto number_type = output_types_.size() > input_width ? output_types_.back() : window_number_type();
 
         sort::columnar_sorter_t partition_sorter;
         for (const auto& partition : partitions_) {
@@ -66,8 +64,7 @@ namespace components::operators {
                 if (!first) {
                     if (row == 0) {
                         partition_sorter.set_chunk(*previous_chunk);
-                        new_partition =
-                            partition_sorter.compare_cross(*previous_chunk, previous_row, chunk, row) != 0;
+                        new_partition = partition_sorter.compare_cross(*previous_chunk, previous_row, chunk, row) != 0;
                     } else {
                         partition_sorter.set_chunk(chunk);
                         new_partition = partition_sorter.compare_cross(chunk, row - 1, chunk, row) != 0;

@@ -46,10 +46,10 @@
 #include "impl/create_plan_set_setting.hpp"
 #include "impl/create_plan_sort.hpp"
 #include "impl/create_plan_union.hpp"
-#include "impl/create_plan_window.hpp"
 #include "impl/create_plan_unregister_udf.hpp"
 #include "impl/create_plan_update.hpp"
 #include "impl/create_plan_vacuum.hpp"
+#include "impl/create_plan_window.hpp"
 #include <components/physical_plan/operators/operator_alter_column_set_not_null.hpp>
 
 #include <components/logical_plan/node_alter_column.hpp>

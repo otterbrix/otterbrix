@@ -131,7 +131,8 @@ namespace components::catalog {
                    "table_type, CAST(NULL AS text) AS self_referencing_column_name, CAST(NULL AS text) AS "
                    "reference_generation, CAST(NULL AS text) AS user_defined_type_catalog, CAST(NULL AS text) AS "
                    "user_defined_type_schema, CAST(NULL AS text) AS user_defined_type_name, CAST(CASE WHEN "
-                   "c.relkind IN ('r', 'g') THEN 'YES' ELSE 'NO' END AS text) AS is_insertable_into, CAST('NO' AS text) AS "
+                   "c.relkind IN ('r', 'g') THEN 'YES' ELSE 'NO' END AS text) AS is_insertable_into, CAST('NO' AS "
+                   "text) AS "
                    "is_typed, CAST(NULL AS text) AS commit_action FROM pg_catalog.pg_class c JOIN "
                    "pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_database d ON d.oid = "
                    "n.nspdatabase WHERE c.relkind IN ('r', 'g', 'v') AND " +
@@ -214,7 +215,9 @@ namespace components::catalog {
                   {"is_insertable_into", logical_type::TEXT},
                   {"is_typed", logical_type::TEXT},
                   {"commit_action", logical_type::TEXT}},
-                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table, well_known_oid::pg_database_table},
+                 {well_known_oid::pg_class_table,
+                  well_known_oid::pg_namespace_table,
+                  well_known_oid::pg_database_table},
                  &tables_body},
             };
             return views;
@@ -222,7 +225,8 @@ namespace components::catalog {
 
         std::string pg_tables_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS tablename, "
-                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "CAST('" +
+                   std::string{well_known_oid::default_role_name} +
                    "' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(false AS boolean) "
                    "AS hasindexes, CAST(false AS boolean) AS hasrules, CAST(false AS boolean) AS hastriggers, "
                    "CAST(false AS boolean) AS rowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
@@ -232,7 +236,8 @@ namespace components::catalog {
 
         std::string pg_views_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS viewname, "
-                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "CAST('" +
+                   std::string{well_known_oid::default_role_name} +
                    "' AS text) AS viewowner, CAST(NULL AS text) AS definition FROM "
                    "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
                    "c.relkind = 'v' AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
@@ -240,7 +245,8 @@ namespace components::catalog {
 
         std::string pg_matviews_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS matviewname, "
-                   "CAST('" + std::string{well_known_oid::default_role_name} +
+                   "CAST('" +
+                   std::string{well_known_oid::default_role_name} +
                    "' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(false AS "
                    "boolean) AS hasindexes, CAST(false AS boolean) AS ispopulated, CAST(NULL AS text) AS definition "
                    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE false";
@@ -303,9 +309,8 @@ namespace components::catalog {
         return views;
     }
 
-    std::string information_schema_view_body(const std::string& database,
-                                             oid_t database_oid,
-                                             std::string_view view_name) {
+    std::string
+    information_schema_view_body(const std::string& database, oid_t database_oid, std::string_view view_name) {
         const auto shown = shown_by(database, database_oid);
         for (const auto& view : system_views()) {
             if (view.name == view_name) {
@@ -447,7 +452,9 @@ namespace components::catalog {
             writes.push_back(
                 build_view_class_row(resource, view_oid, name, namespace_oid, relkind::view, row_type_oid));
             auto row_type = build_row_type_writes(resource, name, namespace_oid, view_oid, row_type_oid, row_array_oid);
-            writes.insert(writes.end(), std::make_move_iterator(row_type.begin()), std::make_move_iterator(row_type.end()));
+            writes.insert(writes.end(),
+                          std::make_move_iterator(row_type.begin()),
+                          std::make_move_iterator(row_type.end()));
             std::vector<table::column_definition_t> columns;
             columns.reserve(view.columns.size());
             for (const auto& column : view.columns) {

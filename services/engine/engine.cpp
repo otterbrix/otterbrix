@@ -672,7 +672,7 @@ namespace services::engine {
             // replayed id as its checkpoint floor: its rows are in the saved files, so replay must not re-apply
             // them after a crash before the next full checkpoint.
             wal::id_t replay_floor{0};
-            for (const auto& record : parts.wal_records) {
+            for (const auto& record : parts.wal_journal.records()) {
                 if (record.id > replay_floor) {
                     replay_floor = record.id;
                 }

@@ -1571,7 +1571,9 @@ namespace host_actor {
                     if (!std::holds_alternative<core::parameter_id_t>(param)) {
                         continue;
                     }
-                    found.emplace_back(i, components::vector::vector_t{parameters.at(std::get<core::parameter_id_t>(param))});
+                    found.emplace_back(
+                        i,
+                        components::vector::vector_t{parameters.at(std::get<core::parameter_id_t>(param))});
                 }
             }
             return found;

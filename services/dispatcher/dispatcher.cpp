@@ -14,8 +14,10 @@
 
 #include <services/collection/context_storage.hpp>
 #include <services/disk/manager_disk.hpp>
+#include <services/disk/oid_reservation.hpp>
 #include <services/dispatcher/validate_logical_plan.hpp>
 #include <services/index/manager_index.hpp>
+#include <services/wal/manager_wal_replicate.hpp>
 
 #include <algorithm>
 #include <array>
@@ -63,6 +65,8 @@ namespace services::dispatcher {
             actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::on_subscriber_empty>,
             actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::begin_shutdown>,
             actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::close_session>,
+            actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::recover_table>,
+            actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::txn_await_recovered_msg>,
         };
 
         constexpr bool behavior_covers_all_implements() noexcept {
@@ -115,6 +119,7 @@ namespace services::dispatcher {
         // INSERTs reusing already-published commit-ids (symptom: SSB q1-1 returned 0 rows on reopen).
         txn_manager_.restore_commit_clock(seed.commit_frontier);
         txn_manager_.seed_transaction_ids(seed.txn_id_high_water);
+        txn_id_reserved_until_ = seed.txn_id_reserved_until;
         trace(log_,
               "manager_dispatcher_t: commit frontier {} , transaction ids above {}",
               seed.commit_frontier,
@@ -345,6 +350,14 @@ namespace services::dispatcher {
             }
             case actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::close_session>: {
                 co_await actor_zeta::dispatch(this, &manager_dispatcher_t::close_session, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::recover_table>: {
+                co_await actor_zeta::dispatch(this, &manager_dispatcher_t::recover_table, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_dispatcher_t, &manager_dispatcher_t::txn_await_recovered_msg>: {
+                co_await actor_zeta::dispatch(this, &manager_dispatcher_t::txn_await_recovered_msg, msg);
                 break;
             }
             default:
@@ -787,6 +800,20 @@ namespace services::dispatcher {
             }
         }
 
+        // Extended while half a block remains
+        if (txn_manager_.next_transaction_id() + services::disk::TXN_ID_RESERVATION_BLOCK / 2 >=
+            txn_id_reserved_until_) {
+            const uint64_t bound = txn_manager_.next_transaction_id() + services::disk::TXN_ID_RESERVATION_BLOCK;
+            auto [_r, rf] = actor_zeta::otterbrix::send(disk_address_,
+                                                        &services::disk::manager_disk_t::persist_txn_id_reservation,
+                                                        session,
+                                                        bound);
+            if (auto reserve_error = co_await std::move(rf); reserve_error.contains_error()) {
+                co_return stamp_transaction_status_(session,
+                                                    components::cursor::make_cursor(resource(), reserve_error));
+            }
+            txn_id_reserved_until_ = bound;
+        }
         auto resolved = create_session_context(session, &executed, joins_held);
         if (resolved.has_error()) {
             co_return stamp_transaction_status_(session, components::cursor::make_cursor(resource(), resolved.error()));
@@ -960,6 +987,72 @@ namespace services::dispatcher {
     }
 
     manager_dispatcher_t::unique_future<core::error_t>
+    manager_dispatcher_t::recover_table(services::disk::table_recovery_t job) {
+        const auto table_oid = job.facts.table_oid;
+        // Before the first suspension: no statement taken after this message finds the table recovered.
+        txn_manager_.begin_recovery(table_oid);
+        const auto executor = next_recovery_executor_++ % executor_addresses_.size();
+        auto [needs_sched, recovered] = actor_zeta::otterbrix::send(executor_addresses_[executor],
+                                                                    &collection::executor::executor_t::recover_table,
+                                                                    std::move(job));
+        if (needs_sched && executors_[executor]) {
+            scheduler_->enqueue(executors_[executor].get());
+        }
+        auto err = co_await std::move(recovered);
+        if (err.contains_error()) {
+            error(log_,
+                  "dispatcher_t::recover_table: table oid={} was not recovered, every statement is refused from now "
+                  "on: {}",
+                  static_cast<unsigned>(table_oid),
+                  err.what);
+            txn_manager_.refuse_after_recovery(core::error_on(resource(), err));
+        }
+        txn_manager_.end_recovery(table_oid);
+        release_recovery_waiters_();
+        // The last table: rounds of auto-checkpoint may start again, unless a replay failed and the WAL keeps it all.
+        if (!txn_manager_.recovery_pending() && wal_address_ != actor_zeta::address_t::empty_address()) {
+            auto [_rel, released] =
+                actor_zeta::otterbrix::send(wal_address_,
+                                            &services::wal::manager_wal_replicate_t::release_auto_checkpoint,
+                                            components::session::session_id_t{});
+            co_await std::move(released);
+        }
+        co_return err;
+    }
+
+    manager_dispatcher_t::unique_future<core::error_t>
+    manager_dispatcher_t::txn_await_recovered_msg(components::session::session_id_t /*session*/,
+                                                  std::pmr::vector<components::catalog::oid_t> table_oids,
+                                                  bool every_table) {
+        if (waits_for_recovery_(table_oids, every_table)) {
+            actor_zeta::promise<void> released(resource());
+            auto release = released.get_future();
+            recovery_waiters_.push_back(recovery_waiter_t{std::move(table_oids), every_table, std::move(released)});
+            co_await std::move(release);
+        }
+        co_return txn_manager_.recovery_refusal(resource());
+    }
+
+    bool manager_dispatcher_t::waits_for_recovery_(const std::pmr::vector<components::catalog::oid_t>& table_oids,
+                                                   bool every_table) {
+        if (txn_manager_.recovery_refusal(resource()).contains_error()) {
+            return false;
+        }
+        return every_table ? txn_manager_.any_recovering() : txn_manager_.recovering(table_oids);
+    }
+
+    void manager_dispatcher_t::release_recovery_waiters_() {
+        for (auto it = recovery_waiters_.begin(); it != recovery_waiters_.end();) {
+            if (!waits_for_recovery_(it->table_oids, it->every_table)) {
+                it->released.set_value();
+                it = recovery_waiters_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    manager_dispatcher_t::unique_future<core::error_t>
     manager_dispatcher_t::set_explain_renderer(uint32_t id, services::collection::explain_render_fn fn) {
         std::pmr::vector<actor_zeta::unique_future<bool>> ack_futures(resource());
         {
@@ -1055,6 +1148,7 @@ namespace services::dispatcher {
         context.txn = txn.data();
         context.settings = settings;
         context.lowest_active_start_time = txn_manager_.lowest_active_start_time();
+        context.recovery_pending = txn_manager_.recovery_pending();
         context.write_connection = txn.write_connection();
         context.transaction_time = txn.began_at();
         context.statement_time = statement_time;

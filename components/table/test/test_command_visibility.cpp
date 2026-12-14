@@ -86,3 +86,41 @@ TEST_CASE("components::table::command_visibility::a_commit_forgets_the_command")
     CHECK(info.insert_id == 42);
     CHECK(info.insert_command_id == 0);
 }
+
+TEST_CASE("components::table::version_visible") {
+    SECTION("own stamp") {
+        CHECK(version_visible(reader(0), kTxn, 5));
+        CHECK(version_visible(reader(5), kTxn, 4));
+        CHECK_FALSE(version_visible(reader(5), kTxn, 5));
+        CHECK_FALSE(version_visible(reader(5), kTxn, 6));
+    }
+
+    SECTION("another transaction's stamp") {
+        transaction_data txn = reader(0);
+        CHECK_FALSE(version_visible(txn, kTxn + 1, 0));
+        txn.committing = {kTxn + 1};
+        CHECK(version_visible(txn, kTxn + 1, 0));
+    }
+
+    SECTION("commit ids") {
+        transaction_data txn = reader(0);
+        txn.snapshot_horizon = 100;
+        txn.in_flight_snapshot = {50};
+        CHECK(version_visible(txn, 49, 0));
+        CHECK_FALSE(version_visible(txn, 50, 0));
+        CHECK(version_visible(txn, 100, 0));
+        CHECK_FALSE(version_visible(txn, 101, 0));
+    }
+
+    SECTION("sentinels") {
+        for (const transaction_data& txn : {reader(0), transaction_data::committed()}) {
+            CHECK_FALSE(version_visible(txn, ABORTED_ID, 0));
+            CHECK_FALSE(version_visible(txn, NOT_DELETED_ID, 0));
+        }
+    }
+
+    SECTION("direct write") {
+        CHECK(version_visible(reader(5), DIRECT_WRITE_TXN_ID, 9));
+        CHECK(version_visible(transaction_data::committed(), DIRECT_WRITE_TXN_ID, 0));
+    }
+}

@@ -53,6 +53,9 @@ namespace services::dispatcher {
         // The wall clock as the transaction and the statement began: now() and statement_timestamp().
         core::date::timestamptz_t transaction_time{};
         core::date::timestamptz_t statement_time{};
+        // A user table was still replaying its WAL, or a replay failed, when the statement began: the executor asks
+        // txn_await_recovered_msg before it touches a table.
+        bool recovery_pending{false};
 
         components::graph_execution_context execution_context() const {
             return {.timezone_offset = settings.timezone_offset,

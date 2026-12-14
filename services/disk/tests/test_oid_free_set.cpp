@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <components/table/row_version_manager.hpp>
 #include <core/pmr.hpp>
 #include <services/disk/oid_free_set.hpp>
 #include <services/disk/oid_reservation.hpp>
@@ -172,6 +173,42 @@ TEST_CASE("services::disk::oid_reservation::file") {
             REQUIRE(file.good());
         }
         CHECK(services::disk::read_oid_reservation(&resource, directory).has_error());
+    }
+
+    std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("services::disk::txn_id_reservation::file") {
+    auto resource = core::pmr::otterbrix_resource();
+    const auto directory = std::filesystem::temp_directory_path() / "otterbrix_test_txn_id_reservation";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    constexpr uint64_t bound = components::table::TRANSACTION_ID_START + 3 * 1048576 + 7;
+
+    SECTION("no file") {
+        auto read = services::disk::read_txn_id_reservation(&resource, directory);
+        REQUIRE_FALSE(read.has_error());
+        CHECK(read.value() == 0);
+    }
+
+    SECTION("a round trip") {
+        REQUIRE_FALSE(services::disk::persist_txn_id_reservation(&resource, directory, bound).contains_error());
+        auto read = services::disk::read_txn_id_reservation(&resource, directory);
+        REQUIRE_FALSE(read.has_error());
+        CHECK(read.value() == bound);
+    }
+
+    SECTION("a flipped bound byte") {
+        REQUIRE_FALSE(services::disk::persist_txn_id_reservation(&resource, directory, bound).contains_error());
+        {
+            std::fstream file((directory / "txn_id_reservation").string(),
+                              std::ios::binary | std::ios::in | std::ios::out);
+            REQUIRE(file.is_open());
+            file.seekp(0);
+            file.put('\x7a');
+            REQUIRE(file.good());
+        }
+        CHECK(services::disk::read_txn_id_reservation(&resource, directory).has_error());
     }
 
     std::filesystem::remove_all(directory);

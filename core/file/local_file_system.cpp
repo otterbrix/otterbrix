@@ -320,6 +320,7 @@ namespace core::filesystem {
             }
             read_buffer += bytes_read;
             nr_bytes -= bytes_read;
+            location += static_cast<uint64_t>(bytes_read);
         }
         return true;
     }

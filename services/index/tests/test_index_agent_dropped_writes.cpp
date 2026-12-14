@@ -1,4 +1,4 @@
-// A write is two messages (stage_* into a bucket, commit_* that publishes it); both must refuse after drop.
+// A write is two messages (stage_*, then the commit_* that settles it); both must refuse after drop.
 
 // clang-format off
 // <actor-zeta/spawn.hpp> requires std::unique_ptr, but does not include it itself
@@ -71,7 +71,8 @@ TEST_CASE("services::index::btree_index_agent_t refuses writes after its drop") 
                                                     kIndexOid,
                                                     /*flush_threshold=*/1000,
                                                     std::numeric_limits<uint64_t>::max(),
-                                                    log);
+                                                    log,
+                                                    std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -85,11 +86,11 @@ TEST_CASE("services::index::btree_index_agent_t refuses writes after its drop") 
     }
     REQUIRE(drop_future.is_ready());
 
-    auto [stage_sched, stage_future] =
-        actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(agent->address(),
-                                                                          session,
-                                                                          uint64_t{0},
-                                                                          one_entry(&resource));
+    auto [stage_sched, stage_future] = actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(
+        agent->address(),
+        session,
+        components::table::transaction_data::committed(),
+        one_entry(&resource));
     {
         auto info = agent->resume(1);
         REQUIRE(info.result == actor_zeta::scheduler::resume_result::awaiting);
@@ -115,11 +116,11 @@ TEST_CASE("services::index::btree_index_agent_t refuses writes after its drop") 
     REQUIRE(commit_error.contains_error());
     REQUIRE(commit_error.type == core::error_code_t::internal_error);
 
-    auto [stage_del_sched, stage_del_future] =
-        actor_zeta::otterbrix::send<&index_agent_contract::stage_deletes>(agent->address(),
-                                                                          session,
-                                                                          uint64_t{0},
-                                                                          one_entry(&resource));
+    auto [stage_del_sched, stage_del_future] = actor_zeta::otterbrix::send<&index_agent_contract::stage_deletes>(
+        agent->address(),
+        session,
+        components::table::transaction_data::committed(),
+        one_entry(&resource));
     {
         auto info = agent->resume(1);
         REQUIRE(info.result == actor_zeta::scheduler::resume_result::awaiting);
@@ -171,7 +172,7 @@ TEST_CASE("services::index::bitcask_index_agent_t refuses writes after its drop"
                                                       /*flush_threshold=*/1000,
                                                       /*segment_record_limit=*/100,
                                                       log,
-                                                      std::pmr::set<std::uint64_t>(&resource));
+                                                      std::pmr::set<uint64_t>(&resource));
     REQUIRE_FALSE(agent_result.has_error());
     auto agent = std::move(agent_result.value());
 
@@ -188,7 +189,7 @@ TEST_CASE("services::index::bitcask_index_agent_t refuses writes after its drop"
     auto [stage_sched, stage_future] =
         actor_zeta::otterbrix::send<&index_agent_contract::stage_inserts>(agent->address(),
                                                                           session,
-                                                                          uint64_t{99},
+                                                                          components::table::transaction_data{99, 0},
                                                                           one_entry(&resource));
     {
         auto info = agent->resume(1);
@@ -232,7 +233,7 @@ TEST_CASE("services::index::bitcask_index_agent_t refuses writes after its drop"
     auto [stage_del_sched, stage_del_future] =
         actor_zeta::otterbrix::send<&index_agent_contract::stage_deletes>(agent->address(),
                                                                           session,
-                                                                          uint64_t{99},
+                                                                          components::table::transaction_data{99, 0},
                                                                           one_entry(&resource));
     {
         auto info = agent->resume(1);

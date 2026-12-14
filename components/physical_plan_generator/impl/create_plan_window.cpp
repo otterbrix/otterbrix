@@ -27,16 +27,14 @@ namespace services::planner::impl {
                                     components::logical_plan::limit_t::all(),
                                     params));
 
-        auto op = boost::intrusive_ptr(
-            new components::operators::operator_window_t(resource, context.log.clone()));
+        auto op = boost::intrusive_ptr(new components::operators::operator_window_t(resource, context.log.clone()));
         // A stable ORDER BY; the window itself only numbers the rows it receives. A window
         // with neither PARTITION BY nor ORDER BY has nothing to sort, so it reads its input
         // directly instead of paying for a blocking pass-through sort.
         const bool ordered = !window->partition_by().empty() || !window->order_by().empty();
         boost::intrusive_ptr<components::operators::operator_sort_t> sort_op;
         if (ordered) {
-            sort_op = boost::intrusive_ptr(
-                new components::operators::operator_sort_t(resource, context.log.clone()));
+            sort_op = boost::intrusive_ptr(new components::operators::operator_sort_t(resource, context.log.clone()));
             sort_op->set_stable(true);
         }
 
@@ -58,8 +56,7 @@ namespace services::planner::impl {
             const auto* sort = static_cast<const components::expressions::sort_expression_t*>(expression.get());
             const auto ord = physical_order(sort->order());
             const auto nulls = physical_null_order(sort->null_order(), ord);
-            assert(components::expressions::is_key(sort->operand()) &&
-                   "validation requires an ORDER BY column");
+            assert(components::expressions::is_key(sort->operand()) && "validation requires an ORDER BY column");
             const auto& path = components::expressions::as_key(sort->operand()).path();
             assert(!path.empty() && "validation resolves every ORDER BY key to a column");
             sort_op->add(std::pmr::vector<size_t>{path.begin(), path.end(), resource}, ord, nulls);

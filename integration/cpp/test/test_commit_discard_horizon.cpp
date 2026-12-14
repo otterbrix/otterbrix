@@ -155,6 +155,55 @@ TEST_CASE("integration::cpp::commit_discard_horizon::a_discarded_transactions_ro
     }
 }
 
+// The ordered index stamps a transaction's entries after the WAL marker; stamped before it, a refused commit's
+// delete would carry the discarded commit id, and once later commits pass that id the index hides the row from
+// every reader while the table still holds it. The INSERT matters: only a table the transaction appended to got
+// the early stamp.
+TEST_CASE("integration::cpp::commit_discard_horizon::index") {
+    auto config = make_test_config(integration_fixture_path("test_commit_discard_horizon/index"));
+    config.log.level = log_t::level::off;
+
+    wal_fault_scope_t fault;
+    fault.faulty_marker = "wal_";
+
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+
+    REQUIRE(exec(dispatcher, "CREATE SCHEMA indexed;")->is_success());
+    REQUIRE(exec(dispatcher, "CREATE TABLE indexed.t (id bigint, v bigint);")->is_success());
+    REQUIRE(exec(dispatcher, "CREATE INDEX indexed_t_id ON indexed.t (id);")->is_success());
+    REQUIRE(exec(dispatcher, "INSERT INTO indexed.t (id, v) VALUES (1, 1), (2, 2);")->is_success());
+
+    {
+        auto plan = exec(dispatcher, "EXPLAIN SELECT id FROM indexed.t WHERE id = 1;");
+        REQUIRE(plan->is_success());
+        std::string text;
+        for (std::size_t row = 0; row < plan->size(); ++row) {
+            auto cell = plan->get<std::string_view>(0, row);
+            REQUIRE_FALSE(cell.has_error());
+            text += std::string(cell.value());
+        }
+        INFO("the probe must read through the index:\n" << text);
+        REQUIRE(text.find("Index Scan") != std::string::npos);
+    }
+
+    auto doomed = otterbrix::session_id_t();
+    REQUIRE(dispatcher->execute_sql(doomed, "BEGIN;")->is_success());
+    REQUIRE(dispatcher->execute_sql(doomed, "INSERT INTO indexed.t (id, v) VALUES (777, 777);")->is_success());
+    REQUIRE(dispatcher->execute_sql(doomed, "DELETE FROM indexed.t WHERE id = 1;")->is_success());
+    fault.plan.fail_syncs_from = fault.plan.syncs_seen + 1;
+    auto commit_cursor = dispatcher->execute_sql(doomed, "COMMIT;");
+    fault.plan.fail_syncs_from = 0;
+    REQUIRE(commit_cursor->is_error());
+
+    REQUIRE(exec(dispatcher, "INSERT INTO indexed.t (id, v) VALUES (3, 3);")->is_success());
+
+    INFO("the refused DELETE must not take the row out of the index");
+    auto cur = exec(dispatcher, "SELECT id FROM indexed.t WHERE id = 1;");
+    REQUIRE(cur->is_success());
+    REQUIRE(cur->size() == 1);
+}
+
 TEST_CASE("integration::cpp::commit_discard_horizon::a_refused_commit_leaves_its_rows_writable") {
     auto config = make_test_config(integration_fixture_path("test_commit_discard_horizon/writable"));
     config.log.level = log_t::level::off;

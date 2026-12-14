@@ -4,6 +4,7 @@
 #include <atomic>
 #include <deque>
 #include <filesystem>
+#include <mutex>
 #include <queue>
 #include <shared_mutex>
 #include <string_view>
@@ -96,6 +97,8 @@ namespace core::b_plus_tree {
             bool append(const index_t& index, item_data item);
             bool remove(const index_t& index, item_data item);
             bool remove_index(const index_t& index);
+            [[nodiscard]] update_result_t update(const index_t& index, item_data old_item, item_data new_item);
+            [[nodiscard]] bool relocate(const index_t& index, item_data old_item, item_data new_item);
             [[nodiscard]] leaf_node_t* split(filesystem::path_t file_path, uint64_t segment_tree_id);
             void balance(base_node_t* neighbour) override;
             [[nodiscard]] bool merge(base_node_t* neighbour) override;
@@ -127,6 +130,9 @@ namespace core::b_plus_tree {
             [[nodiscard]] size_t largest_block() const noexcept { return segment_tree_->largest_block(); }
             [[nodiscard]] bool view_keyed() const noexcept { return segment_tree_->view_keyed(); }
             [[nodiscard]] size_t unloaded_bytes() const { return segment_tree_->unloaded_bytes(); }
+            [[nodiscard]] size_t unloaded_bytes(const index_t& index) const {
+                return segment_tree_->unloaded_bytes(index);
+            }
             size_t evict() { return segment_tree_->evict(); }
 
             segment_tree_t::iterator begin() const { return segment_tree_->begin(); }
@@ -189,6 +195,10 @@ namespace core::b_plus_tree {
         bool append(item_data item);
         bool remove(data_ptr_t data, uint32_t size);
         bool remove(item_data item);
+        // Replaces the record matching old_item byte for byte; a new_item with another key is refused.
+        // In place when the record's block holds new_item, else moved within its leaf.
+        // False changes nothing. Neither item may point into the tree.
+        [[nodiscard]] bool update(item_data old_item, item_data new_item);
         //template<typename T>
         //bool remove_index(T value); // transforms value to index_t
         // TODO: return deleted count instead of bool here, in segment_tree and in block
@@ -256,8 +266,9 @@ namespace core::b_plus_tree {
         [[nodiscard]] load_failure_t take_load_failure() noexcept { return failures_.take(); }
         void reset_load_failure() noexcept { failures_.clear(); }
 
-        // Why the last append/remove/remove_index answered false without changing anything, or load() built
+        // Why the last operation, reads included, answered false or short, or load() built less than it had to
         [[nodiscard]] memory_shortfall_t take_memory_shortfall() noexcept {
+            std::lock_guard guard(shortfall_mutex_);
             return std::exchange(shortfall_, memory_shortfall_t{});
         }
 
@@ -265,8 +276,10 @@ namespace core::b_plus_tree {
         leaf_node_t* find_leaf_node_(const index_t& index);
         // Inner nodes shared, the leaf exclusive.
         leaf_node_t* find_leaf_node_exclusive_(const index_t& index);
-        // The leaf shared while the read touches only resident blocks; exclusive when it has to load (*exclusive).
-        leaf_node_t* find_leaf_node_for_read_(const index_t& index, bool* exclusive);
+        // Locked exclusive (*exclusive) only to load, with the room in *reservation; null when none was left
+        leaf_node_t* find_leaf_node_for_read_(const index_t& index,
+                                              bool* exclusive,
+                                              core::pmr::budget_resource_t::reservation_t* reservation);
         static void unlock_leaf_(leaf_node_t* leaf, bool exclusive);
         void release_locks_(std::deque<base_node_t*>& modified_nodes) const;
 
@@ -302,7 +315,9 @@ namespace core::b_plus_tree {
         failure_channel_t failures_;
         // Set while what load() dropped is not rebuilt: writing this tree out would replace what is on disk.
         std::atomic<bool> load_refused_{false};
-        memory_shortfall_t shortfall_; // written under the exclusive tree lock
+        // Readers write it under the shared tree lock
+        std::mutex shortfall_mutex_;
+        memory_shortfall_t shortfall_;
         static constexpr std::string_view metadata_file_name_ = "metadata";
     };
 
@@ -324,6 +339,11 @@ namespace core::b_plus_tree {
 
         while (first_leaf) {
             for (auto block = first_leaf->begin(); block != first_leaf->end(); block++) {
+                auto reservation = reserve_(block.unloaded_bytes(), first_leaf);
+                if (!reservation) {
+                    tree_mutex_.unlock_shared();
+                    return false;
+                }
                 const auto* blk = block.get();
                 if (!blk) {
                     // The allocation-refusal leg: nothing could bring this block into memory,
@@ -379,6 +399,11 @@ namespace core::b_plus_tree {
             }
 
             for (auto block = first_leaf->begin(); block != first_leaf->end(); block++) {
+                auto reservation = reserve_(block.unloaded_bytes(), first_leaf);
+                if (!reservation) {
+                    tree_mutex_.unlock_shared();
+                    return false;
+                }
                 const auto* blk = block.get();
                 if (!blk) {
                     // See full_scan: the allocation-refusal leg leaves an empty slot no walk
@@ -443,6 +468,11 @@ namespace core::b_plus_tree {
             }
 
             for (auto block = last_leaf->rbegin(); block != last_leaf->rend(); block++) {
+                auto reservation = reserve_(block.unloaded_bytes(), last_leaf);
+                if (!reservation) {
+                    tree_mutex_.unlock_shared();
+                    return false;
+                }
                 const auto* blk = block.get();
                 if (!blk) {
                     // See full_scan: the allocation-refusal leg leaves an empty slot no walk

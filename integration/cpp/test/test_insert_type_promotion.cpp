@@ -533,13 +533,12 @@ TEST_CASE("integration::cpp::test_insert_type_promotion::insert_binding_accepts_
                                       std::pmr::vector<catalog::oid_t>{resource},
                                       std::pmr::vector<operators::projected_column_t>{resource});
     logical_plan::insert_column_bindings_t bindings(resource);
-    bindings.push_back(
-        logical_plan::insert_column_binding_t{.target_index = 0,
-                                              .target_name = std::pmr::string{"k", resource},
-                                              .target_type = types::complex_logical_type{types::logical_type::TEXT},
-                                              .source_type =
-                                                  types::complex_logical_type{types::logical_type::STRING_LITERAL},
-                                              .cast = {}});
+    bindings.push_back(logical_plan::insert_column_binding_t{
+        .target_index = 0,
+        .target_name = std::pmr::string{"k", resource},
+        .target_type = types::complex_logical_type{types::logical_type::TEXT},
+        .source_type = types::complex_logical_type{types::logical_type::STRING_LITERAL},
+        .cast = {}});
     insert.set_column_bindings(std::move(bindings));
 
     std::pmr::vector<types::complex_logical_type> schema(resource);

@@ -45,6 +45,10 @@ namespace {
 
     constexpr std::uint64_t commit_id_of(std::uint64_t txn_id) { return txn_id + 500000; }
 
+    components::table::transaction_data txn_of(uint64_t txn_id) {
+        return components::table::transaction_data{txn_id, 0};
+    }
+
     constexpr components::catalog::oid_t kTableOid{17400};
     constexpr components::catalog::oid_t kIndexOid{17401};
 
@@ -163,7 +167,7 @@ TEST_CASE("services::index::bitcask_index_agent_t keeps the staged bucket across
     const auto val42 = make_scalar(&resource, int64_t{42});
 
     auto read = [&](uint64_t txn_id) {
-        auto answer = ask<&index_agent_contract::read_rows>(agent, session, compare_type::eq, val42, txn_id, true);
+        auto answer = ask<&index_agent_contract::read_rows>(agent, session, compare_type::eq, val42, txn_of(txn_id));
         REQUIRE_FALSE(answer.has_error());
         return sorted(std::move(answer.value()));
     };
@@ -172,8 +176,9 @@ TEST_CASE("services::index::bitcask_index_agent_t keeps the staged bucket across
     auto heal = [&] { REQUIRE(std::filesystem::remove(txn_log_path(path))); };
 
     SECTION("a refused commit_inserts keeps the batch, and the retry publishes it") {
-        REQUIRE_FALSE(ask<&index_agent_contract::stage_inserts>(agent, session, txn1, entries(&resource, {{42, 7}}))
-                          .contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(txn1), entries(&resource, {{42, 7}}))
+                .contains_error());
 
         sabotage();
         auto refused = ask<&index_agent_contract::commit_inserts>(agent, session, txn1, commit_id_of(txn1));
@@ -190,14 +195,15 @@ TEST_CASE("services::index::bitcask_index_agent_t keeps the staged bucket across
 
     SECTION("a refused commit_deletes keeps the batch, and the retry removes the row") {
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(&resource, {{42, 7}}))
+            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(&resource, {{42, 7}}))
                 .contains_error());
         REQUIRE_FALSE(
             ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());
         REQUIRE(read(0) == std::vector<int64_t>{7});
 
-        REQUIRE_FALSE(ask<&index_agent_contract::stage_deletes>(agent, session, txn2, entries(&resource, {{42, 7}}))
-                          .contains_error());
+        REQUIRE_FALSE(
+            ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(txn2), entries(&resource, {{42, 7}}))
+                .contains_error());
 
         sabotage();
         auto refused = ask<&index_agent_contract::commit_deletes>(agent, session, txn2, commit_id_of(txn2));
@@ -234,7 +240,7 @@ TEST_CASE("services::index::bitcask_index_agent_t txn==0 publish keeps the bucke
     const auto val42 = make_scalar(&resource, int64_t{42});
 
     auto read = [&](uint64_t txn_id) {
-        auto answer = ask<&index_agent_contract::read_rows>(agent, session, compare_type::eq, val42, txn_id, true);
+        auto answer = ask<&index_agent_contract::read_rows>(agent, session, compare_type::eq, val42, txn_of(txn_id));
         REQUIRE_FALSE(answer.has_error());
         return sorted(std::move(answer.value()));
     };
@@ -242,7 +248,7 @@ TEST_CASE("services::index::bitcask_index_agent_t txn==0 publish keeps the bucke
     REQUIRE_FALSE(
         ask<&index_agent_contract::stage_inserts>(agent,
                                                   session,
-                                                  uint64_t{0},
+                                                  txn_of(0),
                                                   entries(&resource, {{42, 7}, {43, 8}, {44, 9}, {45, 10}, {46, 11}}))
             .contains_error());
     REQUIRE_FALSE(
@@ -254,7 +260,7 @@ TEST_CASE("services::index::bitcask_index_agent_t txn==0 publish keeps the bucke
 
     SECTION("a refused txn==0 commit_deletes keeps its bucket, and the retry re-asks durability") {
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_deletes>(agent, session, uint64_t{0}, entries(&resource, {{42, 7}}))
+            ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(0), entries(&resource, {{42, 7}}))
                 .contains_error());
 
         auto refused = ask<&index_agent_contract::commit_deletes>(agent, session, uint64_t{0}, uint64_t{0});
@@ -270,12 +276,12 @@ TEST_CASE("services::index::bitcask_index_agent_t txn==0 publish keeps the bucke
 
     SECTION("a refused txn==0 commit_inserts keeps its bucket, and the retry re-asks durability") {
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_deletes>(agent, session, uint64_t{0}, entries(&resource, {{43, 8}}))
+            ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(0), entries(&resource, {{43, 8}}))
                 .contains_error());
         REQUIRE(ask<&index_agent_contract::commit_deletes>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());
 
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(&resource, {{50, 20}}))
+            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(&resource, {{50, 20}}))
                 .contains_error());
 
         auto refused = ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0});
@@ -316,15 +322,14 @@ TEST_CASE("services::index::bitcask_index_agent_t a foreign commit does not jour
                                                             session,
                                                             compare_type::eq,
                                                             make_scalar(&resource, key),
-                                                            txn_id,
-                                                            true);
+                                                            txn_of(txn_id));
         REQUIRE_FALSE(answer.has_error());
         return sorted(std::move(answer.value()));
     };
 
     SECTION("commit_inserts of a foreign transaction leaves bucket 0 for the rebuild's own commit") {
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(&resource, {{99, 3}}))
+            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(&resource, {{99, 3}}))
                 .contains_error());
 
         REQUIRE_FALSE(
@@ -345,14 +350,14 @@ TEST_CASE("services::index::bitcask_index_agent_t a foreign commit does not jour
 
     SECTION("commit_deletes of a foreign transaction leaves bucket 0 for the rebuild's own commit") {
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_inserts>(agent, session, uint64_t{0}, entries(&resource, {{99, 3}}))
+            ask<&index_agent_contract::stage_inserts>(agent, session, txn_of(0), entries(&resource, {{99, 3}}))
                 .contains_error());
         REQUIRE_FALSE(
             ask<&index_agent_contract::commit_inserts>(agent, session, uint64_t{0}, uint64_t{0}).contains_error());
         REQUIRE(read(99, onlooker) == std::vector<int64_t>{3});
 
         REQUIRE_FALSE(
-            ask<&index_agent_contract::stage_deletes>(agent, session, uint64_t{0}, entries(&resource, {{99, 3}}))
+            ask<&index_agent_contract::stage_deletes>(agent, session, txn_of(0), entries(&resource, {{99, 3}}))
                 .contains_error());
 
         REQUIRE_FALSE(

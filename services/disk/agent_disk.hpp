@@ -6,6 +6,7 @@
 #include <actor-zeta/detail/future.hpp>
 
 #include "disk_contract.hpp" // fetch_batch_t reply payload for storage_fetch_next_batch_inner
+#include "table_recovery.hpp"
 #include <atomic>
 #include <components/catalog/catalog_oids.hpp>
 #include <components/context/execution_context.hpp>
@@ -13,6 +14,7 @@
 #include <components/log/log.hpp>
 #include <components/storage/storage.hpp> // scan_position_t for the index-resume active_scan_t
 #include <components/table/data_table.hpp>
+#include <components/table/storage/block_manager.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <core/date/timezones.hpp>
 #include <core/executor.hpp>
@@ -36,6 +38,9 @@ namespace services::disk {
     // Counts checkpoint rounds, not tables; a round rewrites every table whole (O(data)).
     uint64_t table_checkpoints() noexcept;
     void reset_table_checkpoints() noexcept;
+    // Counts tables compact() rebuilt, so renumbered.
+    uint64_t table_compactions() noexcept;
+    void reset_table_compactions() noexcept;
 
     uint64_t publish_revert_misses() noexcept;
     void reset_publish_revert_misses() noexcept;
@@ -145,7 +150,7 @@ namespace services::disk {
 
         // Un-stamps back to NOT_DELETED_ID.
         unique_future<void> storage_revert_deletes_inner(uint64_t txn_id,
-                                                         uint64_t from_sub_id,
+                                                         components::table::revert_from_t from,
                                                          std::pmr::vector<components::catalog::oid_t> tables);
 
         unique_future<core::error_t>
@@ -314,7 +319,7 @@ namespace services::disk {
                                                         std::pmr::vector<components::catalog::oid_t> tables);
 
         unique_future<void> revert_column_stamps_inner(uint64_t txn_id,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::vector<components::catalog::oid_t> tables);
 
         unique_future<core::error_t> storage_prepare_inner(components::table::transaction_data txn,
@@ -326,6 +331,14 @@ namespace services::disk {
         unique_future<core::error_t> storage_set_not_null_inner(components::table::transaction_data txn,
                                                                 components::catalog::oid_t table_oid,
                                                                 components::catalog::oid_t attoid);
+
+        // Recovery of one user table this agent owns: its facts, then its committed records in wal id order (in as
+        // many batches as it takes), then the end, which stamps the deletes still pending and reconciles the storage
+        // with the catalog. Nothing is journalled again; a refusal is logged and the rest of the table is not replayed.
+        unique_future<void> recover_table_begin_inner(table_recovery_facts_t facts);
+        unique_future<void> recover_table_apply_inner(components::catalog::oid_t table_oid,
+                                                      std::pmr::vector<wal::record_t> records);
+        unique_future<void> recover_table_finish_inner(components::catalog::oid_t table_oid);
 
         using dispatch_traits = actor_zeta::dispatch_traits<&agent_disk_t::storage_append_inner,
                                                             &agent_disk_t::storage_publish_commits_inner,
@@ -371,7 +384,10 @@ namespace services::disk {
                                                             &agent_disk_t::storage_set_not_null_inner,
                                                             &agent_disk_t::storage_run_block_inner,
                                                             &agent_disk_t::storage_block_page_inner,
-                                                            &agent_disk_t::storage_close_block_inner>;
+                                                            &agent_disk_t::storage_close_block_inner,
+                                                            &agent_disk_t::recover_table_begin_inner,
+                                                            &agent_disk_t::recover_table_apply_inner,
+                                                            &agent_disk_t::recover_table_finish_inner>;
 
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
 
@@ -393,6 +409,9 @@ namespace services::disk {
                      std::vector<components::table::column_definition_t> columns,
                      const std::filesystem::path& otbx_path,
                      bool is_computed) noexcept;
+
+        // One fsync per file created with deferred syncs; the first failure is returned.
+        [[nodiscard]] core::error_t make_durable_local();
 
         // false: the oid is already in this slice; an error: the .otbx could not be opened.
         [[nodiscard]] core::result_wrapper_t<bool>
@@ -449,6 +468,10 @@ namespace services::disk {
         std::size_t pool_idx_;
 
         std::pmr::unordered_map<components::catalog::oid_t, std::unique_ptr<collection_storage_entry_t>> storages_;
+        components::table::storage::sync_mode_t create_sync_mode_{components::table::storage::sync_mode_t::immediate};
+        // The tables whose recovery has begun and not finished.
+        struct table_recovery_state_t;
+        std::pmr::unordered_map<components::catalog::oid_t, std::unique_ptr<table_recovery_state_t>> recoveries_;
 
         // POSITION-ONLY: holds just `pos`; each fetch rebuilds a transient scan, so peak memory is one batch.
         struct active_scan_t {

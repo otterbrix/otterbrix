@@ -56,6 +56,8 @@ namespace services::dispatcher {
     struct dispatcher_seed_t final {
         uint64_t commit_frontier{0};
         uint64_t txn_id_high_water{0};
+        // 0 when nothing was reserved
+        uint64_t txn_id_reserved_until{0};
         components::catalog::session_catalog_t settings{};
         bool disk_has_dropped{false};
         bool index_has_dropped{false};
@@ -150,6 +152,16 @@ namespace services::dispatcher {
         // Statements sent after it, while it waits or runs, are refused with connection_closed.
         unique_future<void> close_session(components::session::session_id_t session);
 
+        // Startup: one user table's WAL replay, on the next executor. The table is recovering from the moment this
+        // message is taken until its replay ends; a replay that fails refuses every statement from then on.
+        unique_future<core::error_t> recover_table(services::disk::table_recovery_t job);
+
+        // Answers once none of `table_oids` is recovering (with `every_table`: once no table is), with the refusal of
+        // a replay that failed. Queued, never refused for waiting.
+        unique_future<core::error_t> txn_await_recovered_msg(components::session::session_id_t session,
+                                                             std::pmr::vector<components::catalog::oid_t> table_oids,
+                                                             bool every_table);
+
         using dispatch_traits = actor_zeta::dispatch_traits<&manager_dispatcher_t::execute_plan,
                                                             &manager_dispatcher_t::refuse_statement,
                                                             &manager_dispatcher_t::set_explain_renderer,
@@ -166,7 +178,9 @@ namespace services::dispatcher {
                                                             &manager_dispatcher_t::on_drop_resource_marked,
                                                             &manager_dispatcher_t::on_subscriber_empty,
                                                             &manager_dispatcher_t::begin_shutdown,
-                                                            &manager_dispatcher_t::close_session>;
+                                                            &manager_dispatcher_t::close_session,
+                                                            &manager_dispatcher_t::recover_table,
+                                                            &manager_dispatcher_t::txn_await_recovered_msg>;
 
     private:
         // What a committed transaction registered and dropped, given to the master and sent to every executor before
@@ -271,6 +285,15 @@ namespace services::dispatcher {
             turn_t turn_;
         };
 
+        struct recovery_waiter_t {
+            std::pmr::vector<components::catalog::oid_t> table_oids;
+            bool every_table;
+            actor_zeta::promise<void> released;
+        };
+        bool waits_for_recovery_(const std::pmr::vector<components::catalog::oid_t>& table_oids, bool every_table);
+        // Answers every waiter none of whose tables is recovering any more; every one, once a replay failed.
+        void release_recovery_waiters_();
+
         unique_future<void> take_turn_(components::session::session_id_t session, turn_t turn);
         void end_turn_(components::session::session_id_t session, turn_t turn);
         bool may_start_(components::session::session_id_t session, const session_order_t& order, turn_t turn);
@@ -316,6 +339,9 @@ namespace services::dispatcher {
         std::pmr::vector<services::collection::executor::executor_ptr> executors_;
         std::pmr::vector<actor_zeta::address_t> executor_addresses_;
         std::size_t next_executor_{0};
+        std::size_t next_recovery_executor_{0};
+        // list for pointer stability
+        std::pmr::list<recovery_waiter_t> recovery_waiters_{resource_};
 
         // Constructor arguments, never defaults. An empty wal_address_ means a test topology that
         // spawned no WAL manager, not a configuration a user can ask for.
@@ -325,6 +351,7 @@ namespace services::dispatcher {
 
         bool shutting_down_{false};
         bool disk_has_dropped_{false};
+        uint64_t txn_id_reserved_until_{0};
         bool index_has_dropped_{false};
         // A long-running concurrent txn can pin lowest_active, so this skips redundant re-broadcasts.
         uint64_t last_broadcast_horizon_{0};

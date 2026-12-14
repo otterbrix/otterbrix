@@ -202,15 +202,6 @@ TEST_CASE("services::disk::d4::peek_checkpoint_wal_id_unknown_returns_zero") {
     REQUIRE(v.value() == services::wal::id_t{0});
 }
 
-TEST_CASE("services::disk::d4::load_storage_for_wal_replay_noop_when_loaded") {
-    fixture fx;
-    auto ns_oid = test_create_namespace(fx, "ns_d4g");
-    std::vector<components::table::column_definition_t> cols;
-    cols.emplace_back("id", components::types::complex_logical_type{components::types::logical_type::BIGINT});
-    auto rt_oid = test_create_table(fx, ns_oid, "lazy_t", std::move(cols));
-
-    REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(rt_oid, well_known_oid::main_database).contains_error());
-}
 // A never-checkpointed .otbx loads as a legitimately empty table with its schema from the catalog;
 // the metadata reader instead fails it with "attempted to read past end of chain".
 TEST_CASE("services::disk::d4::never_checkpointed_otbx_loads_as_empty_with_catalog_schema") {
@@ -236,7 +227,7 @@ TEST_CASE("services::disk::d4::never_checkpointed_otbx_loads_as_empty_with_catal
     REQUIRE(std::filesystem::file_size(otbx) == components::table::storage::BLOCK_START);
 
     REQUIRE_FALSE(fx.boot.has_storage(rt_oid));
-    REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(rt_oid, well_known_oid::main_database).contains_error());
+    REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
     REQUIRE(fx.boot.has_storage(rt_oid));
     REQUIRE(std::filesystem::file_size(otbx) == components::table::storage::BLOCK_START);
 }
@@ -273,7 +264,7 @@ TEST_CASE("services::disk::d4::young_otbx_with_checkpoint_sidecar_is_refused") {
     }
 
     // Must be visible, or replay treats it like a missing file and creates a fresh one over it.
-    REQUIRE(fx.boot.load_storage_for_wal_replay_sync(rt_oid, well_known_oid::main_database).contains_error());
+    REQUIRE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(rt_oid));
     REQUIRE(std::filesystem::file_size(otbx) == components::table::storage::BLOCK_START);
     REQUIRE(std::filesystem::file_size(tbl_dir / "table.otbx.wal_id") == sizeof(uint64_t));
@@ -317,7 +308,7 @@ TEST_CASE("services::disk::d4::write_through_never_checkpointed_otbx_loads_as_em
     REQUIRE(grown > components::table::storage::BLOCK_START);
 
     REQUIRE_FALSE(fx.boot.has_storage(rt_oid));
-    REQUIRE_FALSE(fx.boot.load_storage_for_wal_replay_sync(rt_oid, well_known_oid::main_database).contains_error());
+    REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
     REQUIRE(fx.boot.has_storage(rt_oid));
     REQUIRE(std::filesystem::file_size(otbx) == grown);
 }
@@ -352,7 +343,7 @@ TEST_CASE("services::disk::d4::write_through_otbx_with_checkpoint_sidecar_is_ref
         REQUIRE(sidecar.good());
     }
 
-    REQUIRE(fx.boot.load_storage_for_wal_replay_sync(rt_oid, well_known_oid::main_database).contains_error());
+    REQUIRE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
     REQUIRE_FALSE(fx.boot.has_storage(rt_oid));
     REQUIRE(std::filesystem::file_size(otbx) == grown);
     REQUIRE(std::filesystem::file_size(tbl_dir / "table.otbx.wal_id") == sizeof(uint64_t));

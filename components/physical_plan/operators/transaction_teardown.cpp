@@ -39,6 +39,7 @@ namespace components::operators {
         const components::execution_context_t abort_ctx{ctx->session,
                                                         drain.txn,
                                                         ctx->execution_context.timezone_offset};
+        const components::table::revert_from_t from{drain.from_sub_id, 0};
         for (const auto& participant : drain.participants) {
             if (participant.address.empty()) {
                 continue;
@@ -47,7 +48,7 @@ namespace components::operators {
                 actor_zeta::otterbrix::send<&services::disk::storage_contract::abort_transaction>(
                     participant.address,
                     abort_ctx,
-                    drain.from_sub_id,
+                    from,
                     std::pmr::set<components::catalog::oid_t>{participant.tables.begin(),
                                                               participant.tables.end(),
                                                               frame_resource});
@@ -78,7 +79,7 @@ namespace components::operators {
             auto [_a, abort_future] =
                 actor_zeta::otterbrix::send<&services::disk::storage_contract::abort_transaction>(ctx->disk_storage(),
                                                                                                   abort_ctx,
-                                                                                                  drain.from_sub_id,
+                                                                                                  from,
                                                                                                   std::move(tables));
             if (const auto unstamped = co_await std::move(abort_future); unstamped.contains_error()) {
                 error(log,

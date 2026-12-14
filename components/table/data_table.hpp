@@ -63,12 +63,12 @@ namespace components::table {
         void stamp_column_identity(uint64_t position, types::oid_t attoid);
         // The committed NOT NULL pg_attribute holds: a crash before the checkpoint loses the file's flag, not the row.
         void adopt_column_not_null(uint64_t position);
-        void stamp_column_added(uint64_t position, uint64_t stamp, uint64_t sub_id);
-        void stamp_column_dropped(uint64_t position, uint64_t stamp, uint64_t sub_id);
+        void stamp_column_added(uint64_t position, uint64_t stamp, uint64_t sub_id, uint64_t command_id);
+        void stamp_column_dropped(uint64_t position, uint64_t stamp, uint64_t sub_id, uint64_t command_id);
         // ALTER's PRIMARY KEY over the column at `position`: refused while a row visible to `txn` holds NULL in it.
         [[nodiscard]] core::error_t stamp_column_not_null(const transaction_data& txn, uint64_t position);
         uint64_t publish_column_stamps(uint64_t txn_id, uint64_t commit_id);
-        uint64_t revert_column_stamps(uint64_t txn_id, uint64_t from_sub_id);
+        uint64_t revert_column_stamps(uint64_t txn_id, revert_from_t from);
 
         // The only write decided at write time
         // TODO: pass Isolation level here, when it will be implemented
@@ -137,7 +137,7 @@ namespace components::table {
         void commit_append(uint64_t commit_id, int64_t row_start, uint64_t count);
         core::result_wrapper_t<bool> revert_append(int64_t row_start, uint64_t count);
         void commit_all_deletes(uint64_t txn_id, uint64_t commit_id);
-        void revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id);
+        void revert_all_deletes(uint64_t txn_id, revert_from_t from);
 
         void merge_storage(collection_t& data);
 

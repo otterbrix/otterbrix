@@ -3,6 +3,7 @@
 #include "agent_disk.hpp"
 #include "disk_contract.hpp"
 #include "oid_free_set.hpp"
+#include "table_recovery.hpp"
 #include <actor-zeta/actor/basic_actor.hpp>
 #include <actor-zeta/actor/dispatch.hpp>
 #include <actor-zeta/actor/dispatch_traits.hpp>
@@ -67,6 +68,10 @@ namespace services::disk {
         table_storage_t(std::pmr::memory_resource* resource,
                         std::vector<components::table::column_definition_t> columns,
                         const std::filesystem::path& otbx_path);
+        table_storage_t(std::pmr::memory_resource* resource,
+                        std::vector<components::table::column_definition_t> columns,
+                        const std::filesystem::path& otbx_path,
+                        components::table::storage::sync_mode_t sync_mode);
 
         /// Load existing table.otbx; `catalog_columns` overlay is required unless `allow_schemaless`.
         table_storage_t(std::pmr::memory_resource* resource,
@@ -92,6 +97,9 @@ namespace services::disk {
         /// A .otbx carries no version metadata: checkpointing over a stamp above `watermark` resurrects the row.
         [[nodiscard]] bool has_versions_above(uint64_t watermark) const;
 
+        /// Ends a file created with sync_mode_t::deferred: one fsync makes everything written so far durable.
+        [[nodiscard]] core::result_wrapper_t<bool> make_durable();
+
         /// W-TORN: fsyncs data then header; out_of_memory / unimplemented_yet (unfolded overlay) / true.
         [[nodiscard]] core::result_wrapper_t<bool> checkpoint();
         /// Same as checkpoint(), plus rolls prev_checkpoint_wal_id_ forward before storing new_wal_id.
@@ -110,6 +118,7 @@ namespace services::disk {
         void set_checkpoint_wal_id(wal::id_t v) noexcept {
             checkpoint_wal_id_ = v;
             checkpoint_wal_id_known_ = true;
+            sidecar_current_ = true;
         }
 
         /// A third state 0 can't carry: unreadable must NOT report 0, or replay re-applies absorbed records.
@@ -117,7 +126,13 @@ namespace services::disk {
         void set_checkpoint_wal_id_unreadable() noexcept {
             checkpoint_wal_id_ = wal::id_t{0};
             checkpoint_wal_id_known_ = false;
+            sidecar_current_ = false;
         }
+        /// The `.wal_id` sidecar on disk holds checkpoint_wal_id() (an absent one reads as 0).
+        [[nodiscard]] bool sidecar_holds_checkpoint_wal_id() const noexcept {
+            return checkpoint_wal_id_known_ && sidecar_current_;
+        }
+        void mark_sidecar_published() noexcept { sidecar_current_ = true; }
         /// W-TORN: previous checkpoint wal_id (0 before first overwrite); used for min(prev) WAL truncation.
         wal::id_t prev_checkpoint_wal_id() const noexcept { return prev_checkpoint_wal_id_; }
 
@@ -142,6 +157,7 @@ namespace services::disk {
         std::unique_ptr<components::table::data_table_t> table_;
         wal::id_t checkpoint_wal_id_{0};
         bool checkpoint_wal_id_known_{true};
+        bool sidecar_current_{true};
         wal::id_t prev_checkpoint_wal_id_{0};
         bool last_checkpoint_failed_{false};
         core::error_t construction_error_{core::error_t::no_error()};
@@ -170,6 +186,11 @@ namespace services::disk {
                                    std::vector<components::table::column_definition_t> columns,
                                    const std::filesystem::path& otbx_path_in,
                                    bool is_computed_create);
+        collection_storage_entry_t(std::pmr::memory_resource* resource,
+                                   std::vector<components::table::column_definition_t> columns,
+                                   const std::filesystem::path& otbx_path_in,
+                                   bool is_computed_create,
+                                   components::table::storage::sync_mode_t sync_mode);
 
         /// Load existing table.otbx; `catalog_columns` overlays a never-checkpointed schema, ignored otherwise.
         collection_storage_entry_t(std::pmr::memory_resource* resource,
@@ -229,6 +250,14 @@ namespace services::disk {
 
     // A journalled change applied to one table: by WAL replay, and by the agent's catalog handlers right after they
     // journal it. A null `entry` is "no storage on the owning agent" — an empty request still succeeds.
+    // The first row the append took; an empty chunk is the no-op 0.
+    [[nodiscard]] core::result_wrapper_t<uint64_t>
+    apply_journalled_append(std::pmr::memory_resource* resource,
+                            collection_storage_entry_t* entry,
+                            components::catalog::oid_t table_oid,
+                            const std::pmr::vector<components::catalog::oid_t>& attoids,
+                            components::vector::data_chunk_t& data,
+                            components::table::transaction_data txn);
     [[nodiscard]] core::error_t apply_journalled_delete(std::pmr::memory_resource* resource,
                                                         collection_storage_entry_t* entry,
                                                         components::catalog::oid_t table_oid,
@@ -251,10 +280,30 @@ namespace services::disk {
                                  const components::vector::data_chunk_t& schema_chunk,
                                  uint64_t first_position);
 
-    struct dropped_class_row_t {
-        components::catalog::oid_t oid;
-        components::catalog::oid_t namespace_oid;
-        std::uint64_t delete_id;
+    // One pg_class row as the bootstrap reads it; a dropped table's tombstone too.
+    struct pg_class_row_t {
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+        // '\0' when the row holds no relkind of one character.
+        char relkind{'\0'};
+        bool alive{false};
+    };
+
+    // pg_class read once, for the bootstrap steps between two changes of it: every row committed, alive or dropped,
+    // and the schemas of the databases a host's connection serves.
+    struct pg_class_view_t {
+        explicit pg_class_view_t(std::pmr::memory_resource* resource);
+
+        // INVALID_OID / '\0' / false when pg_class holds no alive row for `oid`; a dropped table's row is in `rows`.
+        [[nodiscard]] components::catalog::oid_t namespace_of(components::catalog::oid_t oid) const;
+        [[nodiscard]] char relkind_of(components::catalog::oid_t oid) const;
+        [[nodiscard]] bool alive(components::catalog::oid_t oid) const;
+        // The alive user tables whose rows a storage here keeps: regular tables and materialized views outside the
+        // schemas a host serves. Ascending.
+        [[nodiscard]] std::pmr::vector<components::catalog::oid_t> live_user_tables() const;
+
+        std::pmr::unordered_map<components::catalog::oid_t, pg_class_row_t> rows;
+        // A host's table keeps its rows on the backend, never in a storage here.
+        std::pmr::unordered_set<components::catalog::oid_t> remote_namespaces;
     };
 
     struct dropped_storage_entry_t {
@@ -263,6 +312,29 @@ namespace services::disk {
         std::filesystem::path path;
         std::pmr::vector<std::filesystem::path> sidecar_paths;
     };
+
+    // The identity (attoid) and drop stamp of every column that has none, from the catalog's column at its position.
+    void adopt_catalog_identities(std::vector<components::table::column_definition_t>& columns,
+                                  const std::vector<components::table::column_definition_t>& catalog_columns);
+    // A refused create must not leave the zero-byte stump FILE_CREATE_NEW makes on a failed write.
+    void remove_create_stump(const std::filesystem::path& otbx_path, bool existed_before);
+
+    // <root>/<namespace oid>/<table oid>/table.otbx
+    [[nodiscard]] std::filesystem::path table_otbx_path(const std::filesystem::path& root,
+                                                        components::catalog::oid_t namespace_oid,
+                                                        components::catalog::oid_t table_oid);
+
+    // The checkpoint floor the `.wal_id` sidecar next to `otbx_path` records: 0 when there is none, an error when it
+    // cannot be examined or holds no wal id (an unknown floor, not "never checkpointed").
+    [[nodiscard]] core::result_wrapper_t<wal::id_t> read_checkpoint_sidecar(const std::filesystem::path& otbx_path,
+                                                                            std::pmr::memory_resource* resource);
+
+    // A column drop, NOT NULL, identity or rename the catalog holds and a crash kept out of the storage, re-derived
+    // from the catalog's columns; a storage whose columns disagree with them is left as it loaded, and logged.
+    void reconcile_storage_entry(log_t& log,
+                                 components::catalog::oid_t oid,
+                                 collection_storage_entry_t* entry,
+                                 const std::vector<components::table::column_definition_t>* catalog_columns);
 
     // Only `.wal_id` and its staging `.wal_id.tmp` are valid; any other name is data_corruption.
     [[nodiscard]] core::error_t verify_otbx_sidecars(const std::filesystem::path& otbx_path,
@@ -441,7 +513,7 @@ namespace services::disk {
         unique_future<void> storage_dropped_committed(session_id_t session, uint64_t txn_id, uint64_t commit_id);
 
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);
         unique_future<core::error_t> undo_appends_and_storages(session_id_t session,
                                                                components::table::txn_abort_drain_t drain);
@@ -460,6 +532,14 @@ namespace services::disk {
 
         unique_future<core::result_wrapper_t<std::pmr::vector<components::types::complex_logical_type>>>
         storage_types(session_id_t session, components::catalog::oid_t table_oid);
+        unique_future<core::error_t> persist_txn_id_reservation(session_id_t session, uint64_t bound);
+        // One user table's recovery on the agent that owns it (agent_disk_t::recover_table_*_inner): its facts, its
+        // committed records in wal id order in as many batches as it takes, then its end.
+        unique_future<void> storage_recover_begin(session_id_t session, table_recovery_facts_t facts);
+        unique_future<void> storage_recover_apply(session_id_t session,
+                                                  components::catalog::oid_t table_oid,
+                                                  std::pmr::vector<wal::record_t> records);
+        unique_future<void> storage_recover_finish(session_id_t session, components::catalog::oid_t table_oid);
         unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
                                                                            components::catalog::oid_t table_oid);
 
@@ -578,17 +658,21 @@ namespace services::disk {
                                                        &manager_disk_t::storage_dropped_committed,
                                                        &manager_disk_t::storage_compact_epoch,
                                                        &manager_disk_t::storage_set_not_null,
-                                                       &manager_disk_t::storage_types>;
+                                                       &manager_disk_t::storage_types,
+                                                       &manager_disk_t::persist_txn_id_reservation,
+                                                       &manager_disk_t::storage_recover_begin,
+                                                       &manager_disk_t::storage_recover_apply,
+                                                       &manager_disk_t::storage_recover_finish>;
 
     private:
         // The halves of a transaction's undo the messages above compose.
         unique_future<core::error_t> storage_revert_appends(execution_context_t ctx,
                                                             std::vector<components::pg_catalog_append_range_t> ranges);
         unique_future<void> storage_revert_deletes(execution_context_t ctx,
-                                                   uint64_t from_sub_id,
+                                                   components::table::revert_from_t from,
                                                    std::vector<components::catalog::oid_t> tables);
         unique_future<void> revert_column_stamps(execution_context_t ctx,
-                                                 uint64_t from_sub_id,
+                                                 components::table::revert_from_t from,
                                                  std::pmr::set<components::catalog::oid_t> tables);
         // The owning agent's entry for `table_oid`; nullptr when it holds none or there are no agents.
         [[nodiscard]] collection_storage_entry_t* boot_entry(const bootstrap_t& boot,
@@ -601,41 +685,35 @@ namespace services::disk {
                                                                            components::catalog::oid_t table_oid,
                                                                            components::catalog::oid_t database_oid);
 
-        // Loads a user-table storage on demand; "no file" is no_error(), "failed to load" is an error.
-        [[nodiscard]] core::error_t load_storage_for_wal_replay_sync(const bootstrap_t& boot,
-                                                                     components::catalog::oid_t table_oid,
-                                                                     components::catalog::oid_t database_oid);
-
-        // Disambiguated here: no_error (already owns the oid) vs io_error (could not build).
+        // Disambiguated here: no_error (already owns the oid) vs io_error (could not build). `columns` carry their
+        // catalog attoids: nothing here looks them up.
         [[nodiscard]] core::error_t
         create_storage_disk_sync(const bootstrap_t& boot,
                                  components::catalog::oid_t table_oid,
-                                 components::catalog::oid_t database_oid,
                                  std::vector<components::table::column_definition_t> columns,
                                  const std::filesystem::path& otbx_path,
                                  bool is_computed);
         [[nodiscard]] core::error_t bootstrap_system_tables_sync(const bootstrap_t& boot);
-        [[nodiscard]] core::error_t load_user_table_storages_sync(const bootstrap_t& boot);
+        // An unreadable pg_class is an error, never an empty view: a DOCUMENT table's kind would be lost to it.
+        [[nodiscard]] core::result_wrapper_t<pg_class_view_t> read_pg_class_sync(const bootstrap_t& boot);
+        [[nodiscard]] core::error_t load_user_table_storages_sync(const bootstrap_t& boot,
+                                                                  const pg_class_view_t& classes);
         // Rebuilds the .otbx for tables load_user_table_storages_sync couldn't load; returns divergences not closed.
-        [[nodiscard]] core::result_wrapper_t<std::size_t> rehydrate_missing_user_storages_sync(const bootstrap_t& boot);
+        [[nodiscard]] core::result_wrapper_t<std::size_t>
+        rehydrate_missing_user_storages_sync(const bootstrap_t& boot, const pg_class_view_t& classes);
         // Re-derives a column drop whose release a crash discarded; runs after both user-table walks and WAL replay.
-        [[nodiscard]] core::error_t reconcile_storage_with_catalog_sync(const bootstrap_t& boot);
-        std::unordered_set<components::catalog::oid_t> alive_user_oids_sync(const bootstrap_t& boot);
-        // '\0' means "no such row" only — an unreadable pg_class travels the error wrapper instead, or
-        // a DOCUMENT table's dynamic schema would silently vanish.
-        core::result_wrapper_t<char> relkind_for_oid_sync(const bootstrap_t& boot,
-                                                          components::catalog::oid_t table_oid);
-
-        // Names a table's `.otbx` directory, not well_known_oid::main_database.
-        components::catalog::oid_t relnamespace_for_oid_sync(const bootstrap_t& boot,
-                                                             components::catalog::oid_t table_oid);
-
-        std::pmr::vector<components::catalog::oid_t> scan_live_table_oids_sync(const bootstrap_t& boot);
+        // Leaves out the tables in `recovering`: each is reconciled by its recovery, after its records are replayed.
+        [[nodiscard]] core::error_t
+        reconcile_storage_with_catalog_sync(const bootstrap_t& boot,
+                                            const pg_class_view_t& classes,
+                                            const std::unordered_set<components::catalog::oid_t>& recovering);
+        std::vector<table_recovery_facts_t>
+        table_recovery_facts_sync(const bootstrap_t& boot,
+                                  const pg_class_view_t& classes,
+                                  const std::vector<components::catalog::oid_t>& oids);
 
         [[nodiscard]] core::result_wrapper_t<std::pmr::vector<pg_index_row_t>>
         scan_alive_pg_index_sync(const bootstrap_t& boot);
-
-        std::pmr::vector<dropped_class_row_t> scan_dropped_oids_sync(const bootstrap_t& boot);
 
         const std::filesystem::path& path_db() const noexcept { return config_.path; }
 
@@ -645,15 +723,15 @@ namespace services::disk {
         // system_views() since). Runs after WAL replay and restore_oid_generator_sync: its OIDs come from that
         // generator, and its checkpoint advances the tables' replay floor to `checkpoint_wal_id` (the highest
         // replayed id), so a crash before the next full checkpoint does not replay the rows it wrote.
-        [[nodiscard]] core::error_t
-        bootstrap_missing_information_schema_views_sync(const bootstrap_t& boot, wal::id_t checkpoint_wal_id);
+        [[nodiscard]] core::error_t bootstrap_missing_information_schema_views_sync(const bootstrap_t& boot,
+                                                                                    wal::id_t checkpoint_wal_id);
         // Rewrites `view_oid`'s stored pg_rewrite body when it differs from the body system_views() builds for
         // `database` (a view appended or changed since the catalog was made).
         [[nodiscard]] core::error_t refresh_information_schema_view_sync(const bootstrap_t& boot,
-                                                                        const std::string& database,
-                                                                        components::catalog::oid_t database_oid,
-                                                                        std::string_view view_name,
-                                                                        components::catalog::oid_t view_oid);
+                                                                         const std::string& database,
+                                                                         components::catalog::oid_t database_oid,
+                                                                         std::string_view view_name,
+                                                                         components::catalog::oid_t view_oid);
 
         // An unreadable pg_attribute is an error
         [[nodiscard]] core::result_wrapper_t<std::uint64_t> max_persisted_commit_id_sync(const bootstrap_t& boot);
@@ -663,38 +741,6 @@ namespace services::disk {
                                                                             std::string_view name);
 
         const components::catalog::session_catalog_t& stored_settings_sync() const noexcept { return stored_catalog_; }
-
-        core::result_wrapper_t<uint64_t> append_sync(const bootstrap_t& boot,
-                                                     components::catalog::oid_t table_oid,
-                                                     const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                     components::vector::data_chunk_t& data,
-                                                     components::table::transaction_data txn);
-        [[nodiscard]] core::error_t commit_append_sync(const bootstrap_t& boot,
-                                                       components::catalog::oid_t table_oid,
-                                                       uint64_t commit_id,
-                                                       int64_t row_start,
-                                                       uint64_t count);
-        [[nodiscard]] core::error_t delete_sync(const bootstrap_t& boot,
-                                                components::catalog::oid_t table_oid,
-                                                const std::pmr::vector<int64_t>& row_ids,
-                                                uint64_t count,
-                                                components::table::transaction_data txn);
-        [[nodiscard]] core::error_t commit_all_deletes_sync(const bootstrap_t& boot,
-                                                            components::catalog::oid_t table_oid,
-                                                            uint64_t txn_id,
-                                                            uint64_t commit_id);
-        [[nodiscard]] core::result_wrapper_t<components::storage::appended_range_t>
-        update_sync(const bootstrap_t& boot,
-                    components::catalog::oid_t table_oid,
-                    const std::pmr::vector<int64_t>& row_ids,
-                    const std::pmr::vector<components::catalog::oid_t>& attoids,
-                    components::vector::data_chunk_t& new_data,
-                    components::table::transaction_data txn);
-        [[nodiscard]] core::error_t direct_add_column_sync(const bootstrap_t& boot,
-                                                           components::catalog::oid_t table_oid,
-                                                           const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                           const components::vector::data_chunk_t& schema_chunk,
-                                                           uint64_t first_position);
 
         /// Bootstrap-only: crash-recovery rebuild populates dropped_storages_ (runtime DROP uses
         /// mark_storage_dropped_many).
@@ -710,13 +756,14 @@ namespace services::disk {
         void set_manager_wal_sync(const bootstrap_t& boot, actor_zeta::address_t address);
 
         // Returns no_error(), or data_corruption/io_error instead of throwing, when the .otbx is
-        // missing, unopenable, or has a stray sidecar; `catalog_columns` may defer the load if unresolved yet.
+        // missing, unopenable, or has a stray sidecar. `catalog_columns` is the schema the caller resolved: a
+        // never-checkpointed file with none, not computed, is deferred.
         [[nodiscard]] core::error_t
         load_storage_disk_sync(const bootstrap_t& boot,
                                components::catalog::oid_t table_oid,
-                               components::catalog::oid_t database_oid,
                                const std::filesystem::path& otbx_path,
-                               std::vector<components::table::column_definition_t> catalog_columns);
+                               std::vector<components::table::column_definition_t> catalog_columns,
+                               bool is_computed);
 
         [[nodiscard]] std::unordered_map<components::catalog::oid_t,
                                          std::vector<components::table::column_definition_t>>
@@ -799,53 +846,46 @@ namespace services::disk {
         bool has_storage(components::catalog::oid_t table_oid) const noexcept {
             return manager_.has_storage(*this, table_oid);
         }
+        // Borrowed: safe while bootstrap is single-threaded.
+        collection_storage_entry_t* entry(components::catalog::oid_t table_oid) const noexcept {
+            return manager_.boot_entry(*this, table_oid);
+        }
         core::result_wrapper_t<wal::id_t>
         peek_checkpoint_wal_id_from_disk(components::catalog::oid_t table_oid,
                                          components::catalog::oid_t database_oid) const {
             return manager_.peek_checkpoint_wal_id_from_disk(*this, table_oid, database_oid);
         }
-        [[nodiscard]] core::error_t load_storage_for_wal_replay_sync(components::catalog::oid_t table_oid,
-                                                                     components::catalog::oid_t database_oid) {
-            return manager_.load_storage_for_wal_replay_sync(*this, table_oid, database_oid);
-        }
         [[nodiscard]] core::error_t
         create_storage_disk_sync(components::catalog::oid_t table_oid,
-                                 components::catalog::oid_t database_oid,
                                  std::vector<components::table::column_definition_t> columns,
                                  const std::filesystem::path& otbx_path,
                                  bool is_computed) {
-            return manager_
-                .create_storage_disk_sync(*this, table_oid, database_oid, std::move(columns), otbx_path, is_computed);
+            return manager_.create_storage_disk_sync(*this, table_oid, std::move(columns), otbx_path, is_computed);
         }
         [[nodiscard]] core::error_t bootstrap_system_tables_sync() {
             return manager_.bootstrap_system_tables_sync(*this);
         }
-        [[nodiscard]] core::error_t load_user_table_storages_sync() {
-            return manager_.load_user_table_storages_sync(*this);
+        [[nodiscard]] core::result_wrapper_t<pg_class_view_t> read_pg_class_sync() const {
+            return manager_.read_pg_class_sync(*this);
         }
-        [[nodiscard]] core::result_wrapper_t<std::size_t> rehydrate_missing_user_storages_sync() {
-            return manager_.rehydrate_missing_user_storages_sync(*this);
+        [[nodiscard]] core::error_t load_user_table_storages_sync(const pg_class_view_t& classes) {
+            return manager_.load_user_table_storages_sync(*this, classes);
         }
-        [[nodiscard]] core::error_t reconcile_storage_with_catalog_sync() {
-            return manager_.reconcile_storage_with_catalog_sync(*this);
+        [[nodiscard]] core::result_wrapper_t<std::size_t>
+        rehydrate_missing_user_storages_sync(const pg_class_view_t& classes) {
+            return manager_.rehydrate_missing_user_storages_sync(*this, classes);
         }
-        std::unordered_set<components::catalog::oid_t> alive_user_oids_sync() const {
-            return manager_.alive_user_oids_sync(*this);
+        [[nodiscard]] core::error_t
+        reconcile_storage_with_catalog_sync(const pg_class_view_t& classes,
+                                            const std::unordered_set<components::catalog::oid_t>& recovering) {
+            return manager_.reconcile_storage_with_catalog_sync(*this, classes, recovering);
         }
-        core::result_wrapper_t<char> relkind_for_oid_sync(components::catalog::oid_t table_oid) const {
-            return manager_.relkind_for_oid_sync(*this, table_oid);
-        }
-        components::catalog::oid_t relnamespace_for_oid_sync(components::catalog::oid_t table_oid) const {
-            return manager_.relnamespace_for_oid_sync(*this, table_oid);
-        }
-        std::pmr::vector<components::catalog::oid_t> scan_live_table_oids_sync() const {
-            return manager_.scan_live_table_oids_sync(*this);
+        std::vector<table_recovery_facts_t>
+        table_recovery_facts_sync(const pg_class_view_t& classes, const std::vector<components::catalog::oid_t>& oids) {
+            return manager_.table_recovery_facts_sync(*this, classes, oids);
         }
         [[nodiscard]] core::result_wrapper_t<std::pmr::vector<pg_index_row_t>> scan_alive_pg_index_sync() const {
             return manager_.scan_alive_pg_index_sync(*this);
-        }
-        std::pmr::vector<dropped_class_row_t> scan_dropped_oids_sync() {
-            return manager_.scan_dropped_oids_sync(*this);
         }
         const std::filesystem::path& path_db() const noexcept { return manager_.path_db(); }
         [[nodiscard]] core::error_t restore_oid_generator_sync() { return manager_.restore_oid_generator_sync(*this); }
@@ -860,42 +900,6 @@ namespace services::disk {
         }
         const components::catalog::session_catalog_t& stored_settings_sync() const noexcept {
             return manager_.stored_settings_sync();
-        }
-        core::result_wrapper_t<uint64_t> append_sync(components::catalog::oid_t table_oid,
-                                                     const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                     components::vector::data_chunk_t& data,
-                                                     components::table::transaction_data txn) {
-            return manager_.append_sync(*this, table_oid, attoids, data, txn);
-        }
-        [[nodiscard]] core::error_t commit_append_sync(components::catalog::oid_t table_oid,
-                                                       uint64_t commit_id,
-                                                       int64_t row_start,
-                                                       uint64_t count) {
-            return manager_.commit_append_sync(*this, table_oid, commit_id, row_start, count);
-        }
-        [[nodiscard]] core::error_t delete_sync(components::catalog::oid_t table_oid,
-                                                const std::pmr::vector<int64_t>& row_ids,
-                                                uint64_t count,
-                                                components::table::transaction_data txn) {
-            return manager_.delete_sync(*this, table_oid, row_ids, count, txn);
-        }
-        [[nodiscard]] core::error_t
-        commit_all_deletes_sync(components::catalog::oid_t table_oid, uint64_t txn_id, uint64_t commit_id) {
-            return manager_.commit_all_deletes_sync(*this, table_oid, txn_id, commit_id);
-        }
-        [[nodiscard]] core::result_wrapper_t<components::storage::appended_range_t>
-        update_sync(components::catalog::oid_t table_oid,
-                    const std::pmr::vector<int64_t>& row_ids,
-                    const std::pmr::vector<components::catalog::oid_t>& attoids,
-                    components::vector::data_chunk_t& new_data,
-                    components::table::transaction_data txn) {
-            return manager_.update_sync(*this, table_oid, row_ids, attoids, new_data, txn);
-        }
-        [[nodiscard]] core::error_t direct_add_column_sync(components::catalog::oid_t table_oid,
-                                                           const std::pmr::vector<components::catalog::oid_t>& attoids,
-                                                           const components::vector::data_chunk_t& schema_chunk,
-                                                           uint64_t first_position) {
-            return manager_.direct_add_column_sync(*this, table_oid, attoids, schema_chunk, first_position);
         }
         void register_dropped_storage_sync(components::catalog::oid_t oid,
                                            uint64_t dropped_at_commit_id,
@@ -942,6 +946,11 @@ namespace services::disk {
                                                           bool is_computed) noexcept {
             return agent_.create_local(oid, std::move(columns), otbx_path, is_computed);
         }
+        // How the files create() makes from here on sync; deferred ones owe make_durable().
+        void set_create_sync_mode(components::table::storage::sync_mode_t mode) noexcept {
+            agent_.create_sync_mode_ = mode;
+        }
+        [[nodiscard]] core::error_t make_durable() { return agent_.make_durable_local(); }
         // The user-table load runs before replay knows of the drop, so a loaded entry is closed here.
         void
         register_dropped(components::catalog::oid_t oid, uint64_t dropped_at_commit_id, std::filesystem::path path) {

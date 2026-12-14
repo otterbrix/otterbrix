@@ -35,7 +35,9 @@ namespace services::wal {
     // apart once): a record is committed only when a COMMIT marker for the same txn sits at a
     // STRICTLY GREATER wal id. That is sound only because no txn id the journal still holds is issued
     // again: startup seeds the id counter past every journaled record (wal_reader_t's txn_id_high_water_out).
-    [[nodiscard]] inline std::vector<record_t> filter_committed_records(std::vector<record_t>&& records) {
+    // record_type is record_t or record_header_t.
+    template<typename record_type>
+    [[nodiscard]] std::vector<record_type> filter_committed_records(std::vector<record_type>&& records) {
         struct commit_marker_t {
             id_t wal_id;
             std::uint64_t commit_id;
@@ -54,7 +56,7 @@ namespace services::wal {
                 rollbacks_by_txn[r.transaction_id].push_back(rollback_to_marker_t{r.id, r.sub_id});
             }
         }
-        const auto rolled_back = [&rollbacks_by_txn](const record_t& r, id_t commit_wal_id) {
+        const auto rolled_back = [&rollbacks_by_txn](const record_type& r, id_t commit_wal_id) {
             const auto it = rollbacks_by_txn.find(r.transaction_id);
             if (it == rollbacks_by_txn.end()) {
                 return false;
@@ -71,7 +73,7 @@ namespace services::wal {
                       [](const commit_marker_t& lhs, const commit_marker_t& rhs) { return lhs.wal_id < rhs.wal_id; });
         }
 
-        std::vector<record_t> result;
+        std::vector<record_type> result;
         result.reserve(records.size());
         for (auto& r : records) {
             if (!r.is_valid() || r.is_rollback_to_marker()) {
@@ -103,10 +105,13 @@ namespace services::wal {
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
 
+        /// \p end is where the startup scan found this database's journal ends; a database with no segment at
+        /// startup starts from an empty one.
         wal_worker_t(std::pmr::memory_resource* resource,
                      log_t& log,
                      configuration::config_wal config,
-                     components::catalog::oid_t database_oid);
+                     components::catalog::oid_t database_oid,
+                     const journal_end_t& end);
 
         ~wal_worker_t();
 
@@ -203,8 +208,8 @@ namespace services::wal {
                                                             &wal_worker_t::write_physical_add_column>;
 
     private:
-        /// Refuses when a segment can't be opened -- skipping one breaks the CRC chain and page_lsn ordering.
-        [[nodiscard]] core::error_t recover_from_disk();
+        /// Continues the journal from \p end without reading it; refuses with the error the scan latched for it.
+        [[nodiscard]] core::error_t resume_from(const journal_end_t& end);
 
         /// Build a segment file path for the given segment index.
         std::filesystem::path segment_path(uint32_t seg_index) const;
@@ -233,7 +238,7 @@ namespace services::wal {
 
         std::unique_ptr<wal_page_writer_t> writer_;
 
-        /// Set when the journal cannot be trusted: recover_from_disk() failed, no segment opens, or a refused COMMIT
+        /// Set when the journal cannot be trusted: the startup scan could not read it in full, no segment opens, or a refused COMMIT
         /// marker could not be taken out. While set, every write and truncate REFUSES.
         core::error_t recovery_error_;
 

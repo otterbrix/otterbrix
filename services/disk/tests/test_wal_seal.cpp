@@ -186,7 +186,7 @@ TEST_CASE("services::disk::wal_seal::floor_pinned_by_deferred_table") {
         fresh_disk fd2(dir);
         REQUIRE_FALSE(fd2.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fd2.boot.restore_oid_generator_sync().contains_error());
-        REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync().contains_error());
+        REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync(read_ok(fd2.boot.read_pg_class_sync())).contains_error());
 
         const auto durable_rows =
             disk_test_helpers::read_ok(fd2.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));

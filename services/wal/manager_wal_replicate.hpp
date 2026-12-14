@@ -65,13 +65,16 @@ namespace services::wal {
         };
 
         // disk/index feed auto-checkpoint; the dispatcher's mailbox arrives later via set_manager_dispatcher_sync.
+        // journal_ends: where the startup scan (wal_reader_t::scan_committed_records) found each database's journal
+        // ends; the manager reads no segment itself.
         manager_wal_replicate_t(std::pmr::memory_resource* resource,
                                 actor_zeta::scheduler_raw scheduler,
                                 configuration::config_wal config,
                                 log_t& log,
                                 actor_zeta::address_t disk_address,
                                 actor_zeta::address_t index_address,
-                                configuration::pump_intervals_t pump);
+                                configuration::pump_intervals_t pump,
+                                const journal_ends_t& journal_ends);
         ~manager_wal_replicate_t();
         // Joins the loop thread and keeps its suspended coroutines: a neighbour's loop must not
         // resume against them while they are torn down. Idempotent; the destructor calls it too.
@@ -111,6 +114,9 @@ namespace services::wal {
         unique_future<void> run_auto_checkpoint(session_id_t session);
 
         unique_future<void> stop_auto_checkpoint(session_id_t session);
+        // wal_contract: while held, no round starts.
+        unique_future<void> hold_auto_checkpoint(session_id_t session);
+        unique_future<void> release_auto_checkpoint(session_id_t session);
 
         unique_future<core::result_wrapper_t<wal::id_t>>
         write_physical_insert(session_id_t session,
@@ -178,7 +184,9 @@ namespace services::wal {
                                                        &manager_wal_replicate_t::write_physical_delete,
                                                        &manager_wal_replicate_t::write_physical_update,
                                                        &manager_wal_replicate_t::write_physical_grow,
-                                                       &manager_wal_replicate_t::write_physical_add_column>;
+                                                       &manager_wal_replicate_t::write_physical_add_column,
+                                                       &manager_wal_replicate_t::hold_auto_checkpoint,
+                                                       &manager_wal_replicate_t::release_auto_checkpoint>;
 
         wal::id_t next_wal_id();
 
@@ -205,6 +213,7 @@ namespace services::wal {
         void set_manager_dispatcher_sync(actor_zeta::address_t address);
 
         wal_worker_t* get_or_create_worker(components::catalog::oid_t database_oid);
+        wal_worker_t* spawn_worker(const journal_end_t& end);
 #ifdef DEV_MODE
         unique_future<void> dev_park_round_(session_id_t session, auto_checkpoint_point_t point);
 #endif
@@ -229,6 +238,7 @@ namespace services::wal {
         // Single-actor state on loop_thread_ only, no atomic; prevents a commit burst from stacking checkpoints.
         bool auto_checkpoint_in_flight_{false};
         bool auto_checkpoint_stopped_{false};
+        bool auto_checkpoint_held_{false};
         // Only engine shutdown stops the auto-checkpoint, once, so one waiter at most.
         std::optional<actor_zeta::promise<void>> round_end_waiter_;
 

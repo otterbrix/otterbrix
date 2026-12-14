@@ -1131,6 +1131,20 @@ namespace {
         return records;
     }
 
+    // Each header carries its byte offset in the buffer as its one location.
+    std::vector<record_header_t> decode_all_headers(const buffer_t& buffer, std::pmr::memory_resource* resource) {
+        std::vector<record_header_t> headers;
+        size_t offset = 0;
+        while (offset < buffer.size()) {
+            auto header = decode_record_header(buffer.data() + offset, buffer.size() - offset, resource);
+            REQUIRE(header.is_valid());
+            header.locations.push_back(record_location_t{0, 0, static_cast<uint32_t>(offset), header.size});
+            offset += header.size;
+            headers.push_back(std::move(header));
+        }
+        return headers;
+    }
+
     // Rows 0..2347 over three chunks, the last one short.
     std::pmr::vector<data_chunk_t> operation_chunks(std::pmr::memory_resource* resource) {
         std::pmr::vector<data_chunk_t> chunks(resource);
@@ -1227,6 +1241,61 @@ TEST_CASE("wal_binary::operation_parts") {
         CHECK(combined.dropped_groups == 1);
         REQUIRE(combined.records.size() == 1);
         CHECK(combined.records[0].is_commit_marker());
+    }
+
+    SECTION("the headers of the parts") {
+        auto headers = decode_all_headers(buffer, &resource);
+        REQUIRE(headers.size() == 4);
+        for (size_t index = 0; index < headers.size(); ++index) {
+            CHECK(headers[index].id == records[index].id);
+            CHECK(headers[index].transaction_id == records[index].transaction_id);
+            CHECK(headers[index].record_type == records[index].record_type);
+            CHECK(headers[index].table_oid == records[index].table_oid);
+            CHECK(headers[index].part_index == records[index].part_index);
+            CHECK(headers[index].part_count == records[index].part_count);
+            CHECK(headers[index].physical_row_count == records[index].physical_row_count);
+            CHECK(headers[index].crc32 == records[index].crc32);
+        }
+        CHECK(headers[3].commit_id == 77);
+        std::vector<uint32_t> offsets;
+        for (size_t part = 0; part < 3; ++part) {
+            offsets.push_back(headers[part].locations.front().offset);
+        }
+
+        auto check_joined_header = [&](combined_headers_t combined) {
+            CHECK(combined.dropped_groups == 0);
+            REQUIRE(combined.records.size() == 2);
+            const auto& joined = combined.records[0];
+            CHECK(joined.record_type == wal_record_type::PHYSICAL_INSERT);
+            CHECK(joined.id == 9);
+            CHECK(joined.physical_row_count == rows);
+            REQUIRE(joined.locations.size() == 3);
+            for (size_t part = 0; part < 3; ++part) {
+                CHECK(joined.locations[part].offset == offsets[part]);
+            }
+            CHECK(combined.records[1].is_commit_marker());
+        };
+
+        SECTION("in order") { check_joined_header(combine_header_parts(std::move(headers))); }
+
+        SECTION("in reverse order") {
+            std::swap(headers[0], headers[2]);
+            check_joined_header(combine_header_parts(std::move(headers)));
+        }
+
+        SECTION("missing the middle part") {
+            headers.erase(headers.begin() + 1);
+            auto combined = combine_header_parts(std::move(headers));
+            CHECK(combined.dropped_groups == 1);
+            REQUIRE(combined.records.size() == 1);
+            CHECK(combined.records[0].is_commit_marker());
+        }
+    }
+
+    SECTION("a corrupted commit marker header") {
+        buffer[buffer.size() - 5] ^= 1;
+        auto header = decode_record_header(buffer.data() + buffer.size() - 37, 37, &resource);
+        CHECK_FALSE(header.is_valid());
     }
 
     SECTION("the parts of an update") {

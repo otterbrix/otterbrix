@@ -29,6 +29,7 @@
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
 #include <services/wal/manager_wal_replicate.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 // Pins that a registration answers a typed error; that an unregistration nothing matches keeps the catalog; and that
 // txn_accumulate_msg on a session with no active transaction is a refusal, not a silent drop.
@@ -131,13 +132,15 @@ struct admin_fixture : actor_zeta::actor::actor_mixin<admin_fixture> {
                                                           log_,
                                                           configuration::pump_intervals_t{}))
         , wal_config_(disk_path)
-        , manager_wal_(actor_zeta::spawn<manager_wal_replicate_t>(resource,
-                                                                  scheduler_,
-                                                                  wal_config_,
-                                                                  log_,
-                                                                  manager_disk_->address(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{}))
+        , manager_wal_(
+              actor_zeta::spawn<manager_wal_replicate_t>(resource,
+                                                         scheduler_,
+                                                         wal_config_,
+                                                         log_,
+                                                         manager_disk_->address(),
+                                                         components::pipeline::no_mailbox(),
+                                                         configuration::pump_intervals_t{},
+                                                         wal_test::journal_ends_on_disk(resource, wal_config_, log_)))
         // No index manager in this fixture — its absence is named, not defaulted away.
         , manager_dispatcher_(actor_zeta::spawn<manager_dispatcher_t>(resource,
                                                                       scheduler_,

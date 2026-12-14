@@ -90,6 +90,14 @@ namespace core::b_plus_tree {
 
     [[nodiscard]] std::string_view to_string(load_failure_t failure) noexcept;
 
+    enum class update_result_t : uint8_t
+    {
+        updated,
+        absent,      // no record with these bytes, or a block of the key would not load (see the failure channel)
+        no_room,     // the record is there, but its block cannot hold the new bytes
+        key_changed, // the new bytes have another key; storing them would break the order
+    };
+
 #ifdef DEV_MODE
     void dev_set_max_segments(size_t limit) noexcept;
     [[nodiscard]] size_t max_segments_limit() noexcept;
@@ -173,6 +181,7 @@ namespace core::b_plus_tree {
                 load_block();
                 return block_;
             }
+            [[nodiscard]] size_t unloaded_bytes() const;
             inline const block_t& operator*() {
                 load_block();
                 return *block_;
@@ -258,6 +267,7 @@ namespace core::b_plus_tree {
                 load_block();
                 return block_;
             }
+            [[nodiscard]] size_t unloaded_bytes() const;
             inline const block_t& operator*() {
                 load_block();
                 return *block_;
@@ -355,6 +365,11 @@ namespace core::b_plus_tree {
         bool remove(item_data item);
         bool remove(const index_t& index, item_data item);
         bool remove_index(const index_t& index);
+        // In place, within the record's block; no allocation beyond loading the key's blocks.
+        [[nodiscard]] update_result_t update(const index_t& index, item_data old_item, item_data new_item);
+        // Moves the record to wherever new_item fits: appends new_item, then removes old_item.
+        // False changes nothing. Neither item may point into this tree: the append can move blocks.
+        [[nodiscard]] bool relocate(const index_t& index, item_data old_item, item_data new_item);
         [[nodiscard]] std::unique_ptr<segment_tree_t> split(std::unique_ptr<filesystem::file_handle_t> file);
         [[nodiscard]] std::unique_ptr<segment_tree_t> split(filesystem::path_t new_file_path);
         // requires other->count() > this->count()
@@ -402,6 +417,8 @@ namespace core::b_plus_tree {
         [[nodiscard]] bool view_keyed() const noexcept { return view_keyed_.load(std::memory_order_relaxed); }
         // What loading every block not in memory would allocate; caller holds the leaf.
         [[nodiscard]] size_t unloaded_bytes() const;
+        // The same, for the blocks a point read of `index` touches
+        [[nodiscard]] size_t unloaded_bytes(const index_t& index) const;
         // Every block a point read of `index` touches is in memory and readable: that read writes nothing.
         [[nodiscard]] bool resident(const index_t& index) const;
         // Writes and unloads every resident block; returns the bytes given back to the budget.
@@ -432,7 +449,12 @@ namespace core::b_plus_tree {
         [[nodiscard]] bool try_load_(block_metadata* metadata);
         // Every public entry point starts one, so a block it loaded stays until it returns.
         void begin_operation_() noexcept { operation_++; }
+        // Bodies of append/remove, run inside an operation the caller began.
+        bool append_(const index_t& index, item_data item);
+        bool remove_(const index_t& index, item_data item);
         [[nodiscard]] bool range_resident_(metadata_range range) const noexcept;
+        // Bytes loading the block would allocate; 0 when resident
+        [[nodiscard]] size_t unloaded_bytes_at_(const block_metadata* metadata) const noexcept;
         // True = the read has to load and has started an operation; false = it only reads, so holders share the leaf.
         [[nodiscard]] bool begin_read_(metadata_range range) noexcept;
         // A caller taking items OUT of a block must ask BEFORE doing that, or a refusal destroys items already out.

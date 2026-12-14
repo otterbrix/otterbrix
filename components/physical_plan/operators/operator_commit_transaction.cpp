@@ -145,6 +145,12 @@ namespace components::operators {
         for (const auto& created : created_indexes) {
             index_commit_oid_set.insert(created.table_oid);
         }
+        std::pmr::vector<components::catalog::oid_t> index_publish_oids{resource_};
+        {
+            std::pmr::set<components::catalog::oid_t> publish_set{index_commit_oid_set, resource_};
+            publish_set.insert(base_delete_tables.begin(), base_delete_tables.end());
+            index_publish_oids.assign(publish_set.begin(), publish_set.end());
+        }
         if (ctx->index_address != actor_zeta::address_t::empty_address() && txn_data.transaction_id != 0 &&
             commit_id_ > 0 && !index_commit_oid_set.empty()) {
             std::pmr::vector<components::catalog::oid_t> index_commit_oids{index_commit_oid_set.begin(),
@@ -300,6 +306,25 @@ namespace components::operators {
                       "operator_commit_transaction: commit_deletes reported an error for txn {} commit_id {} — "
                       "the contract says it cannot ({}); the commit marker is already durable, so the publish "
                       "below proceeds and the deferred index erase is the thing that was lost",
+                      txn_data.transaction_id,
+                      commit_id_,
+                      result.what);
+            }
+        }
+
+        // Stamps the ordered indexes' entries in memory; a refused flush leaves the stamps for the next flush.
+        if (ctx->index_address != actor_zeta::address_t::empty_address() && txn_data.transaction_id != 0 &&
+            commit_id_ > 0 && !index_publish_oids.empty()) {
+            auto [_pc, pcf] = actor_zeta::otterbrix::send(
+                ctx->index_address,
+                &services::index::manager_index_t::publish_commit,
+                components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                std::move(index_publish_oids),
+                commit_id_);
+            if (core::error_t result = co_await std::move(pcf); result.contains_error()) {
+                error(log_,
+                      "operator_commit_transaction: publish_commit reported an error for txn {} commit_id {} ({}); "
+                      "the commit marker is already durable, so the publish below proceeds",
                       txn_data.transaction_id,
                       commit_id_,
                       result.what);

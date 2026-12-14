@@ -28,6 +28,7 @@
 #include "wal_test_attoids.hpp"
 #include <components/log/test/test_log.hpp>
 #include <core/tests/wait_ready.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 // Txn ids are reused across restarts while wal ids keep growing, so a COMMIT marker from a prior
 // process could vouch for records written under a recycled id. Fixed rule: a record at wal id r
@@ -69,13 +70,15 @@ namespace {
                 configuration::config_wal c(path);
                 return c;
             }())
-            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                                  scheduler_.get(),
-                                                                  config_,
-                                                                  log_,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{})) {
+            , manager_(actor_zeta::spawn<manager_wal_replicate_t>(
+                  &resource_,
+                  scheduler_.get(),
+                  config_,
+                  log_,
+                  components::pipeline::no_mailbox(),
+                  components::pipeline::no_mailbox(),
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource_, config_, log_))) {
             scheduler_->start();
         }
 

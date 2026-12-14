@@ -180,8 +180,8 @@ TEST_CASE("integration::cpp::index_stale_after_compact::a_crash_after_a_compacti
 
 // Same defect via manager_wal_replicate_t::run_auto_checkpoint: it mirrored the statement's
 // compact steps but not its index rebuild, so an automatic round renumbers indexed tables while
-// their indexes keep pre-compact ids. No crash needed. table_checkpoints() guards against a
-// vacuous pass if no automatic round ran.
+// their indexes keep pre-compact ids. No crash needed. table_compactions() guards against a
+// vacuous pass if no automatic round compacted (a round skips a table with versions above its watermark).
 TEST_CASE("integration::cpp::index_stale_after_compact::the_wal_auto_checkpoint_rebuilds_what_it_renumbers") {
     auto config = test_create_config(integration_fixture_path("test_index_stale_after_compact/auto"));
     test_clear_directory(config);
@@ -199,6 +199,7 @@ TEST_CASE("integration::cpp::index_stale_after_compact::the_wal_auto_checkpoint_
     REQUIRE(exec("CREATE SCHEMA adb;")->is_success());
     REQUIRE(exec("CREATE TABLE adb.t (id bigint, k bigint);")->is_success());
     REQUIRE(exec("CREATE INDEX k_idx ON adb.t (k);")->is_success());
+    REQUIRE(exec("CREATE TABLE adb.filler (id bigint);")->is_success());
     for (int64_t start = 1; start <= kRows; start += 500) {
         std::string sql = "INSERT INTO adb.t (id, k) VALUES ";
         for (int64_t i = start; i < start + 500 && i <= kRows; ++i) {
@@ -225,36 +226,35 @@ TEST_CASE("integration::cpp::index_stale_after_compact::the_wal_auto_checkpoint_
         CHECK(cell4.value() == kSurvivorId);
     }
 
-    services::disk::reset_table_checkpoints();
+    services::disk::reset_table_compactions();
     services::index::reset_index_repopulations();
 
-    // Deletes from the FRONT each round (not the tail) -- only that gives the next compaction
-    // ids to shift, so an automatic round can be observed.
-    int64_t next = 100000;
-    int64_t doomed = 1;
-    for (int round = 0; round < 200 && services::disk::table_checkpoints() == 0; ++round) {
-        std::string sql = "INSERT INTO adb.t (id, k) VALUES ";
+    // Deleting from the FRONT (not the tail) gives the next compaction ids to shift.
+    REQUIRE(exec("DELETE FROM adb.t WHERE id <= 100;")->is_success());
+
+    // A round runs while the statement that tripped it is in flight, so it never compacts the table that statement
+    // writes. Another table trips it: adb.t then has no version above the watermark, and every round compacts it.
+    int64_t next = 1;
+    for (int round = 0; round < 200 && services::disk::table_compactions() == 0; ++round) {
+        std::string sql = "INSERT INTO adb.filler (id) VALUES ";
         for (int i = 0; i < 50; ++i) {
             if (i != 0) {
                 sql += ", ";
             }
-            sql += "(" + std::to_string(next) + ", " + std::to_string(next) + ")";
+            sql += "(" + std::to_string(next) + ")";
             ++next;
         }
         sql += ";";
         REQUIRE(exec(sql)->is_success());
-        REQUIRE(exec("DELETE FROM adb.t WHERE id = " + std::to_string(doomed) + ";")->is_success());
-        ++doomed;
     }
-    // MEASURED: index_repopulations() lands 41-69 ms after table_checkpoints() becomes non-zero.
     const bool round_rebuilt = test_helpers::wait_until(
-        [] { return services::disk::table_checkpoints() != 0 && services::index::index_repopulations() != 0; });
-    INFO("the automatic round: table_checkpoints=" << services::disk::table_checkpoints()
+        [] { return services::disk::table_compactions() != 0 && services::index::index_repopulations() != 0; });
+    INFO("the automatic round: table_compactions=" << services::disk::table_compactions()
                                                    << " index_repopulations=" << services::index::index_repopulations()
                                                    << (round_rebuilt ? "" : " when the wait ran out"));
 
-    INFO("NOT VACUOUS: without an automatic checkpoint round this case tests nothing");
-    REQUIRE(services::disk::table_checkpoints() > 0);
+    INFO("NOT VACUOUS: without an automatic compacting round this case tests nothing");
+    REQUIRE(services::disk::table_compactions() > 0);
 
     INFO("the automatic round must have rebuilt what it renumbered");
     CHECK(services::index::index_repopulations() > 0);

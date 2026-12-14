@@ -47,6 +47,25 @@ namespace services::wal {
                       const std::filesystem::path& database_dir,
                       std::string_view prefix);
 
+    // Where one database's journal ends, found by the startup scan and handed to its WAL worker, which continues
+    // the journal from here without reading it again.
+    struct journal_end_t {
+        components::catalog::oid_t database_oid{components::catalog::INVALID_OID};
+        // Over every page whose checksum verifies, past a break too: an id the files still hold is never reissued.
+        id_t max_wal_id{0};
+        // The last record read and its CRC, which the chain continues from; a break hides what lies behind it.
+        id_t last_readable_id{0};
+        crc32_t last_crc{0};
+        // From the file names, not the scan, which stops at a break.
+        uint32_t max_segment_index{0};
+        // The segment writing would resume in has a broken chain: writing continues in a new one.
+        bool resume_segment_broken{false};
+        // The journal past a replay break could not be read in full: the worker refuses every write.
+        core::error_t recovery_error{core::error_t::no_error()};
+    };
+
+    using journal_ends_t = std::pmr::vector<journal_end_t>;
+
     inline void next_id(atomic_id_t& id, id_t stride = 1) { id += stride; }
 
     inline void next_id(id_t& id, id_t stride = 1) { id += stride; }

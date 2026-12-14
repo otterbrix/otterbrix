@@ -5,6 +5,7 @@
 
 #include <absl/crc/crc32c.h>
 
+#include <cstring>
 #include <string>
 #include <system_error>
 
@@ -119,6 +120,58 @@ namespace services::disk {
         std::uint32_t record[2] = {static_cast<unsigned>(bound), 0};
         record[1] = oid_sidecar_crc(&record[0], sizeof(record[0]));
         return replace_file_durably(resource, oid_reservation_path(db_path), record, sizeof(record), "oid reservation");
+    }
+
+    std::filesystem::path txn_id_reservation_path(const std::filesystem::path& db_path) {
+        return db_path / "txn_id_reservation";
+    }
+
+    core::result_wrapper_t<uint64_t> read_txn_id_reservation(std::pmr::memory_resource* resource,
+                                                             const std::filesystem::path& db_path) {
+        OTB_ZONE_N("disk::read_txn_id_reservation");
+        core::filesystem::local_file_system_t fs;
+        const auto path = txn_id_reservation_path(db_path);
+        if (!core::filesystem::file_exists(fs, path)) {
+            return uint64_t{0};
+        }
+        auto file = core::filesystem::open_file(fs, path, core::filesystem::file_flags::READ);
+        if (file == nullptr) {
+            std::pmr::string what{"transaction id reservation ", resource};
+            what += path.string();
+            what += ": exists but could not be opened";
+            return core::error_t{core::error_code_t::io_error, std::move(what)};
+        }
+        // bound, crc32c(bound)
+        char record[sizeof(uint64_t) + sizeof(uint32_t)] = {};
+        uint64_t bound = 0;
+        uint32_t crc = 0;
+        if (file->file_size() == sizeof(record) &&
+            core::filesystem::read(fs, *file, record, sizeof(record)) == static_cast<int64_t>(sizeof(record))) {
+            std::memcpy(&bound, record, sizeof(bound));
+            std::memcpy(&crc, record + sizeof(bound), sizeof(crc));
+        }
+        if (bound == 0 || crc != oid_sidecar_crc(&bound, sizeof(bound))) {
+            std::pmr::string what{"transaction id reservation ", resource};
+            what += path.string();
+            what += ": holds no bound, so the ids handed out before the restart are unknown";
+            return core::error_t{core::error_code_t::data_corruption, std::move(what)};
+        }
+        return bound;
+    }
+
+    core::error_t persist_txn_id_reservation(std::pmr::memory_resource* resource,
+                                             const std::filesystem::path& db_path,
+                                             uint64_t bound) {
+        OTB_ZONE_N("disk::persist_txn_id_reservation");
+        char record[sizeof(uint64_t) + sizeof(uint32_t)] = {};
+        const uint32_t crc = oid_sidecar_crc(&bound, sizeof(bound));
+        std::memcpy(record, &bound, sizeof(bound));
+        std::memcpy(record + sizeof(bound), &crc, sizeof(crc));
+        return replace_file_durably(resource,
+                                    txn_id_reservation_path(db_path),
+                                    record,
+                                    sizeof(record),
+                                    "transaction id reservation");
     }
 
 } // namespace services::disk

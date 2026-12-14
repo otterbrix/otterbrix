@@ -2292,8 +2292,7 @@ namespace services::dispatcher {
                                 const auto star_element = scalar_expr->key().source_element();
                                 std::pmr::vector<size_t> matched(resource);
                                 for (size_t i = 0; i < incoming_schema.size(); i++) {
-                                    if (!window_output_name.empty() &&
-                                        incoming_schema[i].type.has_alias() &&
+                                    if (!window_output_name.empty() && incoming_schema[i].type.has_alias() &&
                                         incoming_schema[i].type.alias() == window_output_name) {
                                         continue;
                                     }
@@ -2340,11 +2339,8 @@ namespace services::dispatcher {
                                                 std::pmr::string(incoming_schema[i].type.alias(), resource));
                                         }
                                         key.set_path(column_path{{i}, resource});
-                                        exprs.insert(exprs.begin() +
-                                                         static_cast<std::ptrdiff_t>(expr_index + inserted),
-                                                     make_scalar_expression(resource,
-                                                                            scalar_type::get_field,
-                                                                            key));
+                                        exprs.insert(exprs.begin() + static_cast<std::ptrdiff_t>(expr_index + inserted),
+                                                     make_scalar_expression(resource, scalar_type::get_field, key));
                                         ++inserted;
                                     }
                                     expr_index += inserted;
@@ -4047,7 +4043,8 @@ namespace services::dispatcher {
                     return core::error_t(core::error_code_t::internal_error,
                                          std::pmr::string{"a window needs exactly one input", resource});
                 }
-                auto child = validate_schema(context, window->children().front().get(), parameters, cte_schemas, literals);
+                auto child =
+                    validate_schema(context, window->children().front().get(), parameters, cte_schemas, literals);
                 if (child.has_error()) {
                     return child;
                 }
@@ -4076,7 +4073,8 @@ namespace services::dispatcher {
                     if (scalar->params().size() != 1 || !is_key(scalar->params().front())) {
                         return core::error_t(
                             core::error_code_t::unimplemented_yet,
-                            std::pmr::string{"computed PARTITION BY keys are not supported yet: use a column", resource});
+                            std::pmr::string{"computed PARTITION BY keys are not supported yet: use a column",
+                                             resource});
                     }
                     auto& key = as_key(scalar->params().front());
                     if (auto paths = validation::find_types(context.resource, key, input_schema, context.column_uses);
@@ -4086,8 +4084,9 @@ namespace services::dispatcher {
                 }
                 for (auto& expression : window->order_by()) {
                     if (!expression || expression->group() != expression_group::sort) {
-                        return core::error_t(core::error_code_t::internal_error,
-                                             std::pmr::string{"a window ORDER BY key is not a sort expression", resource});
+                        return core::error_t(
+                            core::error_code_t::internal_error,
+                            std::pmr::string{"a window ORDER BY key is not a sort expression", resource});
                     }
                     auto* sort = static_cast<sort_expression_t*>(expression.get());
                     auto& operand = sort->operand();
@@ -4103,8 +4102,7 @@ namespace services::dispatcher {
                     }
                 }
                 result.assign(input_schema.begin(), input_schema.end());
-                components::types::complex_logical_type number_type{
-                    components::types::logical_type::BIGINT};
+                components::types::complex_logical_type number_type{components::types::logical_type::BIGINT};
                 number_type.set_alias(window->result_alias());
                 result.emplace_back(type_from_t{window->result_alias(), std::move(number_type)});
                 break;

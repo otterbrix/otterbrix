@@ -21,6 +21,9 @@
 // zones / frames / plots / messages
 #define OTB_ZONE() ZoneScoped
 #define OTB_ZONE_N(name) ZoneScopedN(name)
+// Annotate the innermost zone of this scope: a number (an oid, a size) or a short text.
+#define OTB_ZONE_VALUE(val) ZoneValue(static_cast<uint64_t>(val))
+#define OTB_ZONE_TEXT(text, size) ZoneText(text, size)
 #define OTB_FRAME() FrameMark
 #define OTB_FRAME_N(name) FrameMarkNamed(name)
 #define OTB_PLOT(name, val) TracyPlot(name, static_cast<double>(val))
@@ -38,6 +41,8 @@
 #else
 #define OTB_ZONE()
 #define OTB_ZONE_N(name)
+#define OTB_ZONE_VALUE(val) static_cast<void>(val)
+#define OTB_ZONE_TEXT(text, size) static_cast<void>(text), static_cast<void>(size)
 #define OTB_FRAME()
 #define OTB_FRAME_N(name)
 #define OTB_PLOT(name, val) static_cast<void>(val)

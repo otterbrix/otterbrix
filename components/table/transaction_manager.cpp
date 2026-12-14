@@ -11,7 +11,8 @@ namespace components::table {
         : resource_(resource)
         , active_(resource)
         , active_start_times_(resource)
-        , in_flight_commits_(resource) {}
+        , in_flight_commits_(resource)
+        , recovering_(resource) {}
 
     transaction_t& transaction_manager_t::begin_transaction(session::session_id_t session, transaction_scope_t scope) {
         OTB_ZONE_N("transaction_manager::begin_transaction");
@@ -210,6 +211,51 @@ namespace components::table {
             }
         }
         return watermark;
+    }
+
+    void transaction_manager_t::begin_recovery(catalog::oid_t table_oid) {
+        std::lock_guard guard(lock_);
+        recovering_.insert(table_oid);
+    }
+
+    void transaction_manager_t::end_recovery(catalog::oid_t table_oid) {
+        std::lock_guard guard(lock_);
+        recovering_.erase(table_oid);
+    }
+
+    void transaction_manager_t::refuse_after_recovery(core::error_t refusal) {
+        std::lock_guard guard(lock_);
+        if (!recovery_refusal_.contains_error()) {
+            recovery_refusal_ = std::move(refusal);
+        }
+    }
+
+    bool transaction_manager_t::recovery_pending() const {
+        std::lock_guard guard(lock_);
+        return !recovering_.empty() || recovery_refusal_.contains_error();
+    }
+
+    bool transaction_manager_t::recovering(const std::pmr::vector<catalog::oid_t>& table_oids) const {
+        std::lock_guard guard(lock_);
+        for (const auto table_oid : table_oids) {
+            if (recovering_.contains(table_oid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool transaction_manager_t::any_recovering() const {
+        std::lock_guard guard(lock_);
+        return !recovering_.empty();
+    }
+
+    core::error_t transaction_manager_t::recovery_refusal(std::pmr::memory_resource* resource) const {
+        std::lock_guard guard(lock_);
+        if (!recovery_refusal_.contains_error()) {
+            return core::error_t::no_error();
+        }
+        return core::error_on(resource, recovery_refusal_);
     }
 
 } // namespace components::table

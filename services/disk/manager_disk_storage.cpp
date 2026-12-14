@@ -171,28 +171,28 @@ namespace services::disk {
         return core::error_t::no_error();
     }
 
-    core::result_wrapper_t<uint64_t> manager_disk_t::append_sync(const bootstrap_t& boot,
-                                                                 catalog::oid_t table_oid,
-                                                                 const std::pmr::vector<catalog::oid_t>& attoids,
-                                                                 components::vector::data_chunk_t& data,
-                                                                 components::table::transaction_data txn) {
-        OTB_ZONE_N("manager_disk::append_sync");
-        // The borrowed entry is safe here: bootstrap and replay are single-threaded.
-        auto* entry = boot_entry(boot, table_oid);
+    core::result_wrapper_t<uint64_t> apply_journalled_append(std::pmr::memory_resource* resource,
+                                                             collection_storage_entry_t* entry,
+                                                             catalog::oid_t table_oid,
+                                                             const std::pmr::vector<catalog::oid_t>& attoids,
+                                                             components::vector::data_chunk_t& data,
+                                                             components::table::transaction_data txn) {
+        OTB_ZONE_N("disk::apply_journalled_append");
         // Empty chunk is the legit no-op; missing storage is a refusal, not 0 -- 0 means "first row".
         if (data.size() == 0) {
             return uint64_t{0};
         }
         if (entry == nullptr || entry->storage == nullptr) {
-            return core::error_t(core::error_code_t::io_error,
-                                 std::pmr::string{"append_sync: the owning agent holds no storage for oid " +
-                                                      std::to_string(static_cast<unsigned>(table_oid)) +
-                                                      "; the replayed rows have nowhere to land",
-                                                  resource()});
+            return core::error_t(
+                core::error_code_t::io_error,
+                std::pmr::string{"apply_journalled_append: the owning agent holds no storage for oid " +
+                                     std::to_string(static_cast<unsigned>(table_oid)) +
+                                     "; the replayed rows have nowhere to land",
+                                 resource});
         }
 
         auto* s = entry->storage.get();
-        auto local = rebuild_chunk(resource(), data);
+        auto local = rebuild_chunk(resource, data);
 
         if (!s->has_schema() && local.column_count() > 0) {
             s->adopt_schema(local.types());
@@ -209,83 +209,9 @@ namespace services::disk {
 
         auto append_r = s->append(local, txn);
         if (append_r.has_error()) {
-            error(log_,
-                  "manager_disk_t::append_sync: append failed for oid={} : {}",
-                  static_cast<unsigned>(table_oid),
-                  append_r.error().what.c_str());
-            return core::error_on(resource(), append_r.error());
+            return core::error_on(resource, append_r.error());
         }
         return append_r.value();
-    }
-
-    core::error_t manager_disk_t::commit_append_sync(const bootstrap_t& boot,
-                                                     catalog::oid_t table_oid,
-                                                     uint64_t commit_id,
-                                                     int64_t row_start,
-                                                     uint64_t count) {
-        OTB_ZONE_N("manager_disk::commit_append_sync");
-        auto* agent_entry = boot_entry(boot, table_oid);
-        if (agent_entry == nullptr || agent_entry->storage == nullptr) {
-            std::pmr::string what{"commit_append_sync: the owning agent holds no storage for oid ", resource()};
-            what.append(std::to_string(static_cast<unsigned>(table_oid)).c_str());
-            what.append("; the appended rows keep their pending stamps");
-            return core::error_t{core::error_code_t::io_error, std::move(what)};
-        }
-        agent_entry->storage->commit_append(commit_id, row_start, count);
-        return core::error_t::no_error();
-    }
-
-    core::error_t manager_disk_t::delete_sync(const bootstrap_t& boot,
-                                              catalog::oid_t table_oid,
-                                              const std::pmr::vector<int64_t>& row_ids,
-                                              uint64_t count,
-                                              components::table::transaction_data txn) {
-        return apply_journalled_delete(resource(), boot_entry(boot, table_oid), table_oid, row_ids, count, txn);
-    }
-
-    core::error_t manager_disk_t::commit_all_deletes_sync(const bootstrap_t& boot,
-                                                          catalog::oid_t table_oid,
-                                                          uint64_t txn_id,
-                                                          uint64_t commit_id) {
-        OTB_ZONE_N("manager_disk::commit_all_deletes_sync");
-        auto* agent_entry = boot_entry(boot, table_oid);
-        if (agent_entry == nullptr || agent_entry->storage == nullptr) {
-            std::pmr::string what{"commit_all_deletes_sync: the owning agent holds no storage for oid ", resource()};
-            what.append(std::to_string(static_cast<unsigned>(table_oid)).c_str());
-            what.append("; the delete marks keep their pending stamps");
-            return core::error_t{core::error_code_t::io_error, std::move(what)};
-        }
-        agent_entry->storage->commit_all_deletes(txn_id, commit_id);
-        return core::error_t::no_error();
-    }
-
-    core::result_wrapper_t<components::storage::appended_range_t>
-    manager_disk_t::update_sync(const bootstrap_t& boot,
-                                catalog::oid_t table_oid,
-                                const std::pmr::vector<int64_t>& row_ids,
-                                const std::pmr::vector<catalog::oid_t>& attoids,
-                                components::vector::data_chunk_t& new_data,
-                                components::table::transaction_data txn) {
-        return apply_journalled_update(resource(),
-                                       boot_entry(boot, table_oid),
-                                       table_oid,
-                                       row_ids,
-                                       attoids,
-                                       new_data,
-                                       txn);
-    }
-
-    core::error_t manager_disk_t::direct_add_column_sync(const bootstrap_t& boot,
-                                                         catalog::oid_t table_oid,
-                                                         const std::pmr::vector<catalog::oid_t>& attoids,
-                                                         const components::vector::data_chunk_t& schema_chunk,
-                                                         uint64_t first_position) {
-        return apply_journalled_add_columns(resource(),
-                                            boot_entry(boot, table_oid),
-                                            table_oid,
-                                            attoids,
-                                            schema_chunk,
-                                            first_position);
     }
 
     // Every site routes through agents_[pool_idx_for_oid(oid)]; no manager-side storage_t* survives.
@@ -301,8 +227,7 @@ namespace services::disk {
               "manager_disk_t::create_storage_disk , session : {} , oid : {}",
               ctx.session.data(),
               static_cast<unsigned>(table_oid));
-        auto otbx_path = config_.path / std::to_string(static_cast<unsigned>(database_oid)) /
-                         std::to_string(static_cast<unsigned>(table_oid)) / "table.otbx";
+        auto otbx_path = table_otbx_path(config_.path, database_oid, table_oid);
         if (!agents_.empty()) {
             const std::size_t pool_idx = pool_idx_for_oid(table_oid, agents_.size());
             auto& agent = agents_[pool_idx];
@@ -397,6 +322,42 @@ namespace services::disk {
             co_return types.error();
         }
         co_return std::move(types.value());
+    }
+
+    manager_disk_t::unique_future<void> manager_disk_t::storage_recover_begin(session_id_t /*session*/,
+                                                                              table_recovery_facts_t facts) {
+        auto& agent = agents_[pool_idx_for_oid(facts.table_oid, agents_.size())];
+        auto [needs_sched, fut] =
+            actor_zeta::otterbrix::send(agent->address(), &agent_disk_t::recover_table_begin_inner, std::move(facts));
+        if (needs_sched) {
+            scheduler_disk_->enqueue(agent.get());
+        }
+        co_await std::move(fut);
+    }
+
+    manager_disk_t::unique_future<void> manager_disk_t::storage_recover_apply(session_id_t /*session*/,
+                                                                              catalog::oid_t table_oid,
+                                                                              std::pmr::vector<wal::record_t> records) {
+        auto& agent = agents_[pool_idx_for_oid(table_oid, agents_.size())];
+        auto [needs_sched, fut] = actor_zeta::otterbrix::send(agent->address(),
+                                                              &agent_disk_t::recover_table_apply_inner,
+                                                              table_oid,
+                                                              std::move(records));
+        if (needs_sched) {
+            scheduler_disk_->enqueue(agent.get());
+        }
+        co_await std::move(fut);
+    }
+
+    manager_disk_t::unique_future<void> manager_disk_t::storage_recover_finish(session_id_t /*session*/,
+                                                                               catalog::oid_t table_oid) {
+        auto& agent = agents_[pool_idx_for_oid(table_oid, agents_.size())];
+        auto [needs_sched, fut] =
+            actor_zeta::otterbrix::send(agent->address(), &agent_disk_t::recover_table_finish_inner, table_oid);
+        if (needs_sched) {
+            scheduler_disk_->enqueue(agent.get());
+        }
+        co_await std::move(fut);
     }
 
     manager_disk_t::unique_future<core::result_wrapper_t<uint64_t>>
@@ -803,7 +764,7 @@ namespace services::disk {
     }
 
     manager_disk_t::unique_future<void> manager_disk_t::storage_revert_deletes(execution_context_t ctx,
-                                                                               uint64_t from_sub_id,
+                                                                               components::table::revert_from_t from,
                                                                                std::vector<catalog::oid_t> tables) {
         // Un-stamps this txn's pending deletes back to NOT_DELETED_ID (revert_all_deletes), not a commit_id.
         const auto txn_id = ctx.txn.transaction_id;
@@ -829,7 +790,7 @@ namespace services::disk {
                 auto [needs_sched, fut] = actor_zeta::otterbrix::send(agent->address(),
                                                                       &agent_disk_t::storage_revert_deletes_inner,
                                                                       txn_id,
-                                                                      from_sub_id,
+                                                                      from,
                                                                       std::move(per_agent[i]));
                 if (needs_sched) {
                     scheduler_disk_->enqueue(agent.get());

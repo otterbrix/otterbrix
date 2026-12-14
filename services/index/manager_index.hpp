@@ -173,15 +173,29 @@ namespace services::index {
         unique_future<core::error_t> commit_inserts(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        // Does not touch a store: records the batch, sent once on_horizon_advanced allows it.
+        // The hashed family only, and it does not touch a store: records the batch, sent once on_horizon_advanced
+        // allows it.
         unique_future<core::error_t> commit_deletes(execution_context_t ctx,
                                                     std::pmr::vector<components::catalog::oid_t> table_oids,
                                                     uint64_t commit_id);
-        unique_future<void> revert_insert(execution_context_t ctx, components::catalog::oid_t table_oid);
-        unique_future<void> revert_delete(execution_context_t ctx, components::catalog::oid_t table_oid);
-        unique_future<void> cleanup_all_versions(session_id_t session, uint64_t lowest_active);
+        // The ordered family only: stamps the transaction's writes with commit_id, after the WAL commit marker.
+        unique_future<core::error_t> publish_commit(execution_context_t ctx,
+                                                    std::pmr::vector<components::catalog::oid_t> table_oids,
+                                                    uint64_t commit_id);
+        unique_future<void> revert_insert(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
+        unique_future<void> revert_delete(execution_context_t ctx,
+                                          components::catalog::oid_t table_oid,
+                                          components::table::revert_from_t from);
+        // watermark: compact_watermark(), commit-id space
+        unique_future<core::error_t> cleanup_all_versions(session_id_t session, uint64_t watermark);
 
         unique_future<std::pmr::vector<components::catalog::oid_t>> all_indexed_oids(session_id_t session);
+
+        unique_future<bool>
+        indexes_built_at(session_id_t session, components::catalog::oid_t table_oid, uint64_t compact_epoch);
+        unique_future<core::error_t> release_rebuild_marker(session_id_t session, components::catalog::oid_t table_oid);
 
         unique_future<core::error_t> repopulate_table(session_id_t session,
                                                       components::catalog::oid_t table_oid,
@@ -207,8 +221,7 @@ namespace services::index {
                components::index::keys_base_storage_t keys,
                components::vector::vector_t key,
                components::expressions::compare_type compare,
-               uint64_t txn_id,
-               bool hides_own_deletes,
+               components::table::transaction_data txn,
                components::graph_execution_context context);
 
         unique_future<core::result_wrapper_t<index_search_result_t>>
@@ -218,8 +231,7 @@ namespace services::index {
                                    components::vector::vector_t key,
                                    components::expressions::compare_type compare,
                                    components::logical_plan::index_type preferred_type,
-                                   uint64_t txn_id,
-                                   bool hides_own_deletes,
+                                   components::table::transaction_data txn,
                                    components::graph_execution_context context);
 
         unique_future<core::error_t> flush_all_indexes(session_id_t session);
@@ -256,10 +268,13 @@ namespace services::index {
                                                        &manager_index_t::unmirrored_ranges,
                                                        &manager_index_t::commit_inserts,
                                                        &manager_index_t::commit_deletes,
+                                                       &manager_index_t::publish_commit,
                                                        &manager_index_t::revert_insert,
                                                        &manager_index_t::revert_delete,
                                                        &manager_index_t::cleanup_all_versions,
                                                        &manager_index_t::all_indexed_oids,
+                                                       &manager_index_t::indexes_built_at,
+                                                       &manager_index_t::release_rebuild_marker,
                                                        &manager_index_t::repopulate_table,
                                                        &manager_index_t::create_index,
                                                        &manager_index_t::drop_index,
@@ -293,8 +308,6 @@ namespace services::index {
                                                          components::logical_plan::index_type type,
                                                          components::index::keys_base_storage_t keys,
                                                          std::pmr::set<std::uint64_t> commit_ids);
-
-        void bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id);
 
         // An index named here holds pre-compact row ids and must not be wired.
         [[nodiscard]] std::pmr::vector<pending_index_rebuild_t> pending_index_rebuilds_sync() const;
@@ -447,9 +460,6 @@ namespace services::index {
                                                          components::index::keys_base_storage_t keys,
                                                          std::pmr::set<std::uint64_t> commit_ids) {
             return manager_.bootstrap_index_sync(table_oid, index_oid, type, std::move(keys), std::move(commit_ids));
-        }
-        void bootstrap_dropped_sync(components::catalog::oid_t oid, uint64_t delete_id) {
-            manager_.bootstrap_dropped_sync(oid, delete_id);
         }
         [[nodiscard]] std::pmr::vector<pending_index_rebuild_t> pending_index_rebuilds_sync() const {
             return manager_.pending_index_rebuilds_sync();

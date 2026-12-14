@@ -503,6 +503,14 @@ namespace components::table {
         return versions->fetch(txn, static_cast<uint64_t>(row_id));
     }
 
+    bool row_group_t::is_undeleted(const transaction_data& txn, int64_t row_id) {
+        auto* versions = version_info();
+        if (!versions) {
+            return true;
+        }
+        return versions->fetch_undeleted(txn, static_cast<uint64_t>(row_id));
+    }
+
     uint64_t row_group_t::delete_stamp(int64_t row_id) {
         auto* versions = version_info();
         if (!versions) {
@@ -773,11 +781,11 @@ namespace components::table {
         }
     }
 
-    void row_group_t::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void row_group_t::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("row_group::revert_all_deletes");
         auto vinfo = version_info();
         if (vinfo) {
-            vinfo->revert_all_deletes(txn_id, from_sub_id);
+            vinfo->revert_all_deletes(txn_id, from);
         }
         // No current_version_ advance: unlike commit there is no new commit_id to publish.
     }

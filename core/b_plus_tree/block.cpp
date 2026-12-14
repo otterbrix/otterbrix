@@ -202,6 +202,51 @@ namespace core::b_plus_tree {
         return true;
     }
 
+    bool block_t::update(const index_t& index, item_data old_item, item_data new_item) noexcept {
+        assert(is_valid_ && "block is not initialized!");
+        assert(new_item.size != 0 && "can not store an empty buffer!");
+        assert(key_func_(new_item) == index && "update cannot change the key");
+
+        auto range = find_index_range_(index);
+        metadata* target = range.begin;
+        for (; target != range.end; target++) {
+            if (target->size == old_item.size &&
+                std::memcmp(old_item.data, internal_buffer_ + target->offset, old_item.size) == 0) {
+                break;
+            }
+        }
+        if (target == range.end) {
+            return false;
+        }
+
+        const auto delta = static_cast<int64_t>(new_item.size) - static_cast<int64_t>(old_item.size);
+        if (delta > static_cast<int64_t>(available_memory_)) {
+            return false;
+        }
+
+        data_ptr_t chunk_start = internal_buffer_ + target->offset;
+        if (delta != 0) {
+            data_ptr_t next_chunk_start = chunk_start + old_item.size;
+            std::memmove(next_chunk_start + delta, next_chunk_start, static_cast<size_t>(buffer_ - next_chunk_start));
+            buffer_ += delta;
+            available_memory_ = static_cast<uint32_t>(static_cast<int64_t>(available_memory_) - delta);
+            for (metadata* meta = last_metadata_; meta != end_; meta++) {
+                if (meta->offset > target->offset) {
+                    meta->offset = static_cast<uint32_t>(static_cast<int64_t>(meta->offset) + delta);
+                    if (meta->index.is_view()) {
+                        meta->index = meta->index.rebased(meta->index.view_bytes().data() + delta);
+                    }
+                }
+            }
+            target->size = new_item.size;
+        }
+        std::memcpy(chunk_start, new_item.data, new_item.size);
+        if (target->index.is_view()) {
+            target->index = key_func_({chunk_start, new_item.size});
+        }
+        return true;
+    }
+
     bool block_t::remove_index(const index_t& index) {
         assert(is_valid_ && "block is not initialized!");
 

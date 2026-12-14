@@ -27,6 +27,7 @@
 #include <services/wal/wal_sync_mode.hpp>
 #include <thread>
 #include <unistd.h>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 using namespace services::wal;
 using namespace components::session;
@@ -80,13 +81,15 @@ struct test_wal_manager {
             }
             return c;
         }())
-        , manager_(actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                              scheduler_.get(),
-                                                              config_,
-                                                              log_,
-                                                              components::pipeline::no_mailbox(),
-                                                              components::pipeline::no_mailbox(),
-                                                              configuration::pump_intervals_t{})) {
+        , manager_(
+              actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
+                                                         scheduler_.get(),
+                                                         config_,
+                                                         log_,
+                                                         components::pipeline::no_mailbox(),
+                                                         components::pipeline::no_mailbox(),
+                                                         configuration::pump_intervals_t{},
+                                                         wal_test::journal_ends_on_disk(&resource_, config_, log_))) {
         std::filesystem::remove_all(path_);
         std::filesystem::create_directories(path_);
         scheduler_->start();

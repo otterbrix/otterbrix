@@ -23,6 +23,7 @@ set(${PROJECT_NAME}_SOURCES
         disk/manager_disk_ddl.cpp
         disk/manager_disk_resolve.cpp
         disk/manager_disk_storage.cpp
+        disk/table_replay.cpp
         disk/manager_disk_offer.cpp
         disk/oid_reservation.cpp
         disk/oid_free_set.cpp
@@ -46,8 +47,10 @@ set(${PROJECT_NAME}_SOURCES
         index/bitcask_index_disk.cpp
         index/disk_hash_table.cpp
         index/btree_index_disk.cpp
+        index/btree_record_codec.cpp
         index/bitcask_index_agent.cpp
         index/btree_index_agent.cpp
+        index/btree_txn_log.cpp
         index/manager_index.cpp
         index/index_rebuild_driver.cpp
         index/index_types.cpp

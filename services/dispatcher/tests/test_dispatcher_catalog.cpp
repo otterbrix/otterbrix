@@ -30,6 +30,7 @@
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
 #include <services/wal/manager_wal_replicate.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
 using namespace services;
 using namespace services::wal;
@@ -70,13 +71,15 @@ struct test_dispatcher : actor_zeta::actor::actor_mixin<test_dispatcher> {
                                                           log_,
                                                           configuration::pump_intervals_t{}))
         , wal_config_(disk_path)
-        , manager_wal_(actor_zeta::spawn<manager_wal_replicate_t>(resource,
-                                                                  scheduler_,
-                                                                  wal_config_,
-                                                                  log_,
-                                                                  manager_disk_->address(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{}))
+        , manager_wal_(
+              actor_zeta::spawn<manager_wal_replicate_t>(resource,
+                                                         scheduler_,
+                                                         wal_config_,
+                                                         log_,
+                                                         manager_disk_->address(),
+                                                         components::pipeline::no_mailbox(),
+                                                         configuration::pump_intervals_t{},
+                                                         wal_test::journal_ends_on_disk(resource, wal_config_, log_)))
         , manager_dispatcher_(actor_zeta::spawn<manager_dispatcher_t>(resource,
                                                                       scheduler_,
                                                                       log_,

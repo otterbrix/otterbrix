@@ -52,6 +52,12 @@ namespace services::wal {
         // Shutdown: no round starts after this, and the answer comes once the one in flight has ended.
         actor_zeta::unique_future<void> stop_auto_checkpoint(session_id_t session);
 
+        // Startup: no round starts while user tables are still replaying, since a checkpoint would write their
+        // half-replayed files and truncate the records they still need. Released once every one has recovered; never
+        // after a replay that failed.
+        actor_zeta::unique_future<void> hold_auto_checkpoint(session_id_t session);
+        actor_zeta::unique_future<void> release_auto_checkpoint(session_id_t session);
+
         // database_oid selects the target WAL worker: manager_wal_replicate
         // routes via wal_actors_[database_oid].
         actor_zeta::unique_future<core::result_wrapper_t<id_t>>
@@ -125,7 +131,9 @@ namespace services::wal {
                                                             &wal_contract::write_physical_delete,
                                                             &wal_contract::write_physical_update,
                                                             &wal_contract::write_physical_grow,
-                                                            &wal_contract::write_physical_add_column>;
+                                                            &wal_contract::write_physical_add_column,
+                                                            &wal_contract::hold_auto_checkpoint,
+                                                            &wal_contract::release_auto_checkpoint>;
 
         wal_contract() = delete;
     };

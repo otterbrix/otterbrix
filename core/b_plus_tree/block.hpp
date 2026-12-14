@@ -251,6 +251,9 @@ namespace core::b_plus_tree {
         bool remove(data_ptr_t data, uint32_t size) noexcept;
         bool remove(item_data item) noexcept;
         bool remove(const index_t& index, item_data item) noexcept;
+        // Rewrites the record matching old_item byte for byte; new_item must have the same key.
+        // False when there is no such record or new_item does not fit; the block is then untouched.
+        [[nodiscard]] bool update(const index_t& index, item_data old_item, item_data new_item) noexcept;
         // remove all entries with this index
         bool remove_index(const index_t& index);
 

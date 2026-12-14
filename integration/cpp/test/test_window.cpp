@@ -83,15 +83,22 @@ TEST_CASE("integration::cpp::window::filters_above_the_window") {
     test_spaces space(config);
     auto* d = space.dispatcher();
     seed(d);
-    CHECK(col(d, "SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
-                 "WHERE rn <= 2 ORDER BY id;", 0) == L{"1", "2"});
-    CHECK(col(d, "SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
-                 "WHERE id > 1 ORDER BY id;", 1) == L{"2", "3"});
+    CHECK(col(d,
+              "SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+              "WHERE rn <= 2 ORDER BY id;",
+              0) == L{"1", "2"});
+    CHECK(col(d,
+              "SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+              "WHERE id > 1 ORDER BY id;",
+              1) == L{"2", "3"});
     CHECK(col(d, "SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY id) AS rn FROM m.t) s;") == L{"3"});
-    CHECK(col(d, "SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
-                 "ORDER BY id LIMIT 2;") == L{"1", "2"});
-    CHECK(col(d, "SELECT * FROM (SELECT g, id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
-                 "WHERE id = 1;", 0) == L{"1"});
+    CHECK(col(d,
+              "SELECT id FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+              "ORDER BY id LIMIT 2;") == L{"1", "2"});
+    CHECK(col(d,
+              "SELECT * FROM (SELECT g, id, row_number() OVER (ORDER BY id) AS rn FROM m.t) s "
+              "WHERE id = 1;",
+              0) == L{"1"});
     auto star = exec(d, "SELECT *, row_number() OVER (ORDER BY id) AS rn FROM m.t ORDER BY id;");
     REQUIRE(star);
     CHECK_FALSE(star->is_success());
@@ -105,10 +112,13 @@ TEST_CASE("integration::cpp::window::alias_and_duplicate_columns") {
     seed(d);
     REQUIRE(ok(d, "CREATE TABLE m.u (id BIGINT, k BIGINT);"));
     REQUIRE(ok(d, "INSERT INTO m.u (id, k) VALUES (7,1),(8,2);"));
-    CHECK(col(d, "SELECT * FROM (SELECT g, row_number() OVER (ORDER BY id DESC) AS id FROM m.t) s "
-                 "WHERE id = 1;", 0) == L{"2"});
-    auto duplicate = exec(d, "SELECT a.id, b.id, row_number() OVER (ORDER BY a.id) AS rn "
-                             "FROM m.t a JOIN m.u b ON a.id = b.k ORDER BY a.id;");
+    CHECK(col(d,
+              "SELECT * FROM (SELECT g, row_number() OVER (ORDER BY id DESC) AS id FROM m.t) s "
+              "WHERE id = 1;",
+              0) == L{"2"});
+    auto duplicate = exec(d,
+                          "SELECT a.id, b.id, row_number() OVER (ORDER BY a.id) AS rn "
+                          "FROM m.t a JOIN m.u b ON a.id = b.k ORDER BY a.id;");
     REQUIRE(duplicate);
     REQUIRE(duplicate->is_success());
     REQUIRE(duplicate->column_count() == 3);
@@ -124,8 +134,9 @@ TEST_CASE("integration::cpp::window::internal_name_does_not_collide") {
     seed(d);
     REQUIRE(ok(d, "CREATE TABLE m.c (id BIGINT, __otx_row_number BIGINT);"));
     REQUIRE(ok(d, "INSERT INTO m.c VALUES (1, 10), (2, 20);"));
-    auto c = exec(d, "SELECT id, __otx_row_number, row_number() OVER (ORDER BY id) AS rn "
-                     "FROM m.c ORDER BY id;");
+    auto c = exec(d,
+                  "SELECT id, __otx_row_number, row_number() OVER (ORDER BY id) AS rn "
+                  "FROM m.c ORDER BY id;");
     REQUIRE(c);
     REQUIRE(c->is_success());
     REQUIRE(c->column_count() == 3);

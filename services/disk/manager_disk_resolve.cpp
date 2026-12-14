@@ -140,6 +140,11 @@ namespace services::disk {
         co_return batch;
     }
 
+    manager_disk_t::unique_future<core::error_t> manager_disk_t::persist_txn_id_reservation(session_id_t /*session*/,
+                                                                                            uint64_t bound) {
+        co_return services::disk::persist_txn_id_reservation(resource(), config_.path, bound);
+    }
+
     // Every key for one table_oid routes to the same owning agent, so scan_by_keys_inner carries
     // the whole batch in one message and resolves key-column names to indices once.
     manager_disk_t::unique_future<core::result_wrapper_t<std::pmr::vector<std::pmr::vector<std::int64_t>>>>

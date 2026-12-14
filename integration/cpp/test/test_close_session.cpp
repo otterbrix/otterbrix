@@ -189,13 +189,13 @@ TEST_CASE("integration::cpp::close_session::an_unknown_or_closed_session_is_a_no
     CHECK(status_after_select(host, session) == transaction_status_t::idle);
 }
 
-// The index sweep of a committed DELETE waits for every transaction that may still see the row.
+// A hashed index's sweep of a committed DELETE waits for every transaction that may still see the row.
 TEST_CASE("integration::cpp::close_session::the_horizon_moves_past_a_closed_session") {
     host_t host("test_close_session/horizon");
     host.db.ok(any(), "CREATE SCHEMA pin;");
     host.db.ok(any(), "CREATE TABLE pin.t (id BIGINT);");
     host.db.ok(any(), "INSERT INTO pin.t (id) VALUES (1), (2), (3);");
-    host.db.ok(any(), "CREATE INDEX pin_t_id ON pin.t (id);");
+    host.db.ok(any(), "CREATE INDEX pin_t_id ON pin.t USING hash (id);");
     host.db.ok(any(), "DELETE FROM pin.t WHERE id = 1;");
     const auto drained = [] { return services::index::index_deferred_deletes() == 0; };
     REQUIRE(test_helpers::wait_until(drained));

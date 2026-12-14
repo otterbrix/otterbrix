@@ -171,6 +171,28 @@ namespace {
                 }
             }
         }
+
+        // The header walk finds the same records, and each location reads back exactly the bytes written.
+        wal_page_reader_t::segment_scan_t scan;
+        auto headers = reader.read_all_headers(7, &scan);
+        if (headers.has_error()) {
+            FAIL("read_all_headers refused: " << headers.error().what);
+        }
+        REQUIRE(headers.value().size() == expected.size());
+        std::pmr::vector<char> bytes(&resource);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto& e = expected[i];
+            const auto& header = headers.value()[i];
+            INFO("header " << i << " id " << e.id << " size " << e.bytes.size());
+            REQUIRE(header.id == e.id);
+            REQUIRE(static_cast<size_t>(header.size) == e.bytes.size());
+            REQUIRE(header.locations.size() == 1);
+            REQUIRE(header.locations.front().segment == 7);
+            REQUIRE_FALSE(reader.read_record_bytes(header.locations.front(), bytes).contains_error());
+            REQUIRE(std::vector<char>(bytes.begin(), bytes.end()) == e.bytes);
+        }
+        REQUIRE(scan.chain_intact);
+        REQUIRE(scan.highest_page_end_lsn == reader.scan_pages().highest_page_end_lsn);
     }
 
     template<typename Edit>
@@ -484,5 +506,64 @@ TEST_CASE("wal::page_spans::an_inconsistent_page_is_refused_not_skipped") {
         build(s, a_end);
         rewrite_page(s.path, 2, [a_end](wal_page_header_t&, char* data) { std::memset(data + a_end, 0, 4); });
         REQUIRE(refuses(s.path));
+    }
+}
+
+// The header walk answers scan_pages from the same read: pages past a break are verified for the scan, and no record
+// is taken from them.
+TEST_CASE("wal::page_spans::the_header_walk_scans_past_a_break") {
+    const auto corrupt = [](const std::filesystem::path& path, size_t page) {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(f.is_open());
+        const auto at = static_cast<std::streamoff>(page * PAGE_SIZE + PAGE_HEADER_SIZE + 100);
+        char byte = 0;
+        f.seekg(at);
+        f.read(&byte, 1);
+        byte = static_cast<char>(byte ^ 0x5a);
+        f.seekp(at);
+        f.write(&byte, 1);
+        REQUIRE(f.good());
+    };
+    const auto check = [](const std::filesystem::path& path, size_t broken) {
+        wal_page_reader_t reader(&resource, path);
+        const auto expected_scan = reader.scan_pages();
+        REQUIRE(expected_scan.first_broken_page == broken);
+        auto records = reader.read_all_records(0);
+        REQUIRE_FALSE(records.has_error());
+
+        wal_page_reader_t::segment_scan_t scan;
+        auto headers = reader.read_all_headers(0, &scan);
+        REQUIRE_FALSE(headers.has_error());
+        CHECK(scan.chain_intact == expected_scan.chain_intact);
+        CHECK(scan.first_broken_page == expected_scan.first_broken_page);
+        CHECK(scan.verified_pages_after_break == expected_scan.verified_pages_after_break);
+        CHECK(scan.highest_page_end_lsn == expected_scan.highest_page_end_lsn);
+        CHECK(scan.first_verified_lsn_after_break == expected_scan.first_verified_lsn_after_break);
+        CHECK(scan.first_verified_page_lsn == expected_scan.first_verified_page_lsn);
+        REQUIRE(headers.value().size() == records.value().size());
+        for (size_t index = 0; index < records.value().size(); ++index) {
+            REQUIRE(headers.value()[index].id == records.value()[index].id);
+        }
+    };
+
+    segment_t s("wal_spans_scan_past_break");
+    s.some(5 * D + 700);
+    s.close();
+    wal_page_reader_t whole(&resource, s.path);
+    const size_t pages = whole.page_count();
+    REQUIRE(pages == 6);
+
+    SECTION("a broken page in the middle") {
+        corrupt(s.path, 3);
+        check(s.path, 3);
+    }
+    SECTION("the last page broken") {
+        corrupt(s.path, pages);
+        check(s.path, pages);
+    }
+    SECTION("two broken pages") {
+        corrupt(s.path, 2);
+        corrupt(s.path, 5);
+        check(s.path, 2);
     }
 }

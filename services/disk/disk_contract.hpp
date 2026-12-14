@@ -27,6 +27,7 @@
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <services/disk/storage_contract.hpp>
+#include <services/disk/table_recovery.hpp>
 #include <services/wal/base.hpp>
 
 namespace services::disk {
@@ -104,7 +105,7 @@ namespace services::disk {
         // Un-stamps ctx.txn's delete marks and column stamps on `tables`; its appended rows, DROP marks and created
         // storages go by undo_appends_and_storages.
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
-                                                       uint64_t from_sub_id,
+                                                       components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);
 
         // Takes the WHERE of a SELECT block of one table, or its GROUP BY of the reduce form (keys and arguments are
@@ -261,6 +262,16 @@ namespace services::disk {
         unique_future<core::result_wrapper_t<std::pmr::vector<components::types::complex_logical_type>>>
         storage_types(session_id_t session, components::catalog::oid_t table_oid);
 
+        // No transaction id handed out reaches `bound`
+        unique_future<core::error_t> persist_txn_id_reservation(session_id_t session, uint64_t bound);
+        // One user table's recovery on the agent that owns it (agent_disk_t::recover_table_*_inner): its facts, its
+        // committed records in wal id order in as many batches as it takes, then its end.
+        unique_future<void> storage_recover_begin(session_id_t session, table_recovery_facts_t facts);
+        unique_future<void> storage_recover_apply(session_id_t session,
+                                                  components::catalog::oid_t table_oid,
+                                                  std::pmr::vector<wal::record_t> records);
+        unique_future<void> storage_recover_finish(session_id_t session, components::catalog::oid_t table_oid);
+
         // The order IS the message-id space: storage_contract's prefix first, then the disk's own.
         using dispatch_traits = actor_zeta::dispatch_traits<&disk_contract::storage_fetch_next_batch,
                                                             &disk_contract::storage_close_cursor,
@@ -306,7 +317,11 @@ namespace services::disk {
                                                             &disk_contract::storage_dropped_committed,
                                                             &disk_contract::storage_compact_epoch,
                                                             &disk_contract::storage_set_not_null,
-                                                            &disk_contract::storage_types>;
+                                                            &disk_contract::storage_types,
+                                                            &disk_contract::persist_txn_id_reservation,
+                                                            &disk_contract::storage_recover_begin,
+                                                            &disk_contract::storage_recover_apply,
+                                                            &disk_contract::storage_recover_finish>;
 
         disk_contract() = delete;
     };

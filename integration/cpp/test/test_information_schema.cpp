@@ -106,12 +106,13 @@ TEST_CASE("integration::cpp::information_schema::build_information_schema_writes
     core::pmr::otterbrix_resource resource;
     components::catalog::oid_batch_t batch;
     batch.oids.assign(components::catalog::information_schema_oid_demand(), components::catalog::INVALID_OID);
-    auto writes = components::catalog::build_information_schema_writes(&resource,
-                                                                       "main",
-                                                                       components::catalog::well_known_oid::main_database,
-                                                                       components::catalog::well_known_oid::information_schema_namespace,
-                                                                       batch,
-                                                                       std::vector<bool>{});
+    auto writes = components::catalog::build_information_schema_writes(
+        &resource,
+        "main",
+        components::catalog::well_known_oid::main_database,
+        components::catalog::well_known_oid::information_schema_namespace,
+        batch,
+        std::vector<bool>{});
     REQUIRE(writes.has_error());
     CHECK(writes.error().type == core::error_code_t::invalid_parameter);
 }
@@ -142,10 +143,12 @@ TEST_CASE("integration::cpp::information_schema::tables_lists_tables_and_views")
     // A computed table accepts INSERT and its dynamic columns are listed.
     db.ok(session, "CREATE TABLE s.docs ();");
     db.ok(session, "INSERT INTO s.docs (id, name) VALUES (1, 'x');");
-    CHECK(db.strings(session, "SELECT table_type FROM information_schema.tables WHERE table_schema = 's' AND "
-                              "table_name = 'docs';") == strings{"BASE TABLE"});
-    CHECK(db.strings(session, "SELECT is_insertable_into FROM information_schema.tables WHERE table_schema = 's' AND "
-                              "table_name = 'docs';") == strings{"YES"});
+    CHECK(db.strings(session,
+                     "SELECT table_type FROM information_schema.tables WHERE table_schema = 's' AND "
+                     "table_name = 'docs';") == strings{"BASE TABLE"});
+    CHECK(db.strings(session,
+                     "SELECT is_insertable_into FROM information_schema.tables WHERE table_schema = 's' AND "
+                     "table_name = 'docs';") == strings{"YES"});
     // Its dynamic columns live in pg_computed_column, not pg_attribute: `columns` lists none of them yet
     // (review F5 reports the empty list; reading pg_computed_column there is a separate change).
 }

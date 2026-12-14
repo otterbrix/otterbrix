@@ -31,8 +31,9 @@
 #include "wal_test_attoids.hpp"
 #include <components/log/test/test_log.hpp>
 #include <core/tests/wait_ready.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 
-// A CRC break must not make the allocator forget what is on disk: recover_from_disk() took the id
+// A CRC break must not make the allocator forget what is on disk: the worker's startup recovery took the id
 // allocator's resume point from the same replay scan, so it resumed below ids still on disk and reissued them.
 
 using namespace services;
@@ -90,13 +91,15 @@ namespace {
             if (max_segment_size != 0) {
                 config_.max_segment_size = max_segment_size;
             }
-            manager_ = actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
-                                                                  scheduler_.get(),
-                                                                  config_,
-                                                                  log_,
-                                                                  components::pipeline::no_mailbox(),
-                                                                  components::pipeline::no_mailbox(),
-                                                                  configuration::pump_intervals_t{});
+            manager_ =
+                actor_zeta::spawn<manager_wal_replicate_t>(&resource_,
+                                                           scheduler_.get(),
+                                                           config_,
+                                                           log_,
+                                                           components::pipeline::no_mailbox(),
+                                                           components::pipeline::no_mailbox(),
+                                                           configuration::pump_intervals_t{},
+                                                           wal_test::journal_ends_on_disk(&resource_, config_, log_));
             scheduler_->start();
         }
 

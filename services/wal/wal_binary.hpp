@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <map>
 #include <memory_resource>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <components/catalog/catalog_oids.hpp>
@@ -148,15 +151,90 @@ namespace services::wal {
                                std::size_t part,
                                uint64_t count);
 
-    struct combined_records_t {
-        std::vector<record_t> records;
+    template<typename record_type>
+    struct combined_parts_t {
+        std::vector<record_type> records;
         std::size_t dropped_groups{0};
     };
 
-    // The one place parts are joined, shared by both readers ahead of filter_committed_records: a whole group
-    // becomes one record of its whole type, in place of its first part. A group missing a part, or whose parts
-    // disagree, is a write that did not finish: it is dropped, as if never journaled, and counted.
+    using combined_records_t = combined_parts_t<record_t>;
+    using combined_headers_t = combined_parts_t<record_header_t>;
+
+    // The one place parts are joined, for records and headers alike: a whole group becomes one record of its whole
+    // type, in place of its first part. A group missing a part, or whose parts disagree, is a write that did not
+    // finish: it is dropped, as if never journaled, and counted. same_shape(first, part) is the type's own agreement
+    // check; join(joined, part) moves the part's contents onto the joined record.
+    template<typename record_type, typename same_shape_t, typename join_t>
+    [[nodiscard]] combined_parts_t<record_type>
+    combine_parts(std::vector<record_type>&& records, same_shape_t same_shape, join_t join) {
+        using group_key_t = std::tuple<id_t, uint64_t, uint32_t, uint8_t>;
+        const auto key_of = [](const record_type& record) {
+            return group_key_t{record.id,
+                               record.transaction_id,
+                               static_cast<uint32_t>(record.table_oid),
+                               static_cast<uint8_t>(record.record_type)};
+        };
+        std::map<group_key_t, std::vector<std::size_t>> groups;
+        for (std::size_t index = 0; index < records.size(); ++index) {
+            if (records[index].is_part()) {
+                groups[key_of(records[index])].push_back(index);
+            }
+        }
+
+        // Whole: as many parts as each names, every index once, all valid and of one shape.
+        const auto whole = [&records, &same_shape](std::vector<std::size_t>& members) {
+            const auto& first = records[members.front()];
+            if (members.size() != first.part_count) {
+                return false;
+            }
+            std::sort(members.begin(), members.end(), [&records](std::size_t left, std::size_t right) {
+                return records[left].part_index < records[right].part_index;
+            });
+            for (std::size_t position = 0; position < members.size(); ++position) {
+                const auto& part = records[members[position]];
+                if (!part.is_valid() || part.part_index != position || part.part_count != first.part_count ||
+                    part.sub_id != first.sub_id || !same_shape(first, part)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        combined_parts_t<record_type> combined;
+        combined.records.reserve(records.size());
+        for (std::size_t index = 0; index < records.size(); ++index) {
+            if (!records[index].is_part()) {
+                combined.records.push_back(std::move(records[index]));
+                continue;
+            }
+            auto group = groups.find(key_of(records[index]));
+            if (group == groups.end()) {
+                continue; // already joined, or dropped, at its first part
+            }
+            auto members = std::move(group->second);
+            groups.erase(group);
+            if (!whole(members)) {
+                ++combined.dropped_groups;
+                continue;
+            }
+            record_type joined = std::move(records[members.front()]);
+            for (std::size_t position = 1; position < members.size(); ++position) {
+                auto& part = records[members[position]];
+                join(joined, part);
+                joined.physical_row_count += part.physical_row_count;
+            }
+            joined.record_type = whole_record_type(joined.record_type);
+            joined.part_index = 0;
+            joined.part_count = 1;
+            combined.records.push_back(std::move(joined));
+        }
+        return combined;
+    }
+
     [[nodiscard]] combined_records_t combine_record_parts(std::vector<record_t>&& records);
+
+    // A header group's locations, in part order, are where load reads its parts back from.
+    [[nodiscard]] combined_headers_t combine_header_parts(std::vector<record_header_t>&& headers);
 
     // commit_id (from transaction_manager_t::commit()) is appended to COMMIT
     // records so replay can rebuild published_horizon_.
@@ -174,6 +252,10 @@ namespace services::wal {
 
     /// Parse a single WAL record from raw memory.
     record_t decode_record(const char* data, size_t len, std::pmr::memory_resource* resource);
+
+    /// Parse a record's header only: no payload is deserialized, and only a COMMIT or ROLLBACK_TO marker has its CRC
+    /// checked. A record whose header fields do not fit its framing is corrupt; locations are left to the caller.
+    record_header_t decode_record_header(const char* data, size_t len, std::pmr::memory_resource* resource);
 
     // -----------------------------------------------------------------------
     // CRC helpers

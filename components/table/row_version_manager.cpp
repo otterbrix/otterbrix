@@ -25,21 +25,26 @@ namespace components::table {
     // in_flight_snapshot holds ids committed but not yet publish()-published, along with
     // still-running ones — both count as not-yet-visible. NOT_DELETED_ID is huge (>> TRANSACTION_ID_START),
     // so the id >= TRANSACTION_ID_START check below already treats it as pending for free.
-    // `commands`: the command ids of the stamps, null when none was a write of a command; read only for the
-    // transaction's own stamps, as PostgreSQL 18 compares cmin / cmax with curcid only for them.
+    // `command` counts only for the transaction's own stamps, as PostgreSQL 18 compares cmin / cmax with curcid only
+    // for them.
+    bool version_visible(const transaction_data& txn, uint64_t stamp, uint64_t command) noexcept {
+        if (txn.transaction_id != 0 && stamp == txn.transaction_id) {
+            return txn.sees_commands_before == 0 || command < txn.sees_commands_before;
+        }
+        if (stamp >= TRANSACTION_ID_START) {
+            return std::binary_search(txn.committing.begin(), txn.committing.end(), stamp);
+        }
+        if (stamp > txn.snapshot_horizon) {
+            return false;
+        }
+        return !std::binary_search(txn.in_flight_snapshot.begin(), txn.in_flight_snapshot.end(), stamp);
+    }
+
+    // `commands`: the command ids of the stamps, null when none was a write of a command.
     struct transaction_version_operator {
         static bool
         use_inserted_version(const transaction_data& txn, uint64_t id, const uint64_t* commands, uint64_t row) {
-            if (txn.transaction_id != 0 && id == txn.transaction_id)
-                return txn.sees_commands_before == 0 ||
-                       (commands == nullptr ? 0 : commands[row]) < txn.sees_commands_before;
-            if (id >= TRANSACTION_ID_START)
-                return std::binary_search(txn.committing.begin(), txn.committing.end(), id);
-            if (id > txn.snapshot_horizon)
-                return false;
-            if (std::binary_search(txn.in_flight_snapshot.begin(), txn.in_flight_snapshot.end(), id))
-                return false;
-            return true;
+            return version_visible(txn, id, commands == nullptr ? 0 : commands[row]);
         }
 
         static bool
@@ -50,10 +55,6 @@ namespace components::table {
 
     static bool use_version(const transaction_data& transaction, uint64_t id, const uint64_t* commands, uint64_t row) {
         return transaction_version_operator::use_inserted_version(transaction, id, commands, row);
-    }
-
-    bool version_visible(const transaction_data& txn, uint64_t stamp) noexcept {
-        return transaction_version_operator::use_inserted_version(txn, stamp, nullptr, 0);
     }
 
     bool chunk_info::cleanup(uint64_t /* lowest_transaction */, std::unique_ptr<chunk_info>& /* result */) const {
@@ -85,6 +86,10 @@ namespace components::table {
     bool chunk_constant_info::fetch(const transaction_data& transaction, int64_t) {
         return use_version(transaction, insert_id, &insert_command_id, 0) &&
                !use_version(transaction, delete_id, nullptr, 0);
+    }
+
+    bool chunk_constant_info::fetch_undeleted(const transaction_data& transaction, int64_t) {
+        return insert_id != ABORTED_ID && !use_version(transaction, delete_id, nullptr, 0);
     }
 
     void chunk_constant_info::commit_append(uint64_t commit_id, uint64_t start, uint64_t end) {
@@ -193,6 +198,11 @@ namespace components::table {
                !use_version(transaction, deleted[row], deleted_command_ids.get(), slot);
     }
 
+    bool chunk_vector_info::fetch_undeleted(const transaction_data& transaction, int64_t row) {
+        const auto slot = static_cast<uint64_t>(row);
+        return inserted[row] != ABORTED_ID && !use_version(transaction, deleted[row], deleted_command_ids.get(), slot);
+    }
+
     uint64_t chunk_vector_info::delete_rows(uint64_t transaction_id,
                                             uint64_t sub_id,
                                             uint64_t command_id,
@@ -247,21 +257,27 @@ namespace components::table {
         }
     }
 
-    void chunk_vector_info::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void chunk_vector_info::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         // Reverses commit_all_deletes: un-stamps this txn's pending deletes back to NOT_DELETED_ID so an
         // aborted DELETE leaves rows visible again. any_deleted stays as-is — a conservative hint;
         // indexing/cleanup re-check each slot.
         if (!any_deleted) {
             return;
         }
-        if (from_sub_id != 0 && !deleted_sub_ids) {
+        // An absent array holds only 0s: no delete here was made at a later sub-transaction or command
+        if ((from.sub_id != 0 && !deleted_sub_ids) || (from.command_id != 0 && !deleted_command_ids)) {
             return;
         }
 #ifdef DEV_MODE
         g_version_slots_visited.fetch_add(vector::DEFAULT_VECTOR_CAPACITY, std::memory_order_relaxed);
 #endif
         for (uint64_t i = 0; i < vector::DEFAULT_VECTOR_CAPACITY; i++) {
-            if (deleted[i] == txn_id && (from_sub_id == 0 || deleted_sub_ids[i] >= from_sub_id)) {
+            if (deleted[i] != txn_id) {
+                continue;
+            }
+            const uint64_t sub_id = deleted_sub_ids ? deleted_sub_ids[i] : 0;
+            const uint64_t command_id = deleted_command_ids ? deleted_command_ids[i] : 0;
+            if (from.covers(sub_id, command_id)) {
                 deleted[i] = NOT_DELETED_ID;
             }
         }
@@ -465,6 +481,18 @@ namespace components::table {
         }
         return info->fetch(transaction,
                            static_cast<int64_t>(local_row - vector_index * vector::DEFAULT_VECTOR_CAPACITY));
+    }
+
+    bool row_version_manager_t::fetch_undeleted(const transaction_data& transaction, uint64_t row) {
+        assert(row >= static_cast<uint64_t>(start_));
+        const uint64_t local_row = row - static_cast<uint64_t>(start_);
+        const uint64_t vector_index = local_row / vector::DEFAULT_VECTOR_CAPACITY;
+        auto* info = get_chunk_info(vector_index);
+        if (!info) {
+            return true;
+        }
+        return info->fetch_undeleted(transaction,
+                                     static_cast<int64_t>(local_row - vector_index * vector::DEFAULT_VECTOR_CAPACITY));
     }
 
     uint64_t row_version_manager_t::delete_stamp(uint64_t row) {
@@ -679,11 +707,11 @@ namespace components::table {
         }
     }
 
-    void row_version_manager_t::revert_all_deletes(uint64_t txn_id, uint64_t from_sub_id) {
+    void row_version_manager_t::revert_all_deletes(uint64_t txn_id, revert_from_t from) {
         OTB_ZONE_N("row_version_manager::revert_all_deletes");
         for (auto& info : vector_info_) {
             if (info && info->type == chunk_info_type::VECTOR_INFO) {
-                info->cast<chunk_vector_info>().revert_all_deletes(txn_id, from_sub_id);
+                info->cast<chunk_vector_info>().revert_all_deletes(txn_id, from);
             }
         }
     }

@@ -31,6 +31,7 @@
 #include <limits>
 #include <services/disk/tests/test_directory.hpp>
 #include <services/engine/bootstrap_token_def.hpp>
+#include <services/wal/tests/wal_test_journal.hpp>
 #include <thread>
 #include <unistd.h>
 
@@ -86,7 +87,8 @@ namespace {
                   log,
                   wire_wal ? disk->address() : components::pipeline::no_mailbox(),
                   components::pipeline::no_mailbox(),
-                  configuration::pump_intervals_t{})) {
+                  configuration::pump_intervals_t{},
+                  wal_test::journal_ends_on_disk(&resource, wal_config, log))) {
             std::filesystem::create_directories(dir);
             if (wire_wal) {
                 disk_boot.set_manager_wal_sync(wal->address());
@@ -629,10 +631,12 @@ TEST_CASE("services::disk::wal_catalog::a_partial_aliased_row_is_casted_by_colum
         auto before = test_probe::probe_table(replayed, auto_ctx(), ns_oid, std::string("partial_probe"));
         REQUIRE_FALSE(before.found);
         for (auto& chunk : records.front().physical_data) {
-            auto append_r = replayed.disk_boot.append_sync(pg_class,
-                                                           records.front().physical_attoids,
-                                                           chunk,
-                                                           components::table::transaction_data::committed());
+            auto append_r = services::disk::apply_journalled_append(&replayed.resource,
+                                                                    replayed.disk_boot.entry(pg_class),
+                                                                    pg_class,
+                                                                    records.front().physical_attoids,
+                                                                    chunk,
+                                                                    components::table::transaction_data::committed());
             REQUIRE_FALSE(append_r.has_error());
         }
         auto after = test_probe::probe_table(replayed, auto_ctx(), ns_oid, std::string("partial_probe"));
@@ -920,19 +924,24 @@ TEST_CASE("services::disk::wal_catalog::the_backfill_stamp_survives_a_kill_throu
                 continue;
             if (r.record_type == services::wal::wal_record_type::PHYSICAL_INSERT) {
                 for (auto& chunk : r.physical_data) {
-                    auto append_r = fx2.disk_boot.append_sync(pg_attr,
-                                                              r.physical_attoids,
-                                                              chunk,
-                                                              components::table::transaction_data::committed());
+                    auto append_r =
+                        services::disk::apply_journalled_append(&fx2.resource,
+                                                                fx2.disk_boot.entry(pg_attr),
+                                                                pg_attr,
+                                                                r.physical_attoids,
+                                                                chunk,
+                                                                components::table::transaction_data::committed());
                     REQUIRE_FALSE(append_r.has_error());
                 }
             } else if (r.record_type == services::wal::wal_record_type::PHYSICAL_UPDATE) {
                 REQUIRE_FALSE(r.physical_data.empty());
-                auto upd_r = fx2.disk_boot.update_sync(pg_attr,
-                                                       r.physical_row_ids,
-                                                       r.physical_attoids,
-                                                       r.physical_data.front(),
-                                                       components::table::transaction_data::committed());
+                auto upd_r = services::disk::apply_journalled_update(&fx2.resource,
+                                                                     fx2.disk_boot.entry(pg_attr),
+                                                                     pg_attr,
+                                                                     r.physical_row_ids,
+                                                                     r.physical_attoids,
+                                                                     r.physical_data.front(),
+                                                                     components::table::transaction_data::committed());
                 REQUIRE_FALSE(upd_r.has_error());
                 ++updates_applied;
             }

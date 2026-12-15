@@ -14,6 +14,7 @@ namespace services::planner::impl {
                                                                                            context.log.clone(),
                                                                                            n->table_oid(),
                                                                                            n->column(),
+                                                                                           n->attrdef_oid(),
                                                                                            std::move(address)));
     }
 

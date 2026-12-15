@@ -33,7 +33,7 @@ namespace components::logical_plan {
         components::catalog::oid_t atttypid{components::catalog::INVALID_OID};
         bool attnotnull{false};
         bool atthasdefault{false};
-        std::string attdefspec;
+        std::string adbin; // the column's pg_attrdef.adbin when atthasdefault
         std::string atttypspec;
     };
 

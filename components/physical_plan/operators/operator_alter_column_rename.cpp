@@ -81,7 +81,7 @@ namespace components::operators {
         std::int32_t attnum = 0;
         catalog::pg_attribute_type_t att_type;
         bool att_not_null = false, att_has_default = false;
-        std::string att_typspec, att_defspec;
+        std::string att_typspec;
         // Captured so the re-appended row keeps the same added_at_commit_id:
         // RENAME is identity-preserving, so added_at MUST NOT change.
         std::int64_t att_added_at_commit_id = 0;
@@ -99,32 +99,31 @@ namespace components::operators {
                 co_return;
             }
             bool found = false;
+            namespace col = catalog::pg_attribute_col;
             for (uint64_t i = 0; i < chunk.size(); ++i) {
-                if (chunk.is_null(0, i))
+                if (chunk.is_null(col::attoid, i))
                     continue;
-                if (!chunk.is_null(7, i) && chunk.get_value<bool>(7, i))
+                if (!chunk.is_null(col::attisdropped, i) && chunk.get_value<bool>(col::attisdropped, i))
                     continue; // dropped
-                if (chunk.is_null(2, i))
+                if (chunk.is_null(col::attname, i))
                     continue;
-                const auto attname_cell = chunk.get_value<std::string_view>(2, i);
+                const auto attname_cell = chunk.get_value<std::string_view>(col::attname, i);
                 if (attname_cell != old_name_)
                     continue;
-                const auto row_attoid = chunk.get_value<catalog::oid_t>(0, i);
+                const auto row_attoid = chunk.get_value<catalog::oid_t>(col::attoid, i);
                 if (attoid_ != catalog::INVALID_OID && row_attoid != attoid_)
                     continue; // a stamped identity must match the row it names
                 attoid = row_attoid;
                 att_type = catalog::pg_attribute_type_in(chunk, i);
-                attnum = chunk.is_null(4, i) ? 0 : chunk.get_value<std::int32_t>(4, i);
-                att_not_null = chunk.is_null(5, i) ? false : chunk.get_value<bool>(5, i);
-                att_has_default = chunk.is_null(6, i) ? false : chunk.get_value<bool>(6, i);
-                if (!chunk.is_null(8, i))
-                    att_typspec = std::string(chunk.get_value<std::string_view>(8, i));
-                if (!chunk.is_null(9, i))
-                    att_defspec = std::string(chunk.get_value<std::string_view>(9, i));
-                // Column 10 = added_at_commit_id. A NULL cell is a pre-backfill row; captured 0 is correct
-                // (see the re-append note below).
-                if (!chunk.is_null(10, i))
-                    att_added_at_commit_id = chunk.get_value<std::int64_t>(10, i);
+                attnum = chunk.is_null(col::attnum, i) ? 0 : chunk.get_value<std::int32_t>(col::attnum, i);
+                att_not_null = chunk.is_null(col::attnotnull, i) ? false : chunk.get_value<bool>(col::attnotnull, i);
+                att_has_default =
+                    chunk.is_null(col::atthasdefault, i) ? false : chunk.get_value<bool>(col::atthasdefault, i);
+                if (!chunk.is_null(col::atttypspec, i))
+                    att_typspec = std::string(chunk.get_value<std::string_view>(col::atttypspec, i));
+                // A NULL cell is a pre-backfill row; captured 0 is correct (see the re-append note below).
+                if (!chunk.is_null(col::added_at_commit_id, i))
+                    att_added_at_commit_id = chunk.get_value<std::int64_t>(col::added_at_commit_id, i);
                 found = true;
                 break;
             }
@@ -243,7 +242,6 @@ namespace components::operators {
                                                        att_has_default,
                                                        /*is_dropped=*/false,
                                                        att_typspec,
-                                                       att_defspec,
                                                        /*added_at_commit_id=*/att_added_at_commit_id,
                                                        /*dropped_at_commit_id=*/0);
         auto [_w, wf] = actor_zeta::otterbrix::send(ctx->disk_address,
@@ -278,9 +276,7 @@ namespace components::operators {
             components::pg_attribute_commit_id_backfill_t::kind_t::storage_rename,
             table_oid_,
             old_name_,
-            new_name_,
-            // added_column_type belongs to the added_at kind; a RENAME creates no column.
-            components::types::complex_logical_type{}});
+            new_name_});
 
         mark_executed();
     }

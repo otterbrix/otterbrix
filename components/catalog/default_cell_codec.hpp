@@ -15,7 +15,7 @@ namespace components::catalog::cell_codec {
     // The bytes of one cell, `[present][tag][payload]`, type-directed; LIST / ARRAY / STRUCT nest the same
     // form per child and a NULL child is the single byte 00. The tag is the logical_type of the cell, checked on
     // read against the type the caller expects. Integers are little-endian, strings are `u32 length + bytes`.
-    // These bytes are the on-disk pg_attribute.attdefspec payload and must not change.
+    // These bytes are the on-disk payload of pg_attrdef.adbin's value and must not change.
 
     using types::complex_logical_type;
     using types::logical_type;

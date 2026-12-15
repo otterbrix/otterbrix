@@ -3256,9 +3256,9 @@ namespace services::disk {
             all_col_indices.push_back(static_cast<std::int64_t>(i));
         }
 
-        // Patch the target column: 10 = added_at_commit_id, 11 = dropped_at_commit_id.
-        const std::size_t patch_col_idx =
-            (kind == components::pg_attribute_commit_id_backfill_t::kind_t::added_at) ? 10u : 11u;
+        const std::size_t patch_col_idx = (kind == components::pg_attribute_commit_id_backfill_t::kind_t::added_at)
+                                              ? components::catalog::pg_attribute_col::added_at_commit_id
+                                              : components::catalog::pg_attribute_col::dropped_at_commit_id;
         if (patch_col_idx >= col_count) {
             std::pmr::string what{"update_pg_attribute_commit_id_field: pg_attribute row for attoid ", resource()};
             what.append(std::to_string(static_cast<unsigned>(attoid)).c_str());

@@ -711,7 +711,6 @@ TEST_CASE("services::disk::persistence::test_commit_clock_restored_across_restar
                                                         /*has_default*/ false,
                                                         /*is_dropped*/ false,
                                                         /*typspec*/ std::string{},
-                                                        /*defspec*/ std::string{},
                                                         /*added_at_commit_id*/ kPersistedCommitId,
                                                         /*dropped_at_commit_id*/ 0);
         std::vector<components::pg_catalog_append_range_t> appends;

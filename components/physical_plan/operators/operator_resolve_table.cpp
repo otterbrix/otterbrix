@@ -37,7 +37,7 @@ namespace components::operators {
             std::int32_t chunk_position{-1}; // storage chunk column index
             bool attnotnull{false};
             bool atthasdefault{false};
-            std::string attdefspec;
+            std::string adbin;
         };
 
         // A keyed read answers exactly these columns, in this order.
@@ -514,41 +514,45 @@ namespace components::operators {
                                                 std::pmr::string{std::move(msg), resource_}});
                         co_return;
                     }
+                    namespace col = catalog::pg_attribute_col;
                     for (uint64_t i = 0; i < chunk.size(); ++i) {
                         // Drop tombstones (attisdropped=true).
-                        if (!chunk.is_null(7, i) && chunk.get_value<bool>(7, i)) {
+                        if (!chunk.is_null(col::attisdropped, i) && chunk.get_value<bool>(col::attisdropped, i)) {
                             continue;
                         }
                         // A NULL cell (pre-backfill row) is passed through — its insert_id already filtered it.
-                        if (!chunk.is_null(10, i)) {
-                            auto added_at = static_cast<uint64_t>(chunk.get_value<std::int64_t>(10, i));
+                        if (!chunk.is_null(col::added_at_commit_id, i)) {
+                            auto added_at =
+                                static_cast<uint64_t>(chunk.get_value<std::int64_t>(col::added_at_commit_id, i));
                             if (added_at > snapshot_start_time) {
                                 continue; // column added after our snapshot — invisible
                             }
                         }
-                        if (!chunk.is_null(11, i)) {
-                            auto dropped_at = static_cast<uint64_t>(chunk.get_value<std::int64_t>(11, i));
+                        if (!chunk.is_null(col::dropped_at_commit_id, i)) {
+                            auto dropped_at =
+                                static_cast<uint64_t>(chunk.get_value<std::int64_t>(col::dropped_at_commit_id, i));
                             if (dropped_at != 0 && dropped_at <= snapshot_start_time) {
                                 continue; // column dropped before our snapshot
                             }
                         }
                         out_row_t row;
-                        row.attoid = chunk.is_null(0, i) ? catalog::INVALID_OID : chunk.get_value<catalog::oid_t>(0, i);
-                        if (!chunk.is_null(2, i)) {
-                            row.attname.assign(chunk.get_value<std::string_view>(2, i));
+                        row.attoid = chunk.is_null(col::attoid, i) ? catalog::INVALID_OID
+                                                                   : chunk.get_value<catalog::oid_t>(col::attoid, i);
+                        if (!chunk.is_null(col::attname, i)) {
+                            row.attname.assign(chunk.get_value<std::string_view>(col::attname, i));
                         }
-                        row.atttypid =
-                            chunk.is_null(3, i) ? catalog::INVALID_OID : chunk.get_value<catalog::oid_t>(3, i);
-                        row.attnum = chunk.is_null(4, i) ? 0 : chunk.get_value<std::int32_t>(4, i);
+                        row.atttypid = chunk.is_null(col::atttypid, i)
+                                           ? catalog::INVALID_OID
+                                           : chunk.get_value<catalog::oid_t>(col::atttypid, i);
+                        row.attnum = chunk.is_null(col::attnum, i) ? 0 : chunk.get_value<std::int32_t>(col::attnum, i);
                         // Storage column order matches pg_attribute's 1-based attnum, so chunk_position = attnum-1.
                         row.chunk_position = row.attnum > 0 ? row.attnum - 1 : -1;
-                        row.attnotnull = chunk.is_null(5, i) ? false : chunk.get_value<bool>(5, i);
-                        row.atthasdefault = chunk.is_null(6, i) ? false : chunk.get_value<bool>(6, i);
-                        if (!chunk.is_null(8, i)) {
-                            row.atttypspec.assign(chunk.get_value<std::string_view>(8, i));
-                        }
-                        if (!chunk.is_null(9, i)) {
-                            row.attdefspec.assign(chunk.get_value<std::string_view>(9, i));
+                        row.attnotnull =
+                            chunk.is_null(col::attnotnull, i) ? false : chunk.get_value<bool>(col::attnotnull, i);
+                        row.atthasdefault =
+                            chunk.is_null(col::atthasdefault, i) ? false : chunk.get_value<bool>(col::atthasdefault, i);
+                        if (!chunk.is_null(col::atttypspec, i)) {
+                            row.atttypspec.assign(chunk.get_value<std::string_view>(col::atttypspec, i));
                         }
                         rows.push_back(std::move(row));
                     }
@@ -556,6 +560,53 @@ namespace components::operators {
                 std::sort(rows.begin(), rows.end(), [](const out_row_t& lhs, const out_row_t& rhs) {
                     return lhs.attnum < rhs.attnum;
                 });
+
+                // The defaults, read in the same transaction as the columns: a table without one reads nothing more.
+                if (std::any_of(rows.begin(), rows.end(), [](const out_row_t& row) { return row.atthasdefault; })) {
+                    std::pmr::vector<std::uint64_t> ad_keys(resource_);
+                    ad_keys.emplace_back(catalog::pg_attrdef_col::adrelid);
+                    std::pmr::vector<std::uint64_t> ad_cols(resource_);
+                    ad_cols.emplace_back(catalog::pg_attrdef_col::adnum);
+                    ad_cols.emplace_back(catalog::pg_attrdef_col::adbin);
+                    auto [_ad, adf] =
+                        actor_zeta::otterbrix::send(ctx->disk_address,
+                                                    &services::disk::manager_disk_t::read_chunks_by_key,
+                                                    exec_ctx,
+                                                    catalog::well_known_oid::pg_attrdef_table,
+                                                    std::move(ad_keys),
+                                                    components::operators::make_key_chunk(resource_, table_oid),
+                                                    std::move(ad_cols));
+                    auto ad_batches_r = co_await std::move(adf);
+                    if (ad_batches_r.has_error()) {
+                        set_error(ad_batches_r.error());
+                        co_return;
+                    }
+                    for (const auto& chunk : ad_batches_r.value()) {
+                        for (uint64_t i = 0; i < chunk.size(); ++i) {
+                            if (chunk.is_null(0, i) || chunk.is_null(1, i)) {
+                                continue;
+                            }
+                            const auto adnum = chunk.get_value<std::int32_t>(0, i);
+                            for (auto& row : rows) {
+                                if (row.atthasdefault && row.attnum == adnum) {
+                                    row.adbin.assign(chunk.get_value<std::string_view>(1, i));
+                                }
+                            }
+                        }
+                    }
+                    for (const auto& row : rows) {
+                        if (row.atthasdefault && row.adbin.empty()) {
+                            std::string msg = "table resolution: column \"";
+                            msg += row.attname;
+                            msg += "\" of table \"";
+                            msg += entry.written.collection.t;
+                            msg += "\" has a default and no pg_attrdef row";
+                            set_error(core::error_t{core::error_code_t::data_corruption,
+                                                    std::pmr::string{std::move(msg), resource_}});
+                            co_return;
+                        }
+                    }
+                }
             }
 
             components::logical_plan::resolved_table_metadata_t md;
@@ -575,7 +626,7 @@ namespace components::operators {
                 cm.atttypid = row.atttypid;
                 cm.attnotnull = row.attnotnull;
                 cm.atthasdefault = row.atthasdefault;
-                cm.attdefspec = row.attdefspec;
+                cm.adbin = row.adbin;
                 cm.atttypspec = row.atttypspec;
                 if (!row.atttypspec.empty()) {
                     auto cm_type_r = catalog::decode_type_spec(resource_, row.atttypspec);

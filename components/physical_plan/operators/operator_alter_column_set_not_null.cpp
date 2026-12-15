@@ -81,8 +81,7 @@ namespace components::operators {
             components::pg_attribute_commit_id_backfill_t::kind_t::not_null_at,
             table_oid_,
             std::string{},
-            std::string{},
-            components::types::complex_logical_type{}});
+            std::string{}});
 
         const auto text_of = [&row, i](uint64_t column) {
             return row.is_null(column, i) ? std::string{} : std::string{row.get_value<std::string_view>(column, i)};
@@ -98,7 +97,6 @@ namespace components::operators {
             !row.is_null(col::atthasdefault, i) && row.get_value<bool>(col::atthasdefault, i),
             /*is_dropped=*/false,
             text_of(col::atttypspec),
-            text_of(col::attdefspec),
             row.is_null(col::added_at_commit_id, i) ? 0 : row.get_value<std::int64_t>(col::added_at_commit_id, i),
             /*dropped_at_commit_id=*/0);
 

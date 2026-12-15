@@ -695,6 +695,9 @@ namespace components::planner {
                     add->set_table_oid(table_oid);
                     auto column = sub.column;
                     column.set_attoid(oid_batch.allocate());
+                    if (catalog::stores_attrdef(column)) {
+                        add->set_attrdef_oid(oid_batch.allocate());
+                    }
                     add->set_column(std::move(column));
                     seq->append_child(add);
                 } else if (sub.kind == logical_plan::alter_table_kind::rename_column) {
@@ -834,10 +837,14 @@ namespace components::planner {
         }
         switch (node->type()) {
             case nt::create_collection_t: {
-                // pg_class + one per column + one per child constraint (rewrite_create_table allocates one each),
-                // and a table's row type and its array type (a computed table, without columns, has none).
+                // pg_class + one per column + one per pg_attrdef row + one per child constraint (rewrite_create_table
+                // allocates one each), and a table's row type and its array type (a computed table, without columns,
+                // has none).
                 const auto* cc = static_cast<const logical_plan::node_create_collection_t*>(node);
-                std::size_t need = std::size_t{1} + cc->column_definitions().size();
+                std::size_t need = std::size_t{1} + cc->column_definitions().size() +
+                                   static_cast<std::size_t>(std::count_if(cc->column_definitions().begin(),
+                                                                          cc->column_definitions().end(),
+                                                                          catalog::stores_attrdef));
                 if (!cc->column_definitions().empty() || !cc->target().connection.t.empty()) {
                     need += 2;
                 }
@@ -879,12 +886,15 @@ namespace components::planner {
             case nt::create_constraint_t:
                 return 1;
             case nt::alter_table_t: {
-                // ADD COLUMN: the new column's attoid.
+                // ADD COLUMN: the new column's attoid, and its pg_attrdef row's oid when it has a DEFAULT.
                 const auto& subcommands = static_cast<const logical_plan::node_alter_table_t*>(node)->subcommands();
-                return static_cast<std::size_t>(
-                    std::count_if(subcommands.begin(), subcommands.end(), [](const auto& sub) {
-                        return sub.kind == logical_plan::alter_table_kind::add_column;
-                    }));
+                std::size_t need = 0;
+                for (const auto& sub : subcommands) {
+                    if (sub.kind == logical_plan::alter_table_kind::add_column) {
+                        need += catalog::stores_attrdef(sub.column) ? std::size_t{2} : std::size_t{1};
+                    }
+                }
+                return need;
             }
             default:
                 // DROP * / DML / non-DDL — no pre-allocated OIDs.

@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-// pg_attribute.attdefspec and atttypspec are persisted. These tests pin today's exact text; a round trip alone
+// pg_attrdef.adbin (its value part) and atttypspec are persisted. These tests pin today's exact text; a round trip alone
 // stays green when encoder and decoder change together and old databases stop opening.
 
 using namespace components::catalog;
@@ -90,6 +90,45 @@ TEST_CASE("catalog golden: DEFAULT scalars") {
     auto text = decode_spec(complex_logical_type{logical_type::TEXT}, "V012303000000616263");
     REQUIRE(text.has_value());
     REQUIRE(text->get_value<std::string_view>(0) == "abc");
+}
+
+// adbin: the value's type in the type-spec grammar (a built-in scalar by name), '|', then the DEFAULT spec.
+TEST_CASE("catalog golden: pg_attrdef adbin") {
+    SECTION("scalar") {
+        auto adbin = encode_adbin(arena(), scalar(std::int64_t{42}));
+        REQUIRE_FALSE(adbin.has_error());
+        REQUIRE(adbin.value() == "int8|V010E2A00000000000000");
+        auto back = decode_adbin(arena(), complex_logical_type{logical_type::BIGINT}, adbin.value());
+        REQUIRE_FALSE(back.has_error());
+        REQUIRE(back.value().get_value<std::int64_t>(0) == 42);
+    }
+    SECTION("DECIMAL names its width and scale") {
+        const auto type = make_decimal(10, 2);
+        auto adbin = encode_adbin(arena(), vec::make_decimal(arena(), type, 1234));
+        REQUIRE_FALSE(adbin.has_error());
+        REQUIRE(adbin.value() == "numeric(10,2)|V0116D204000000000000");
+        auto back = decode_adbin(arena(), type, adbin.value());
+        REQUIRE_FALSE(back.has_error());
+        REQUIRE(back.value().get_value<std::int64_t>(0) == 1234);
+    }
+    SECTION("STRUCT") {
+        std::pmr::vector<complex_logical_type> fields{arena()};
+        fields.emplace_back(complex_logical_type{logical_type::BIGINT, "a"});
+        fields.emplace_back(complex_logical_type{logical_type::TEXT, "b"});
+        const auto type = complex_logical_type::create_struct("s", fields);
+        const vec::vector_t values[] = {scalar(std::int64_t{42}), scalar(std::string{"x"})};
+        auto adbin = encode_adbin(arena(), vec::make_struct(arena(), type, values));
+        REQUIRE_FALSE(adbin.has_error());
+        REQUIRE(adbin.value() == "STRUCT(s,a:int8,b:text)|V0164010E2A0000000000000001230100000078");
+    }
+    SECTION("a column of another type refuses it") {
+        auto back = decode_adbin(arena(), complex_logical_type{logical_type::INTEGER}, "int8|V010E2A00000000000000");
+        REQUIRE(back.has_error());
+    }
+    SECTION("a NULL DEFAULT has none") {
+        auto adbin = encode_adbin(arena(), vec::make_null(arena(), complex_logical_type{logical_type::BIGINT}));
+        REQUIRE(adbin.has_error());
+    }
 }
 
 TEST_CASE("catalog golden: DEFAULT DECIMAL carries no width/scale") {

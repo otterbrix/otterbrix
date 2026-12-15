@@ -458,20 +458,20 @@ namespace services::disk {
                             const auto att_type = catalog::pg_attribute_type_of(col.type(), catalog::INVALID_OID);
                             const std::string typspec = catalog::encode_type_spec(col.type());
                             auto row = make_row(resource(), att_def->columns, [&](data_chunk_t& chunk, auto*) {
-                                chunk.set_value(0, 0, attoid);
-                                chunk.set_value(1, 0, def.relation_oid);
-                                chunk.set_value(2, 0, std::string_view{col.name()});
-                                chunk.set_value(3, 0, att_type.atttypid);
-                                chunk.set_value(4, 0, attnum);
-                                chunk.set_value(5, 0, col.is_not_null());
-                                chunk.set_value(6, 0, false); // atthasdefault: system columns carry none
-                                chunk.set_value(7, 0, false); // attisdropped
-                                chunk.set_value(8, 0, std::string_view{typspec});
-                                chunk.set_value(9, 0, std::string_view{});
-                                chunk.set_value(10, 0, std::int64_t{0}); // added_at_commit_id
-                                chunk.set_value(11, 0, std::int64_t{0}); // dropped_at_commit_id
-                                chunk.set_value(catalog::pg_attribute_col::atttypmod, 0, att_type.atttypmod);
-                                chunk.set_value(catalog::pg_attribute_col::attndims, 0, att_type.attndims);
+                                namespace att = catalog::pg_attribute_col;
+                                chunk.set_value(att::attoid, 0, attoid);
+                                chunk.set_value(att::attrelid, 0, def.relation_oid);
+                                chunk.set_value(att::attname, 0, std::string_view{col.name()});
+                                chunk.set_value(att::atttypid, 0, att_type.atttypid);
+                                chunk.set_value(att::attnum, 0, attnum);
+                                chunk.set_value(att::attnotnull, 0, col.is_not_null());
+                                chunk.set_value(att::atthasdefault, 0, false); // system columns carry none
+                                chunk.set_value(att::attisdropped, 0, false);
+                                chunk.set_value(att::atttypspec, 0, std::string_view{typspec});
+                                chunk.set_value(att::added_at_commit_id, 0, std::int64_t{0});
+                                chunk.set_value(att::dropped_at_commit_id, 0, std::int64_t{0});
+                                chunk.set_value(att::atttypmod, 0, att_type.atttypmod);
+                                chunk.set_value(att::attndims, 0, att_type.attndims);
                             });
                             seed_row(pg_attribute_oid, att_def->name, row);
                             ++written;
@@ -1269,8 +1269,8 @@ namespace services::disk {
     core::result_wrapper_t<std::uint64_t> manager_disk_t::max_persisted_commit_id_sync(const bootstrap_t& boot) {
         OTB_ZONE_N("disk::bootstrap::max_persisted_commit_id");
         // pg_attribute is the only system table carrying commit-id columns.
-        constexpr std::size_t kAddedAtCol = 10;
-        constexpr std::size_t kDroppedAtCol = 11;
+        constexpr std::size_t kAddedAtCol = catalog::pg_attribute_col::added_at_commit_id;
+        constexpr std::size_t kDroppedAtCol = catalog::pg_attribute_col::dropped_at_commit_id;
 
         auto* entry = boot_entry(boot, pg_attribute_oid);
         if (entry == nullptr || entry->storage == nullptr) {
@@ -1756,7 +1756,7 @@ namespace services::disk {
         OTB_ZONE_N("disk::bootstrap::collect_catalog_columns");
         // attnotnull is the storage's NOT NULL: the file's flag is only as new as its last checkpoint.
         namespace att = catalog::pg_attribute_col;
-        // Uses the widest ordinal read below, not a hand-written count — a literal `< 9` once left attdefspec out.
+        // Uses the widest ordinal read below, not a hand-written count.
         constexpr std::uint64_t widest_read = att::dropped_at_commit_id;
         struct catalog_col_t {
             std::int32_t attnum{0};
@@ -1766,6 +1766,7 @@ namespace services::disk {
             uint64_t added_at{0};
             uint64_t dropped_at{components::table::NOT_DELETED_ID};
             bool not_null{false};
+            bool has_default{false};
             // Decoded on resource_, not the scan's local arena, since the value outlives this function.
             std::optional<components::vector::vector_t> default_value;
         };
@@ -1828,6 +1829,8 @@ namespace services::disk {
                     }
                     rc.attnum = chunk.is_null(att::attnum, i) ? 0 : chunk.get_value<std::int32_t>(att::attnum, i);
                     rc.not_null = !chunk.is_null(att::attnotnull, i) && chunk.get_value<bool>(att::attnotnull, i);
+                    rc.has_default =
+                        !chunk.is_null(att::atthasdefault, i) && chunk.get_value<bool>(att::atthasdefault, i);
                     std::string typspec;
                     if (!chunk.is_null(att::atttypspec, i)) {
                         auto typspec_v = chunk.get_value<std::string_view>(att::atttypspec, i);
@@ -1856,23 +1859,59 @@ namespace services::disk {
                     if (!rc.name.empty() && !rc.type.has_alias()) {
                         rc.type.set_alias(rc.name);
                     }
-                    // The default is part of the schema: dropping it on load reads NULL until the first INSERT.
-                    if (!chunk.is_null(att::attdefspec, i)) {
-                        auto defspec_v = chunk.get_value<std::string_view>(att::attdefspec, i);
-                        std::string defspec(defspec_v.data(), defspec_v.size());
-                        auto def_ec = catalog::decode_default_spec(resource_, rc.type, defspec, rc.default_value);
-                        if (def_ec.contains_error()) {
+                    raw_by_relid[relid].push_back(std::move(rc));
+                }
+            }
+        }
+        // The default is part of the schema: dropping it on load reads NULL until the first INSERT.
+        if (auto* attrdef_entry = boot_entry(boot, catalog::well_known_oid::pg_attrdef_table);
+            attrdef_entry != nullptr && attrdef_entry->table_storage.table().calculate_size() != 0) {
+            namespace ad = catalog::pg_attrdef_col;
+            auto& attrdef_table = attrdef_entry->table_storage.table();
+            core::pmr::otterbrix_resource scan_resource;
+            std::vector<components::table::storage_index_t> col_indices;
+            col_indices.emplace_back(static_cast<int64_t>(ad::adrelid));
+            col_indices.emplace_back(static_cast<int64_t>(ad::adnum));
+            col_indices.emplace_back(static_cast<int64_t>(ad::adbin));
+            components::table::table_scan_state scan_state(&scan_resource);
+            attrdef_table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
+            auto chunk_types = read_types(attrdef_table, col_indices, &scan_resource);
+            while (true) {
+                components::vector::data_chunk_t chunk(&scan_resource,
+                                                       chunk_types,
+                                                       components::vector::DEFAULT_VECTOR_CAPACITY);
+                attrdef_table.scan(chunk, scan_state);
+                if (chunk.size() == 0) {
+                    break;
+                }
+                for (uint64_t i = 0; i < chunk.size(); ++i) {
+                    if (chunk.is_null(0, i) || chunk.is_null(1, i) || chunk.is_null(2, i)) {
+                        continue;
+                    }
+                    const auto relid = chunk.get_value<catalog::oid_t>(0, i);
+                    auto found = raw_by_relid.find(relid);
+                    if (found == raw_by_relid.end()) {
+                        continue;
+                    }
+                    const auto adnum = chunk.get_value<std::int32_t>(1, i);
+                    for (auto& rc : found->second) {
+                        if (!rc.has_default || rc.attnum != adnum) {
+                            continue;
+                        }
+                        auto decoded =
+                            catalog::decode_adbin(resource_, rc.type, chunk.get_value<std::string_view>(2, i));
+                        if (decoded.has_error()) {
                             auto log = log_;
                             error(log,
                                   "manager_disk_t::collect_catalog_columns_sync: relid={} column '{}' "
-                                  "attdefspec is unreadable: {}",
+                                  "pg_attrdef.adbin is unreadable: {}",
                                   static_cast<unsigned>(relid),
                                   rc.name,
-                                  def_ec.what);
-                            rc.default_value.reset();
+                                  decoded.error().what);
+                            continue;
                         }
+                        rc.default_value.emplace(std::move(decoded.value()));
                     }
-                    raw_by_relid[relid].push_back(std::move(rc));
                 }
             }
         }

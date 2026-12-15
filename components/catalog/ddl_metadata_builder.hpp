@@ -21,8 +21,9 @@
 
 namespace components::catalog {
 
-    // oid_batch needs >= 1+N OIDs (table + one attoid per column); `columns` is mutated in place
-    // to mint each new attoid, which physical storage and .otbx serialization rely on downstream.
+    // oid_batch needs >= 1+N OIDs (table + one attoid per column) and one more per column whose DEFAULT is a pg_attrdef
+    // row (stores_attrdef); `columns` is mutated in place to mint each new attoid, which physical storage and .otbx
+    // serialization rely on downstream.
     std::vector<catalog_write_t> build_create_table_writes(std::pmr::memory_resource* resource,
                                                            const std::string& dbname,
                                                            const std::string& relname,
@@ -189,9 +190,17 @@ namespace components::catalog {
                                                 bool has_default,
                                                 bool is_dropped,
                                                 const std::string& typspec,
-                                                const std::string& defspec,
                                                 std::int64_t added_at_commit_id = 0,
                                                 std::int64_t dropped_at_commit_id = 0);
+
+    // A column's DEFAULT: its pg_attrdef row and the row's pg_depend 'a' edges, to the column (DROP COLUMN takes it)
+    // and to the table (DROP TABLE takes it).
+    std::vector<catalog_write_t> build_attrdef_writes(std::pmr::memory_resource* resource,
+                                                      oid_t attrdef_oid,
+                                                      oid_t table_oid,
+                                                      oid_t attoid,
+                                                      std::int32_t attnum,
+                                                      const std::string& adbin);
 
     vector::data_chunk_t build_pg_index_row(std::pmr::memory_resource* resource,
                                             oid_t index_oid,

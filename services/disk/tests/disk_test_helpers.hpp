@@ -669,7 +669,6 @@ namespace disk_test_helpers {
                                                    false,
                                                    false,
                                                    false,
-                                                   "",
                                                    "");
         auto rng = append_ok(fx.invoke(&manager_disk_t::append_pg_catalog_row, auto_ctx(), pg_attr, std::move(row)));
         std::vector<components::pg_catalog_append_range_t> appends_local;

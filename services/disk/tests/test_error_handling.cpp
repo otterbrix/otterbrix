@@ -147,8 +147,7 @@ TEST_CASE("services::disk::error::duplicate_column_name_refused_at_write") {
                                                /*not_null*/ false,
                                                /*has_default*/ false,
                                                /*is_dropped*/ false,
-                                               /*typspec*/ std::string{},
-                                               /*defspec*/ std::string{});
+                                               /*typspec*/ std::string{});
     auto second = fx.invoke(&manager_disk_t::append_pg_catalog_row,
                             fx.ctx(),
                             catalog::well_known_oid::pg_attribute_table,

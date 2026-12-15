@@ -13,6 +13,12 @@ using ints = std::vector<int64_t>;
 
 namespace {
     ints values(session_t& session) { return column<int64_t>(session.run("SELECT v FROM db.t ORDER BY id;")); }
+
+    ints attrdefs(session_t& session) {
+        return column<int64_t>(
+            session.run("SELECT CAST(adnum AS bigint) FROM pg_catalog.pg_attrdef WHERE adrelid = "
+                        "(SELECT oid FROM pg_catalog.pg_class WHERE relname = 't') ORDER BY adnum;"));
+    }
 } // namespace
 
 TEST_CASE("integration::cpp::concurrency::ddl_visibility::interleaved", "[interleaved]") {
@@ -64,6 +70,47 @@ TEST_CASE("integration::cpp::concurrency::ddl_visibility::interleaved", "[interl
             {alterer, "COMMIT;"},
             {other, "SELECT v FROM db.t;", fails},
         });
+    }
+    SECTION("an open ADD COLUMN's DEFAULT is its own") {
+        interleaved({
+            {alterer, "BEGIN;"},
+            {alterer, "ALTER TABLE db.t ADD COLUMN extra bigint DEFAULT 7;"},
+        });
+        CHECK(attrdefs(alterer) == ints{3});
+        CHECK(attrdefs(other).empty());
+        SECTION("until it commits") {
+            require_ok(alterer, "COMMIT;");
+            CHECK(attrdefs(other) == ints{3});
+        }
+        SECTION("and a rollback removes it") {
+            require_ok(alterer, "ROLLBACK;");
+            CHECK(attrdefs(alterer).empty());
+            CHECK(attrdefs(other).empty());
+        }
+    }
+    SECTION("a rollback to a savepoint removes the DEFAULT added after it") {
+        interleaved({
+            {alterer, "BEGIN;"},
+            {alterer, "SAVEPOINT before_add;"},
+            {alterer, "ALTER TABLE db.t ADD COLUMN extra bigint DEFAULT 7;"},
+            {alterer, "ROLLBACK TO SAVEPOINT before_add;"},
+        });
+        CHECK(attrdefs(alterer).empty());
+        require_ok(alterer, "COMMIT;");
+        CHECK(attrdefs(other).empty());
+    }
+    SECTION("an open DROP COLUMN leaves its DEFAULT to others until it commits") {
+        require_ok(alterer, "ALTER TABLE db.t ADD COLUMN extra bigint DEFAULT 7;");
+        interleaved({
+            {alterer, "BEGIN;"},
+            {alterer, "ALTER TABLE db.t DROP COLUMN extra;"},
+            {other, "INSERT INTO db.t (id, v) VALUES (4, 40);"},
+        });
+        CHECK(attrdefs(alterer).empty());
+        CHECK(attrdefs(other) == ints{3});
+        CHECK(column<int64_t>(other.run("SELECT extra FROM db.t WHERE id = 4;")) == ints{7});
+        require_ok(alterer, "COMMIT;");
+        CHECK(attrdefs(other).empty());
     }
     SECTION("rows written beside an open ADD COLUMN take its default") {
         std::string add;

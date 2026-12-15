@@ -14,6 +14,7 @@ namespace components::operators {
                                     log_t log,
                                     components::catalog::oid_t table_oid,
                                     components::table::column_definition_t column,
+                                    components::catalog::oid_t attrdef_oid,
                                     components::table::storage_address_t address);
 
         // Sourceless sink leaf driven via the bottom-up needs_async_finalize pass; push()/finalize() default to no-ops.
@@ -24,6 +25,7 @@ namespace components::operators {
     private:
         components::catalog::oid_t table_oid_;
         components::table::column_definition_t column_;
+        components::catalog::oid_t attrdef_oid_;
         components::table::storage_address_t address_;
     };
 

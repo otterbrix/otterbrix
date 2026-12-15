@@ -65,6 +65,7 @@ namespace components::catalog {
         inline constexpr oid_t pg_class_table{1259};
         inline constexpr oid_t pg_database_table{1262};
         inline constexpr oid_t pg_sequence_table{2224};
+        inline constexpr oid_t pg_attrdef_table{2604};
         inline constexpr oid_t pg_cast_table{2605};
         inline constexpr oid_t pg_constraint_table{2606};
         inline constexpr oid_t pg_depend_table{2608};

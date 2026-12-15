@@ -563,7 +563,7 @@ TEST_CASE("services::dispatcher::alter_add_column_default_is_coerced_like_create
         CHECK(cell9.value() == 7);
     }
 
-    // attdefspec checks a stored logical tag byte against the column type before reading anything else.
+    // The default spec checks a stored logical tag byte against the column type before reading anything else.
     {
         const auto bigint_seven = components::vector::make_scalar(mr.get(), static_cast<int64_t>(7));
         std::string spec;
@@ -630,7 +630,7 @@ TEST_CASE("services::dispatcher::default_fills_every_row_of_a_large_insert") {
 // still round-trip. Before the tag byte, 50 of the 240 were accepted silently as a valid
 // value of the wrong type (bit-pattern reinterpretation, not relabelling); the other 190 were
 // only caught because their widths happened to disagree.
-TEST_CASE("services::dispatcher::attdefspec_type_tag_refuses_every_wrong_type_pair") {
+TEST_CASE("services::dispatcher::default_spec_type_tag_refuses_every_wrong_type_pair") {
     auto mr = std::make_unique<core::pmr::otterbrix_resource>();
     auto* resource = mr.get();
     namespace vec = components::vector;
@@ -712,7 +712,7 @@ TEST_CASE("services::dispatcher::attdefspec_type_tag_refuses_every_wrong_type_pa
 }
 
 // NULL carries no tag (presence 0 ends the value), and nested values carry the tag at EVERY level.
-TEST_CASE("services::dispatcher::attdefspec_type_tag_spares_null_and_reaches_every_leaf") {
+TEST_CASE("services::dispatcher::default_spec_type_tag_spares_null_and_reaches_every_leaf") {
     auto mr = std::make_unique<core::pmr::otterbrix_resource>();
     auto* resource = mr.get();
     namespace vec = components::vector;

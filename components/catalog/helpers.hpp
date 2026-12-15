@@ -61,12 +61,17 @@ namespace components::catalog {
         constexpr std::uint64_t atthasdefault = 6;
         constexpr std::uint64_t attisdropped = 7;
         constexpr std::uint64_t atttypspec = 8;
-        constexpr std::uint64_t attdefspec = 9;
-        constexpr std::uint64_t added_at_commit_id = 10;
-        constexpr std::uint64_t dropped_at_commit_id = 11;
-        constexpr std::uint64_t atttypmod = 12;
-        constexpr std::uint64_t attndims = 13;
+        constexpr std::uint64_t added_at_commit_id = 9;
+        constexpr std::uint64_t dropped_at_commit_id = 10;
+        constexpr std::uint64_t atttypmod = 11;
+        constexpr std::uint64_t attndims = 12;
     } // namespace pg_attribute_col
+    namespace pg_attrdef_col {
+        constexpr std::uint64_t oid = 0;
+        constexpr std::uint64_t adrelid = 1;
+        constexpr std::uint64_t adnum = 2;
+        constexpr std::uint64_t adbin = 3;
+    } // namespace pg_attrdef_col
 
     // atttypid/atttypmod/attndims of a pg_attribute row read with every column: what a rewrite of the row carries.
     pg_attribute_type_t pg_attribute_type_in(const vector::data_chunk_t& chunk, std::uint64_t row);

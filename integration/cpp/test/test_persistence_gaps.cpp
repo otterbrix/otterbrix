@@ -16,7 +16,7 @@
 // 2. Column DEFAULTs used to be re-applied from a storage-layer column list rebuilt from
 //    pg_attribute WITHOUT defaults on restart, so a default silently became NULL after the
 //    first session. Fixed by stamping the value onto node_insert above the journal
-//    (build_insert_fill_list, reading pg_attribute.attdefspec) before operator_insert appends.
+//    (build_insert_fill_list, reading pg_attrdef.adbin) before operator_insert appends.
 // 3. A freshly created, never-checkpointed .otbx (meta_block == INVALID_INDEX) must still load
 //    and expose an empty table after a simulated crash.
 

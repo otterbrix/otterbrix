@@ -52,6 +52,10 @@ namespace components::logical_plan {
         components::catalog::oid_t attoid() const noexcept { return attoid_; }
         void set_attoid(components::catalog::oid_t a) noexcept { attoid_ = a; }
 
+        // ADD COLUMN: the pg_attrdef row's oid of a column whose DEFAULT is stored (catalog::stores_attrdef).
+        components::catalog::oid_t attrdef_oid() const noexcept { return attrdef_oid_; }
+        void set_attrdef_oid(components::catalog::oid_t oid) noexcept { attrdef_oid_ = oid; }
+
         bool computed() const noexcept { return computed_; }
         void set_computed(bool v) noexcept { computed_ = v; }
         const std::pmr::vector<components::table::column_definition_t>& registered_cols() const noexcept {
@@ -74,6 +78,7 @@ namespace components::logical_plan {
         // unwritten form defaults to RESTRICT (PostgreSQL parity); see node_alter_table.hpp
         components::catalog::drop_behavior_t behavior_{components::catalog::drop_behavior_t::restrict_};
         components::catalog::oid_t attoid_{components::catalog::INVALID_OID};
+        components::catalog::oid_t attrdef_oid_{components::catalog::INVALID_OID};
         bool computed_{false};
         std::pmr::vector<components::table::column_definition_t> registered_cols_;
     };

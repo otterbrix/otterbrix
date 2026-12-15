@@ -142,8 +142,7 @@ TEST_CASE("catalog::row_builders::pg_attribute_row_is_always_full_width") {
                                       /*not_null=*/true,
                                       /*has_default=*/false,
                                       /*is_dropped=*/false,
-                                      /*typspec=*/std::string{},
-                                      /*defspec=*/std::string{});
-    REQUIRE(row.column_count() == 14);
+                                      /*typspec=*/std::string{});
+    REQUIRE(row.column_count() == 13);
     REQUIRE(row.size() == 1);
 }

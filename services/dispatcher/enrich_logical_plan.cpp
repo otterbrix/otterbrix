@@ -59,19 +59,12 @@
 namespace services::dispatcher { namespace {
     using components::logical_plan::catalog_resolves_t;
 
-    // A column's DEFAULT, or a NULL of its type when it has none: the only reader of pg_attribute.attdefspec.
+    // A column's DEFAULT, or a NULL of its type when it has none.
     core::result_wrapper_t<components::vector::vector_t>
     column_default(std::pmr::memory_resource* resource,
                    const components::logical_plan::resolved_column_metadata_t& col) {
-        std::optional<components::vector::vector_t> decoded;
         if (col.atthasdefault) {
-            if (auto ec = components::catalog::decode_default_spec(resource, col.type, col.attdefspec, decoded);
-                ec.contains_error()) {
-                return ec;
-            }
-        }
-        if (decoded.has_value()) {
-            return std::move(*decoded);
+            return components::catalog::decode_adbin(resource, col.type, col.adbin);
         }
         return components::vector::make_null(resource, col.type);
     }

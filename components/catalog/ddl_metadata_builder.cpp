@@ -191,7 +191,6 @@ namespace components::catalog {
             bool has_default{false};
             bool is_dropped{false};
             std::string typspec;
-            std::string defspec;
             std::int64_t added_at_commit_id{0};
             std::int64_t dropped_at_commit_id{0};
         };
@@ -200,28 +199,28 @@ namespace components::catalog {
                                          oid_t table_oid,
                                          std::span<const attribute_row_t> rows) {
             const auto& def = system_table(pg_attribute_oid);
-            return make_pg_row_batch(resource,
-                                     def.columns,
-                                     rows.size(),
-                                     [&](pg_rows_t& c, std::pmr::memory_resource* r) {
-                                         for (std::size_t i = 0; i < rows.size(); ++i) {
-                                             const auto& a = rows[i];
-                                             set_oid(c, 0, i, a.attoid);
-                                             set_oid(c, 1, i, table_oid);
-                                             set_str(c, 2, i, a.name, r);
-                                             set_oid(c, pg_attribute_col::atttypid, i, a.type.atttypid);
-                                             set_i32(c, 4, i, a.attnum);
-                                             set_bool(c, 5, i, a.not_null);
-                                             set_bool(c, 6, i, a.has_default);
-                                             set_bool(c, 7, i, a.is_dropped);
-                                             set_str(c, 8, i, a.typspec, r);
-                                             set_str(c, 9, i, a.defspec, r);
-                                             set_i64(c, 10, i, a.added_at_commit_id);
-                                             set_i64(c, 11, i, a.dropped_at_commit_id);
-                                             set_i32(c, pg_attribute_col::atttypmod, i, a.type.atttypmod);
-                                             set_i16(c, pg_attribute_col::attndims, i, a.type.attndims);
-                                         }
-                                     });
+            return make_pg_row_batch(
+                resource,
+                def.columns,
+                rows.size(),
+                [&](pg_rows_t& c, std::pmr::memory_resource* r) {
+                    for (std::size_t i = 0; i < rows.size(); ++i) {
+                        const auto& a = rows[i];
+                        set_oid(c, pg_attribute_col::attoid, i, a.attoid);
+                        set_oid(c, pg_attribute_col::attrelid, i, table_oid);
+                        set_str(c, pg_attribute_col::attname, i, a.name, r);
+                        set_oid(c, pg_attribute_col::atttypid, i, a.type.atttypid);
+                        set_i32(c, pg_attribute_col::attnum, i, a.attnum);
+                        set_bool(c, pg_attribute_col::attnotnull, i, a.not_null);
+                        set_bool(c, pg_attribute_col::atthasdefault, i, a.has_default);
+                        set_bool(c, pg_attribute_col::attisdropped, i, a.is_dropped);
+                        set_str(c, pg_attribute_col::atttypspec, i, a.typspec, r);
+                        set_i64(c, pg_attribute_col::added_at_commit_id, i, a.added_at_commit_id);
+                        set_i64(c, pg_attribute_col::dropped_at_commit_id, i, a.dropped_at_commit_id);
+                        set_i32(c, pg_attribute_col::atttypmod, i, a.type.atttypmod);
+                        set_i16(c, pg_attribute_col::attndims, i, a.type.attndims);
+                    }
+                });
         }
 
         // Every relation is disk-backed, so relstoragemode is a write-only column, always 'd'.
@@ -323,6 +322,7 @@ namespace components::catalog {
 
         std::vector<attribute_row_t> attrs;
         attrs.reserve(columns.size());
+        std::vector<catalog_write_t> attrdef_writes;
         {
             std::int32_t attnum = 0;
             for (auto& col : columns) {
@@ -335,15 +335,24 @@ namespace components::catalog {
                 a.name = col.name();
                 a.attnum = attnum;
                 a.not_null = col.is_not_null();
-                a.has_default = col.has_default_value();
+                a.has_default = stores_attrdef(col);
                 a.typspec = encode_type_spec(col.type());
-                if (col.has_default_value()) {
+                if (a.has_default) {
                     // A DEFAULT the codec can't carry is rejected upstream; failing here means that gate was bypassed.
-                    auto encoded = encode_default_spec(resource, col.default_value(), a.defspec);
-                    assert(!encoded.contains_error() && "ungated DEFAULT reached build_create_table_writes");
-                    if (encoded.contains_error()) {
-                        a.defspec.clear();
+                    auto adbin = encode_adbin(resource, col.default_value());
+                    assert(!adbin.has_error() && "ungated DEFAULT reached build_create_table_writes");
+                    if (adbin.has_error()) {
                         a.has_default = false;
+                    } else {
+                        auto writes = build_attrdef_writes(resource,
+                                                           oid_batch.allocate(),
+                                                           table_oid,
+                                                           a.attoid,
+                                                           attnum,
+                                                           adbin.value());
+                        attrdef_writes.insert(attrdef_writes.end(),
+                                              std::make_move_iterator(writes.begin()),
+                                              std::make_move_iterator(writes.end()));
                     }
                 }
                 attrs.push_back(std::move(a));
@@ -353,6 +362,9 @@ namespace components::catalog {
         if (!attrs.empty()) {
             append_writes(result, pg_attribute_oid, make_pg_attribute_rows(resource, table_oid, attrs));
         }
+        result.insert(result.end(),
+                      std::make_move_iterator(attrdef_writes.begin()),
+                      std::make_move_iterator(attrdef_writes.end()));
 
         {
             const auto& dep_def = system_table(pg_depend_oid);
@@ -1032,7 +1044,6 @@ namespace components::catalog {
                                                 bool has_default,
                                                 bool is_dropped,
                                                 const std::string& typspec,
-                                                const std::string& defspec,
                                                 std::int64_t added_at_commit_id,
                                                 std::int64_t dropped_at_commit_id) {
         const attribute_row_t row{attoid,
@@ -1043,11 +1054,43 @@ namespace components::catalog {
                                   has_default,
                                   is_dropped,
                                   typspec,
-                                  defspec,
                                   added_at_commit_id,
                                   dropped_at_commit_id};
         return std::move(
             make_pg_attribute_rows(resource, table_oid, std::span<const attribute_row_t>{&row, 1}).chunks.front());
+    }
+
+    std::vector<catalog_write_t> build_attrdef_writes(std::pmr::memory_resource* resource,
+                                                      oid_t attrdef_oid,
+                                                      oid_t table_oid,
+                                                      oid_t attoid,
+                                                      std::int32_t attnum,
+                                                      const std::string& adbin) {
+        std::vector<catalog_write_t> result;
+        const auto& def = system_table(well_known_oid::pg_attrdef_table);
+        result.push_back(make_write(
+            well_known_oid::pg_attrdef_table,
+            make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
+                set_oid(c, pg_attrdef_col::oid, 0, attrdef_oid);
+                set_oid(c, pg_attrdef_col::adrelid, 0, table_oid);
+                set_i32(c, pg_attrdef_col::adnum, 0, attnum);
+                set_str(c, pg_attrdef_col::adbin, 0, adbin, r);
+            })));
+        result.push_back(make_write(pg_depend_oid,
+                                    build_pg_depend_row(resource,
+                                                        well_known_oid::pg_attrdef_table,
+                                                        attrdef_oid,
+                                                        well_known_oid::pg_attribute_table,
+                                                        attoid,
+                                                        deptype::auto_dep)));
+        result.push_back(make_write(pg_depend_oid,
+                                    build_pg_depend_row(resource,
+                                                        well_known_oid::pg_attrdef_table,
+                                                        attrdef_oid,
+                                                        well_known_oid::pg_class_table,
+                                                        table_oid,
+                                                        deptype::auto_dep)));
+        return result;
     }
 
     vector::data_chunk_t build_pg_index_row(std::pmr::memory_resource* resource,

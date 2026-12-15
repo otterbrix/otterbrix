@@ -70,12 +70,22 @@ namespace components::catalog {
             c.emplace_back("atthasdefault", bool_col(), true);
             c.emplace_back("attisdropped", bool_col(), true); // tombstone; attnum is never reused
             c.emplace_back("atttypspec", str_col(), false);   // non-empty only for ARRAY/DECIMAL/STRUCT/ENUM/UNKNOWN
-            c.emplace_back("attdefspec", str_col(), false);   // hex-armoured default (encode_default_spec)
             // MVCC: added_at_commit_id/dropped_at_commit_id (0=alive) gate visibility; attisdropped mirrors dropped>0.
             c.emplace_back("added_at_commit_id", i64_col(), true);
             c.emplace_back("dropped_at_commit_id", i64_col(), true);
             c.emplace_back("atttypmod", i32_col(), true); // see pg_attribute_type_of
             c.emplace_back("attndims", i16_col(), true);
+            return c;
+        }
+
+        // A column's DEFAULT, one row per column that has one; adbin is encode_adbin's. adnum has pg_attribute.attnum's
+        // type, int4, so the two join as they are.
+        std::vector<column_definition_t> pg_attrdef_columns() {
+            std::vector<column_definition_t> c;
+            c.emplace_back("oid", oid_col(), /*not_null*/ true);
+            c.emplace_back("adrelid", oid_col(), true);
+            c.emplace_back("adnum", i32_col(), true);
+            c.emplace_back("adbin", str_col(), true);
             return c;
         }
 
@@ -253,9 +263,9 @@ namespace components::catalog {
     std::span<const system_table_def_t> all_system_tables() {
         // pg_database must come first — every catalog object is scoped to a database (seeded via
         // well_known_oid::main_database, manager_disk_t::bootstrap_system_tables_sync).
-        static const std::array<system_table_def_t, 17> tables = []() {
+        static const std::array<system_table_def_t, 18> tables = []() {
             const oid_t pg_catalog = well_known_oid::pg_catalog_namespace;
-            std::array<system_table_def_t, 17> defs{{
+            std::array<system_table_def_t, 18> defs{{
                 {"pg_database", well_known_oid::pg_database_table, pg_catalog, relkind::regular, pg_database_columns()},
                 {"pg_namespace",
                  well_known_oid::pg_namespace_table,
@@ -293,6 +303,7 @@ namespace components::catalog {
                  pg_rewrite_ref_columns()},
                 {"pg_enum", well_known_oid::pg_enum_table, pg_catalog, relkind::regular, pg_enum_columns()},
                 {"pg_range", well_known_oid::pg_range_table, pg_catalog, relkind::regular, pg_range_columns()},
+                {"pg_attrdef", well_known_oid::pg_attrdef_table, pg_catalog, relkind::regular, pg_attrdef_columns()},
             }};
             // oids have no arithmetic: the counters count, each number becomes an oid.
             std::uint32_t next_attoid = static_cast<unsigned>(FIRST_SYSTEM_ATTOID);
@@ -1530,13 +1541,13 @@ namespace components::catalog {
         if (spec.front() != kDefaultSpecValue) {
             return default_spec_error(resource,
                                       core::error_code_t::data_corruption,
-                                      "pg_attribute.attdefspec is not a recognised default encoding");
+                                      "a stored DEFAULT is not a recognised default encoding");
         }
         std::pmr::string payload{resource};
         if (!read_hex(resource, spec.substr(1), payload)) {
             return default_spec_error(resource,
                                       core::error_code_t::data_corruption,
-                                      "pg_attribute.attdefspec payload is not valid hex");
+                                      "a stored DEFAULT's payload is not valid hex");
         }
         std::size_t pos = 0;
         bool ok = true;
@@ -1544,10 +1555,61 @@ namespace components::catalog {
         if (!ok || pos != payload.size()) {
             return default_spec_error(resource,
                                       core::error_code_t::data_corruption,
-                                      "pg_attribute.attdefspec does not decode against the column type");
+                                      "a stored DEFAULT does not decode against the column type");
         }
         out.emplace(std::move(value));
         return core::error_t::no_error();
+    }
+
+    namespace {
+        // The type adbin spells: a built-in scalar by its name, which atttypspec leaves out.
+        std::string adbin_type_of(const types::complex_logical_type& type) {
+            if (builtin_type_to_oid(type.type()) != INVALID_OID) {
+                return encode_type_nested(type, 0);
+            }
+            return encode_type_spec(type);
+        }
+
+        // The value part never holds it: it is kDefaultSpecValue and hex digits.
+        constexpr char kAdbinSeparator = '|';
+    } // namespace
+
+    core::result_wrapper_t<std::string> encode_adbin(std::pmr::memory_resource* resource,
+                                                     const vector::vector_t& value) {
+        if (value.is_null(0)) {
+            return default_spec_error(resource,
+                                      core::error_code_t::internal_error,
+                                      "a NULL DEFAULT has no pg_attrdef row");
+        }
+        std::string spec;
+        if (auto encoded = encode_default_spec(resource, value, spec); encoded.contains_error()) {
+            return encoded;
+        }
+        return adbin_type_of(value.type()) + kAdbinSeparator + spec;
+    }
+
+    core::result_wrapper_t<vector::vector_t> decode_adbin(std::pmr::memory_resource* resource,
+                                                          const types::complex_logical_type& column_type,
+                                                          std::string_view adbin) {
+        const auto separator = adbin.rfind(kAdbinSeparator);
+        if (separator == std::string_view::npos || adbin.substr(0, separator) != adbin_type_of(column_type)) {
+            return default_spec_error(resource,
+                                      core::error_code_t::data_corruption,
+                                      "pg_attrdef.adbin is not a DEFAULT of the column's type");
+        }
+        std::optional<vector::vector_t> decoded;
+        if (auto ec = decode_default_spec(resource, column_type, adbin.substr(separator + 1), decoded);
+            ec.contains_error()) {
+            return ec;
+        }
+        if (!decoded.has_value() || decoded->is_null(0)) {
+            return default_spec_error(resource, core::error_code_t::data_corruption, "pg_attrdef.adbin holds no value");
+        }
+        return std::move(*decoded);
+    }
+
+    bool stores_attrdef(const table::column_definition_t& column) {
+        return column.has_default_value() && !column.default_value().is_null(0);
     }
 
 } // namespace components::catalog

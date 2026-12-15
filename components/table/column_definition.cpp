@@ -72,6 +72,7 @@ namespace components::table {
         , not_null_sub_id_(other.not_null_sub_id_)
         , not_null_(other.not_null_)
         , default_value_(copy_default(other.default_value_))
+        , default_text_(other.default_text_)
         , tags_(other.tags_) {}
 
     column_definition_t& column_definition_t::operator=(const column_definition_t& other) {
@@ -93,7 +94,12 @@ namespace components::table {
 
     void column_definition_t::set_default_value(std::optional<vector::vector_t>&& default_value) {
         default_value_ = std::move(default_value);
+        default_text_.clear();
     }
+
+    const std::string& column_definition_t::default_text() const { return default_text_; }
+
+    void column_definition_t::set_default_text(std::string text) { default_text_ = std::move(text); }
 
     bool column_definition_t::is_not_null() const { return not_null_; }
     void column_definition_t::set_not_null(bool v) { not_null_ = v; }

@@ -60,3 +60,49 @@ TEST_CASE("integration::cpp::pg_attrdef::rows_follow_the_columns") {
         CHECK(db.strings(session, "SELECT b FROM s.t WHERE id = 2;") == strings{"x"});
     }
 }
+
+// The text is PostgreSQL's for a constant of the column's type (ruleutils.c get_const_expr).
+TEST_CASE("integration::cpp::pg_attrdef::pg_get_expr") {
+    session_sql::fixture_t db("test_pg_attrdef/pg_get_expr");
+    const otterbrix::session_id_t session;
+    db.ok(session, "CREATE SCHEMA s;");
+    db.ok(session,
+          "CREATE TABLE s.t (a integer DEFAULT 42, b integer DEFAULT -1, c bigint DEFAULT 42, d text DEFAULT 'it''s', "
+          "e boolean DEFAULT true, f numeric(10, 2) DEFAULT 1.5, g date DEFAULT '2020-01-01', h double precision "
+          "DEFAULT 1.5, i bigint DEFAULT NULL, j bigint);");
+    const std::string column_default = "SELECT column_default FROM information_schema.columns WHERE table_name = 't' "
+                                       "AND column_default IS NOT NULL ORDER BY ordinal_position;";
+    const strings rendered{"42",
+                           "'-1'::integer",
+                           "'42'::bigint",
+                           "'it''s'::text",
+                           "true",
+                           "1.50::numeric(10,2)",
+                           "'2020-01-01'::date",
+                           "'1.5'::double precision"};
+    CHECK(db.strings(session, column_default) == rendered);
+    CHECK(db.strings(session, "SELECT pg_get_expr(adbin, adrelid) FROM pg_catalog.pg_attrdef" + of_t) == rendered);
+    CHECK(db.strings(session,
+                     "SELECT column_name FROM information_schema.columns WHERE table_name = 't' AND column_default IS "
+                     "NULL ORDER BY ordinal_position;") == strings{"i", "j"});
+
+    SECTION("ADD COLUMN") {
+        db.ok(session, "ALTER TABLE s.t ADD COLUMN k text DEFAULT 'a|b';");
+        CHECK(db.strings(session,
+                         "SELECT column_default FROM information_schema.columns WHERE table_name = 't' AND "
+                         "column_name = 'k';") == strings{"'a|b'::text"});
+        db.ok(session, "INSERT INTO s.t (j) VALUES (1);");
+        CHECK(db.strings(session, "SELECT k FROM s.t;") == strings{"a|b"});
+    }
+    SECTION("composite") {
+        db.ok(session, "CREATE TYPE s.pair_t AS (x integer, y text);");
+        db.ok(session, "ALTER TABLE s.t ADD COLUMN p s.pair_t DEFAULT ROW(1, 'a b');");
+        CHECK(db.strings(session,
+                         "SELECT column_default FROM information_schema.columns WHERE table_name = 't' AND "
+                         "column_name = 'p';") == strings{"'(1,\"a b\")'::pair_t"});
+    }
+    SECTION("restart") {
+        db.restart();
+        CHECK(db.strings(session, column_default) == rendered);
+    }
+}

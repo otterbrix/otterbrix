@@ -1729,6 +1729,86 @@ namespace services::dispatcher {
             std::pmr::string{"type: \'" + written.to_string() + "\' is not registered in catalog", resource});
     }
 
+    namespace {
+        // pg_get_expr's text for a DEFAULT: PostgreSQL's rule for a constant of the column's type
+        // (ruleutils.c get_const_expr) -- integer, a numeral numeric and boolean read bare, anything else is a
+        // quoted literal; integer, numeric and every other type but boolean carry their ::type label.
+        core::error_t render_default_text(std::pmr::memory_resource* resource,
+                                          const components::casts::cast_registry_t* cast_registry,
+                                          const components::graph_execution_context& execution_context,
+                                          components::table::column_definition_t& column) {
+            using components::types::logical_type;
+            const auto& type = column.type();
+            const components::types::complex_logical_type text_type{logical_type::TEXT};
+            components::vector::vector_t rendered{resource, text_type, 1};
+            if (type.type() == logical_type::TEXT) {
+                rendered.set_value(0, column.default_value().get_value<std::string_view>(0));
+            } else {
+                auto to_text = cast_registry->resolve(type, text_type, components::casts::cast_type::explicit_only);
+                if (!to_text.has_value()) {
+                    return core::error_t(
+                        core::error_code_t::datatype_mismatch,
+                        std::pmr::string{"DEFAULT for column '" + column.name() + "' has no text form for pg_get_expr",
+                                         resource});
+                }
+                auto error = (*to_text)(components::casts::cast_kind::cast,
+                                        column.default_value(),
+                                        &rendered,
+                                        execution_context,
+                                        1);
+                if (error.contains_error()) {
+                    return error;
+                }
+            }
+            const auto value = rendered.get_value<std::string_view>(0);
+
+            std::string sql;
+            bool labelled = true;
+            const auto quote = [&sql, value] {
+                sql.push_back('\'');
+                for (const char symbol : value) {
+                    if (symbol == '\'') {
+                        sql.push_back(symbol);
+                    }
+                    sql.push_back(symbol);
+                }
+                sql.push_back('\'');
+            };
+            switch (type.type()) {
+                case logical_type::INTEGER:
+                    if (!value.empty() && value.front() != '-') {
+                        sql.assign(value);
+                        labelled = false;
+                    } else {
+                        quote();
+                    }
+                    break;
+                case logical_type::DECIMAL:
+                    // A numeric carries its (p,s) typmod, so it is labelled either way.
+                    if (!value.empty() && value.front() >= '0' && value.front() <= '9' &&
+                        value.find_first_of("eE.") != std::string_view::npos) {
+                        sql.assign(value);
+                    } else {
+                        quote();
+                    }
+                    break;
+                case logical_type::BOOLEAN:
+                    sql.assign(value);
+                    labelled = false;
+                    break;
+                default:
+                    quote();
+                    break;
+            }
+            if (labelled) {
+                sql += "::";
+                sql += components::catalog::format_type_be(type);
+            }
+            column.set_default_text(std::move(sql));
+            return core::error_t::no_error();
+        }
+    } // namespace
+
     core::error_t convert_column_default(std::pmr::memory_resource* resource,
                                          const components::casts::cast_registry_t* cast_registry,
                                          const components::graph_execution_context& execution_context,
@@ -1757,7 +1837,14 @@ namespace services::dispatcher {
             column.set_default_value(std::move(converted));
         }
         std::string encoded;
-        return components::catalog::encode_default_spec(resource, column.default_value(), encoded);
+        if (auto unencodable = components::catalog::encode_default_spec(resource, column.default_value(), encoded);
+            unencodable.contains_error()) {
+            return unencodable;
+        }
+        if (column.default_value().is_null(0)) {
+            return core::error_t::no_error();
+        }
+        return render_default_text(resource, cast_registry, execution_context, column);
     }
 
     core::error_t gate_persistable_type(std::pmr::memory_resource* resource,

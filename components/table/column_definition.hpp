@@ -33,6 +33,9 @@ namespace components::table {
         const std::optional<vector::vector_t>& default_value_opt() const;
         bool has_default_value() const;
         void set_default_value(std::optional<vector::vector_t>&& default_value);
+        // The DEFAULT as SQL text, what pg_get_expr answers; set_default_value clears it.
+        const std::string& default_text() const;
+        void set_default_text(std::string text);
 
         bool is_not_null() const;
         void set_not_null(bool v);
@@ -117,6 +120,7 @@ namespace components::table {
         uint64_t not_null_command_id_{0};
         bool not_null_{false};
         std::optional<vector::vector_t> default_value_;
+        std::string default_text_;
         std::unordered_map<std::string, std::string> tags_;
     };
 

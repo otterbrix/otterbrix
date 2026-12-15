@@ -122,10 +122,10 @@ namespace components::catalog {
                                                     std::string_view spec,
                                                     std::optional<vector::vector_t>& out);
 
-    // pg_attrdef.adbin: a DEFAULT as a typed constant, "<type>|<value>" — the value's type in the type-spec grammar
-    // (a built-in scalar by its name) and the value as encode_default_spec writes it. A NULL default has no row.
+    // pg_attrdef.adbin: "<value>|<SQL text>" — the value as encode_default_spec writes it (its type tag checked
+    // against the column's on read) and column.default_text(), what pg_get_expr answers. A NULL default has no row.
     [[nodiscard]] core::result_wrapper_t<std::string> encode_adbin(std::pmr::memory_resource* resource,
-                                                                   const vector::vector_t& value);
+                                                                   const table::column_definition_t& column);
     // The default `adbin` holds for a column of `column_type`; data_corruption when it is of another type.
     [[nodiscard]] core::result_wrapper_t<vector::vector_t> decode_adbin(std::pmr::memory_resource* resource,
                                                                         const types::complex_logical_type& column_type,

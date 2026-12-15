@@ -75,13 +75,14 @@ namespace components::catalog {
         }
 
         // data_type spells a type as PostgreSQL 18's information_schema does: the SQL standard name of a built-in
-        // type, ARRAY, a pg_catalog type's own name, or USER-DEFINED. column_default is NULL: pg_attribute keeps a
-        // default encoded, not as the text PostgreSQL shows.
+        // type, ARRAY, a pg_catalog type's own name, or USER-DEFINED. column_default is pg_get_expr of the column's
+        // pg_attrdef row, NULL when it has none.
         std::string columns_body(const shown_t& shown) {
             return "SELECT CAST(" + shown.catalog +
                    " AS text) AS table_catalog, CAST(n.nspname AS text) AS table_schema, CAST(c.relname AS text) AS "
                    "table_name, CAST(a.attname AS text) AS column_name, CAST(a.attnum AS integer) AS "
-                   "ordinal_position, CAST(NULL AS text) AS column_default, CAST(CASE WHEN a.attnotnull = true THEN "
+                   "ordinal_position, CAST(pg_get_expr(ad.adbin, ad.adrelid) AS text) AS column_default, "
+                   "CAST(CASE WHEN a.attnotnull = true THEN "
                    "'NO' ELSE 'YES' END AS text) AS is_nullable, CAST(CASE t.oid WHEN 16 THEN 'boolean' WHEN 17 THEN "
                    "'bytea' WHEN 20 THEN 'bigint' WHEN 21 THEN 'smallint' WHEN 23 THEN 'integer' WHEN 25 THEN 'text' "
                    "WHEN 26 THEN 'oid' WHEN 700 THEN 'real' WHEN 701 THEN 'double precision' WHEN 1082 THEN 'date' "
@@ -116,7 +117,8 @@ namespace components::catalog {
                    "END AS text) AS is_updatable FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid "
                    "= a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t "
                    "ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace JOIN "
-                   "pg_catalog.pg_database d ON d.oid = n.nspdatabase WHERE a.attnum > 0 AND a.attisdropped = false "
+                   "pg_catalog.pg_database d ON d.oid = n.nspdatabase LEFT JOIN pg_catalog.pg_attrdef ad ON "
+                   "ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE a.attnum > 0 AND a.attisdropped = false "
                    "AND c.relkind IN ('r', 'g', 'v', 'm', 'f', 'p') AND " +
                    shown.objects;
         }
@@ -200,7 +202,8 @@ namespace components::catalog {
                   well_known_oid::pg_class_table,
                   well_known_oid::pg_namespace_table,
                   well_known_oid::pg_type_table,
-                  well_known_oid::pg_database_table},
+                  well_known_oid::pg_database_table,
+                  well_known_oid::pg_attrdef_table},
                  &columns_body},
                 {"tables",
                  {{"table_catalog", logical_type::TEXT},

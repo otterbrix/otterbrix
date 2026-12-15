@@ -1562,43 +1562,38 @@ namespace components::catalog {
     }
 
     namespace {
-        // The type adbin spells: a built-in scalar by its name, which atttypspec leaves out.
-        std::string adbin_type_of(const types::complex_logical_type& type) {
-            if (builtin_type_to_oid(type.type()) != INVALID_OID) {
-                return encode_type_nested(type, 0);
-            }
-            return encode_type_spec(type);
-        }
-
-        // The value part never holds it: it is kDefaultSpecValue and hex digits.
+        // The value part never holds it: it is kDefaultSpecValue and hex digits. The text after it may.
         constexpr char kAdbinSeparator = '|';
     } // namespace
 
     core::result_wrapper_t<std::string> encode_adbin(std::pmr::memory_resource* resource,
-                                                     const vector::vector_t& value) {
-        if (value.is_null(0)) {
+                                                     const table::column_definition_t& column) {
+        if (!stores_attrdef(column)) {
             return default_spec_error(resource,
                                       core::error_code_t::internal_error,
-                                      "a NULL DEFAULT has no pg_attrdef row");
+                                      "a column without a non-NULL DEFAULT has no pg_attrdef row");
+        }
+        if (column.default_text().empty()) {
+            return default_spec_error(resource,
+                                      core::error_code_t::internal_error,
+                                      "a DEFAULT reached the catalog without its SQL text");
         }
         std::string spec;
-        if (auto encoded = encode_default_spec(resource, value, spec); encoded.contains_error()) {
+        if (auto encoded = encode_default_spec(resource, column.default_value(), spec); encoded.contains_error()) {
             return encoded;
         }
-        return adbin_type_of(value.type()) + kAdbinSeparator + spec;
+        return spec + kAdbinSeparator + column.default_text();
     }
 
     core::result_wrapper_t<vector::vector_t> decode_adbin(std::pmr::memory_resource* resource,
                                                           const types::complex_logical_type& column_type,
                                                           std::string_view adbin) {
-        const auto separator = adbin.rfind(kAdbinSeparator);
-        if (separator == std::string_view::npos || adbin.substr(0, separator) != adbin_type_of(column_type)) {
-            return default_spec_error(resource,
-                                      core::error_code_t::data_corruption,
-                                      "pg_attrdef.adbin is not a DEFAULT of the column's type");
+        const auto separator = adbin.find(kAdbinSeparator);
+        if (separator == std::string_view::npos) {
+            return default_spec_error(resource, core::error_code_t::data_corruption, "pg_attrdef.adbin has no value");
         }
         std::optional<vector::vector_t> decoded;
-        if (auto ec = decode_default_spec(resource, column_type, adbin.substr(separator + 1), decoded);
+        if (auto ec = decode_default_spec(resource, column_type, adbin.substr(0, separator), decoded);
             ec.contains_error()) {
             return ec;
         }

@@ -119,7 +119,7 @@ namespace components::operators {
             }
             // A DEFAULT that cannot be persisted fails the ALTER here, before any
             // catalog row is written — never a column that claims a default it has lost.
-            auto encoded = catalog::encode_adbin(resource_, column_.default_value());
+            auto encoded = catalog::encode_adbin(resource_, column_);
             if (encoded.has_error()) {
                 set_error(encoded.error());
                 co_return;

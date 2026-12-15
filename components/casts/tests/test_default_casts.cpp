@@ -2979,6 +2979,74 @@ TEST_CASE("default casts: a STRUCT cast keeps NULL fields and refuses a shape ch
     }
 }
 
+// PostgreSQL's record_out text.
+TEST_CASE("default casts: a STRUCT becomes its record text") {
+    core::pmr::otterbrix_resource arena;
+    cast_registry_t registry{&arena};
+    register_default_casts(registry);
+    const auto text = plain(logical_type::TEXT);
+    const auto render = [&](vector::vector_t& source) {
+        vector::vector_t rendered{&arena, text, 1};
+        REQUIRE_FALSE(cast_cell(registry, source, rendered, cast_type::assignment).contains_error());
+        REQUIRE_FALSE(rendered.is_null(0));
+        return std::string{rendered.get_value<std::string_view>(0)};
+    };
+    std::pmr::vector<complex_logical_type> fields(&arena);
+    fields.emplace_back(logical_type::INTEGER);
+    fields.emplace_back(logical_type::TEXT);
+    fields.emplace_back(logical_type::TEXT);
+    const auto row_type = complex_logical_type::create_struct("row_t", fields);
+
+    SECTION("a NULL field writes nothing; a field that needs them is quoted") {
+        vector::vector_t source{&arena, row_type, 1};
+        source.entries()[0]->set_value(0, int32_t{1});
+        source.entries()[1]->set_value(0, std::string_view{"a b"});
+        source.entries()[2]->set_null(0, true);
+        CHECK(render(source) == "(1,\"a b\",)");
+    }
+    SECTION("quotes and backslashes are doubled; empty text and parentheses are quoted") {
+        vector::vector_t source{&arena, row_type, 1};
+        source.entries()[0]->set_value(0, int32_t{-2});
+        source.entries()[1]->set_value(0, std::string_view{"x\"y\\z"});
+        source.entries()[2]->set_value(0, std::string_view{""});
+        CHECK(render(source) == "(-2,\"x\"\"y\\\\z\",\"\")");
+        source.entries()[1]->set_value(0, std::string_view{"(a)"});
+        source.entries()[2]->set_value(0, std::string_view{"plain"});
+        CHECK(render(source) == "(-2,\"(a)\",plain)");
+    }
+    SECTION("a nested STRUCT is a quoted field") {
+        std::pmr::vector<complex_logical_type> inner_fields(&arena);
+        inner_fields.emplace_back(logical_type::INTEGER);
+        inner_fields.emplace_back(logical_type::INTEGER);
+        const auto inner = complex_logical_type::create_struct("pair_t", inner_fields);
+        std::pmr::vector<complex_logical_type> outer_fields(&arena);
+        outer_fields.push_back(inner);
+        const auto outer = complex_logical_type::create_struct("wrap_t", outer_fields);
+        vector::vector_t source{&arena, outer, 1};
+        auto& pair = *source.entries()[0];
+        pair.entries()[0]->set_value(0, int32_t{1});
+        pair.entries()[1]->set_value(0, int32_t{2});
+        CHECK(render(source) == "(\"(1,2)\")");
+    }
+    SECTION("a NULL row is NULL") {
+        vector::vector_t source{&arena, row_type, 1};
+        source.set_null(0, true);
+        vector::vector_t rendered{&arena, text, 1};
+        REQUIRE_FALSE(cast_cell(registry, source, rendered, cast_type::assignment).contains_error());
+        CHECK(rendered.is_null(0));
+    }
+    SECTION("text where a column or a cast asks for it, never on its own") {
+        CHECK(registry.resolve(row_type, text, cast_type::assignment).has_value());
+        CHECK_FALSE(registry.resolve(row_type, text, cast_type::implicit).has_value());
+    }
+    SECTION("a field without text of its own leaves the STRUCT without it") {
+        std::pmr::vector<complex_logical_type> uuid_fields(&arena);
+        uuid_fields.emplace_back(logical_type::UUID);
+        const auto with_uuid = complex_logical_type::create_struct("id_t", uuid_fields);
+        CHECK_FALSE(registry.resolve(with_uuid, text, cast_type::explicit_only).has_value());
+    }
+}
+
 namespace {
     const cast_entry& numeric_entry(const cast_registry_t& registry, logical_type from, logical_type to) {
         const cast_entry* entry = registry.find(complex_logical_type{from}, complex_logical_type{to});

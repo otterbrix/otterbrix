@@ -339,7 +339,7 @@ namespace components::catalog {
                 a.typspec = encode_type_spec(col.type());
                 if (a.has_default) {
                     // A DEFAULT the codec can't carry is rejected upstream; failing here means that gate was bypassed.
-                    auto adbin = encode_adbin(resource, col.default_value());
+                    auto adbin = encode_adbin(resource, col);
                     assert(!adbin.has_error() && "ungated DEFAULT reached build_create_table_writes");
                     if (adbin.has_error()) {
                         a.has_default = false;

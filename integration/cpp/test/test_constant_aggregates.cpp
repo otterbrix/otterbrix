@@ -278,7 +278,14 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
     REQUIRE(ok(d, "CREATE TABLE m.names (name TEXT);"));
     REQUIRE(ok(d, "INSERT INTO m.names (name) VALUES ('Alice'), ('Bob'), ('anna');"));
     CHECK(col(d, "SELECT count(*) FROM m.names WHERE lower(name) LIKE 'a%';") == L{"2"});
-    CHECK(boolean("SELECT (pg_get_expr(1, 1) LIKE '%nextval(%') IS NULL;"));
+    // A client's serial-column probe reads every DEFAULT's text.
+    REQUIRE(ok(d, "CREATE TABLE m.defaults (id bigint DEFAULT 7, name text DEFAULT 'x');"));
+    CHECK(col(d,
+              "SELECT count(*) FROM pg_catalog.pg_attrdef ad WHERE pg_get_expr(ad.adbin, ad.adrelid) LIKE "
+              "'%nextval(%';") == L{"0"});
+    CHECK(col(d,
+              "SELECT count(*) FROM pg_catalog.pg_attrdef ad WHERE pg_get_expr(ad.adbin, ad.adrelid) IS NOT "
+              "NULL;") == L{"2"});
     {
         auto tables = col(d, "SELECT count(*) FROM pg_catalog.pg_tables;");
         REQUIRE(tables.size() == 1);
@@ -289,21 +296,10 @@ TEST_CASE("integration::cpp::constant_aggregates::catalog_functions") {
     CHECK(col(d, "SELECT count(*) FROM pg_catalog.pg_tables WHERE tableowner <> current_user;") == L{"0"});
     CHECK(col(d, "SELECT count(*) FROM pg_catalog.pg_tables WHERE tableowner = 'otterbrix';") ==
           col(d, "SELECT count(*) FROM pg_catalog.pg_tables;"));
-    auto null = exec(d, "SELECT pg_get_expr(1, 1) IS NULL;");
-    REQUIRE(null);
-    REQUIRE(null->is_success());
-    auto cell = null->get<bool>(0, 0);
-    REQUIRE_FALSE(cell.has_error());
-    CHECK(cell.value());
-
-    // No expression text is stored, so every input answers NULL; a TEXT expression is not
-    // passed through, because the engine cannot claim it is the deparsed catalog value.
+    // Text that is no stored expression is refused, not passed through as if it were the deparsed catalog value.
     auto text = exec(d, "SELECT pg_get_expr('now()'::text, 1);");
     REQUIRE(text);
-    REQUIRE(text->is_success());
-    auto deparsed = text->is_null(0, 0);
-    REQUIRE_FALSE(deparsed.has_error());
-    CHECK(deparsed.value());
+    CHECK(text->is_error());
     auto text_null = exec(d, "SELECT pg_get_expr(NULL::text, 1);");
     REQUIRE(text_null);
     REQUIRE(text_null->is_success());

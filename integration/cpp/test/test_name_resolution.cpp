@@ -542,10 +542,13 @@ TEST_CASE("name_resolution::type_name::builtin_pg_type_rows") {
         {1083, "time", 8, true, "D", 1183},        {1114, "timestamp", 8, true, "D", 1115},
         {1184, "timestamptz", 8, true, "D", 1185}, {1186, "interval", 16, false, "T", 1187},
         {1266, "timetz", 12, false, "D", 1270},    {1700, "numeric", -1, false, "N", 1231},
-        {2950, "uuid", 16, false, "U", 2951},      {8000, "int1", 1, true, "N", 8050},
-        {8001, "uint1", 1, true, "N", 8051},       {8002, "uint2", 2, true, "N", 8052},
-        {8003, "uint4", 4, true, "N", 8053},       {8004, "uint8", 8, true, "N", 8054},
-        {8005, "int16", 16, false, "N", 8055},     {8006, "uint16", 16, false, "N", 8056},
+        {2950, "uuid", 16, false, "U", 2951},      {2205, "regclass", 4, true, "N", 2210},
+        {2206, "regtype", 4, true, "N", 2211},     {4089, "regnamespace", 4, true, "N", 4090},
+        {4096, "regrole", 4, true, "N", 4097},     {24, "regproc", 4, true, "N", 1008},
+        {8000, "int1", 1, true, "N", 8050},        {8001, "uint1", 1, true, "N", 8051},
+        {8002, "uint2", 2, true, "N", 8052},       {8003, "uint4", 4, true, "N", 8053},
+        {8004, "uint8", 8, true, "N", 8054},       {8005, "int16", 16, false, "N", 8055},
+        {8006, "uint16", 16, false, "N", 8056},
     };
     const std::string columns = "SELECT typname, typlen, typbyval, typtype, typcategory, typdelim, typrelid, typelem, "
                                 "typarray, typbasetype, typtypmod FROM pg_catalog.pg_type WHERE oid = ";

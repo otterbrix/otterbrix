@@ -1609,46 +1609,6 @@ namespace {
         return core::error_t::no_error();
     }
 
-    // PostgreSQL's quote_identifier: lower-case letters, digits and underscores need no quotes, unless they spell a
-    // keyword that is reserved to some extent.
-    bool is_quoted_keyword(std::string_view name) {
-        constexpr int UNRESERVED_KEYWORD = 0;
-        constexpr int COL_NAME_KEYWORD = 1;
-        constexpr int TYPE_FUNC_NAME_KEYWORD = 2;
-        constexpr int RESERVED_KEYWORD = 3;
-        struct keyword_t {
-            std::string_view name;
-            int category;
-        };
-        static constexpr keyword_t keywords[] = {
-#define PG_KEYWORD(word, value, category) {word, category},
-#include <components/sql/parser/kwlist.h>
-#undef PG_KEYWORD
-        };
-        return std::any_of(std::begin(keywords), std::end(keywords), [name](const keyword_t& keyword) {
-            return keyword.category != UNRESERVED_KEYWORD && keyword.name == name;
-        });
-    }
-
-    void append_identifier(std::string_view name, std::pmr::string* text) {
-        bool safe = !name.empty() && ((name.front() >= 'a' && name.front() <= 'z') || name.front() == '_');
-        for (const char symbol : name) {
-            safe = safe && ((symbol >= 'a' && symbol <= 'z') || (symbol >= '0' && symbol <= '9') || symbol == '_');
-        }
-        if (safe && !is_quoted_keyword(name)) {
-            text->append(name);
-            return;
-        }
-        text->push_back('"');
-        for (const char symbol : name) {
-            if (symbol == '"') {
-                text->push_back(symbol);
-            }
-            text->push_back(symbol);
-        }
-        text->push_back('"');
-    }
-
     core::error_t vector_quote_ident(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         const auto* source = inputs.data[0].data<std::string_view>();
         std::pmr::string quoted{ctx.exec_context().resource()};
@@ -2823,7 +2783,7 @@ namespace components::compute {
     }
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries current_user (211) .. pg_get_expr (215);
-    // this stage runs last, after register_array_construct.
+    // this stage runs after register_array_construct.
     void register_pg_compat_functions(function_registry_t& r) {
         r.add_builtin(make_current_user_func(r.resource()));
         r.add_builtin(make_privilege_func(r.resource(), "has_schema_privilege"));

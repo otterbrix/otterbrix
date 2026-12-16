@@ -184,6 +184,12 @@ namespace services::disk {
                            components::vector::data_chunk_t keys,
                            std::pmr::vector<std::uint64_t> projected_cols);
 
+        // Every row of a catalog table the transaction sees, for a catalog read no key narrows.
+        unique_future<core::result_wrapper_t<std::pmr::vector<components::vector::data_chunk_t>>>
+        read_catalog_table(execution_context_t ctx,
+                           components::catalog::oid_t table_oid,
+                           std::vector<std::size_t> projected_cols);
+
         // Multi-key version of read_chunks_by_key: result.size() == keys.size(), input order preserved.
         unique_future<core::result_wrapper_t<std::pmr::vector<std::pmr::vector<components::vector::data_chunk_t>>>>
         read_chunks_by_keys(execution_context_t ctx,
@@ -303,6 +309,7 @@ namespace services::disk {
                                                             &disk_contract::update_pg_attribute_commit_id_fields,
                                                             &disk_contract::scan_by_keys,
                                                             &disk_contract::read_chunks_by_key,
+                                                            &disk_contract::read_catalog_table,
                                                             &disk_contract::read_chunks_by_keys,
                                                             &disk_contract::compact_relkind_g_storage,
                                                             &disk_contract::publish_column_stamps,

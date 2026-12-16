@@ -1004,6 +1004,16 @@ namespace components::sql::transform {
                     return "UHUGEINT";
                 case LT::OID:
                     return "OID";
+                case LT::REGCLASS:
+                    return "REGCLASS";
+                case LT::REGTYPE:
+                    return "REGTYPE";
+                case LT::REGNAMESPACE:
+                    return "REGNAMESPACE";
+                case LT::REGROLE:
+                    return "REGROLE";
+                case LT::REGPROC:
+                    return "REGPROC";
                 case LT::FLOAT:
                     return "REAL";
                 case LT::DOUBLE:
@@ -1226,9 +1236,11 @@ namespace components::sql::transform {
 
     namespace {
         // A target the literal stays unconverted for, the cast over it doing the work: a type the catalog resolves
-        // later, and oid, whose casts (PostgreSQL's oidin range included) are the registry's.
+        // later, oid, whose casts (PostgreSQL's oidin range included) are the registry's, and a reg* type, whose input
+        // reads the catalog.
         bool leaves_literal_to_cast(const types::complex_logical_type& target_type) noexcept {
-            return target_type.type() == types::logical_type::UNKNOWN || target_type.type() == types::logical_type::OID;
+            return target_type.type() == types::logical_type::UNKNOWN ||
+                   target_type.type() == types::logical_type::OID || types::is_reg_type(target_type.type());
         }
 
         core::result_wrapper_t<vector::vector_t> cast_string_literal(std::pmr::memory_resource* resource,

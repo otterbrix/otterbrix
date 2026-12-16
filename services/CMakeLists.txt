@@ -37,6 +37,7 @@ set(${PROJECT_NAME}_SOURCES
        dispatcher/resolve_function.cpp
        dispatcher/validate_logical_plan.cpp
        dispatcher/validation/schema.cpp
+       dispatcher/validation/context.cpp
        dispatcher/validation/resolve_expression.cpp
        dispatcher/validation/parameter_types.cpp
 

@@ -75,6 +75,16 @@ namespace components::logical_plan {
         components::catalog::oid_t oid{components::catalog::INVALID_OID};
         std::string name;
         components::catalog::oid_t element{components::catalog::INVALID_OID};
+        // pg_type.typname and typnamespace, as the catalog keeps them: what regtype input matches.
+        std::string typname;
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+    };
+
+    // A relation or a schema the session's place sees, as the catalog keeps its name; a schema has no namespace.
+    struct resolved_object_name_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+        std::string name;
     };
 
     // namespace_ is spelled that way because namespace is a C++ keyword.
@@ -85,7 +95,8 @@ namespace components::logical_plan {
         database,
         type,
         constraint,
-        // Every type the place sees (type_names): a statement that calls format_type.
+        // Every type the place sees (type_names): a statement that calls format_type or uses a reg* type; for a reg*
+        // type also every relation and schema it sees.
         type_names
     };
 
@@ -152,6 +163,15 @@ namespace components::logical_plan {
         std::vector<std::pair<std::string, components::catalog::oid_t>> constraint_oids;
         // A type_names entry: the types the place sees, by oid.
         std::vector<resolved_type_name_t> type_names;
+        // A type_names entry asked for by a reg* type: the relations and schemas the place sees too.
+        bool object_names{false};
+        std::vector<resolved_object_name_t> class_names;
+        std::vector<resolved_object_name_t> namespace_names;
+        // Every role, which no place scopes: asked for by DROP ROLE, and read with object_names for regrole.
+        bool role_names_wanted{false};
+        std::vector<resolved_object_name_t> role_names;
+        // With object_names, for regproc: every pg_proc row, one per signature.
+        std::vector<resolved_object_name_t> proc_names;
 
         bool operator==(const resolve_entry_t& other) const noexcept;
     };
@@ -213,6 +233,10 @@ namespace components::logical_plan {
         [[nodiscard]] const resolve_entry_t* namespace_entry(const qualified_name_t& written) const noexcept;
         [[nodiscard]] const resolve_entry_t* table_entry(const qualified_name_t& written) const noexcept;
         [[nodiscard]] const resolve_entry_t* type_entry(const qualified_name_t& written) const noexcept;
+        // Asks for the one type_names entry, with the relations and schemas the place sees when `object_names`.
+        void ensure_type_names(std::pmr::memory_resource* resource, bool object_names);
+        // Asks for the one type_names entry with every role.
+        void ensure_role_names(std::pmr::memory_resource* resource);
         // The one type_names entry, or nullptr when the statement asked for none.
         [[nodiscard]] const resolve_entry_t* type_names_entry() const noexcept;
 

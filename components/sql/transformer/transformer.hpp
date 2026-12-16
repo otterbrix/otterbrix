@@ -86,6 +86,8 @@ namespace components::sql::transform {
     private:
         core::result_wrapper_t<logical_plan::node_ptr> transform_create_database(CreatedbStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_drop_database(DropdbStmt& node);
+        core::result_wrapper_t<logical_plan::node_ptr> transform_create_role(CreateRoleStmt& node);
+        core::result_wrapper_t<logical_plan::node_ptr> transform_drop_role(DropRoleStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_create_schema(CreateSchemaStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_checkpoint(CheckPointStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_declare_cursor(DeclareCursorStmt& node,

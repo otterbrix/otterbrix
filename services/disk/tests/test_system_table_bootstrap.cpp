@@ -731,7 +731,7 @@ TEST_CASE("services::disk::sysboot::an older catalog gets the pg_catalog views i
     std::filesystem::create_directories(base);
 
     const auto views = components::catalog::pg_catalog_views();
-    REQUIRE(views.size() == 3);
+    REQUIRE(views.size() == 4);
     std::uint64_t pg_class_before = 0;
 
     {

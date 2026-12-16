@@ -255,6 +255,13 @@ namespace components::catalog {
                    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE false";
         }
 
+        // PostgreSQL 18 system_views.sql pg_roles, without rolconfig (no per-role settings are kept).
+        std::string pg_roles_body(const shown_t&) {
+            return "SELECT a.rolname, a.rolsuper, a.rolinherit, a.rolcreaterole, a.rolcreatedb, a.rolcanlogin, "
+                   "a.rolreplication, a.rolconnlimit, CAST('********' AS text) AS rolpassword, a.rolvaliduntil, "
+                   "a.rolbypassrls, a.oid FROM pg_catalog.pg_authid a";
+        }
+
         const std::vector<system_view_t>& pg_catalog_system_views() {
             static const std::vector<system_view_t> views{
                 {"pg_tables",
@@ -285,6 +292,21 @@ namespace components::catalog {
                   {"definition", logical_type::TEXT}},
                  {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
                  &pg_matviews_body},
+                {"pg_roles",
+                 {{"rolname", logical_type::TEXT},
+                  {"rolsuper", logical_type::BOOLEAN},
+                  {"rolinherit", logical_type::BOOLEAN},
+                  {"rolcreaterole", logical_type::BOOLEAN},
+                  {"rolcreatedb", logical_type::BOOLEAN},
+                  {"rolcanlogin", logical_type::BOOLEAN},
+                  {"rolreplication", logical_type::BOOLEAN},
+                  {"rolconnlimit", logical_type::INTEGER},
+                  {"rolpassword", logical_type::TEXT},
+                  {"rolvaliduntil", logical_type::TIMESTAMP_TZ},
+                  {"rolbypassrls", logical_type::BOOLEAN},
+                  {"oid", logical_type::OID}},
+                 {well_known_oid::pg_authid_table},
+                 &pg_roles_body},
             };
             return views;
         }

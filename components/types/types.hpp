@@ -106,6 +106,13 @@ namespace components::types {
         TEXT = 35,
         INTEGER_LITERAL = 36, // Used for constant integers
         STRING_LITERAL = 37,  // Untyped quoted text
+        // PostgreSQL's object identifier aliases: an oid that reads and prints as the name of a relation / a type /
+        // a schema. uint32 storage like OID; their text is the catalog's, so no cast converts it.
+        REGCLASS = 38,
+        REGTYPE = 39,
+        REGNAMESPACE = 40,
+        REGROLE = 41,
+        REGPROC = 42,
 
         POINTER = 51,
         VALIDITY = 53,
@@ -273,6 +280,11 @@ namespace components::types {
             default:
                 return false;
         }
+    }
+
+    constexpr bool is_reg_type(logical_type type) {
+        return type == logical_type::REGCLASS || type == logical_type::REGTYPE || type == logical_type::REGNAMESPACE ||
+               type == logical_type::REGROLE || type == logical_type::REGPROC;
     }
 
     constexpr bool is_duration(logical_type type) {

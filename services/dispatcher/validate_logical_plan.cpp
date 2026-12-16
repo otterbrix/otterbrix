@@ -122,15 +122,16 @@ namespace services::dispatcher {
                 stored_row_schema.emplace_back(type_from_t{target->name.t, column.type});
             }
             const auto& predicate_parameters = node->check_params() ? node->check_params()->parameters() : parameters;
-            const validation::expression_context_t predicate_context{context.resource,
-                                                                     stored_row_schema,
-                                                                     predicate_parameters,
-                                                                     context.cast_registry,
-                                                                     context.function_registry,
-                                                                     context.execution_context,
-                                                                     check_expr_allowed_functions(),
-                                                                     context.column_uses,
-                                                                     nullptr};
+            validation::expression_context_t predicate_context{context.resource,
+                                                               stored_row_schema,
+                                                               predicate_parameters,
+                                                               context.cast_registry,
+                                                               context.function_registry,
+                                                               context.execution_context,
+                                                               check_expr_allowed_functions(),
+                                                               context.column_uses,
+                                                               nullptr};
+            predicate_context.reg_names = context.reg_names;
             for (auto& [name, predicate] : node->check_predicates()) {
                 if (auto error = validation::resolve_expression(predicate, predicate_context); error.contains_error()) {
                     return error;
@@ -292,16 +293,17 @@ namespace services::dispatcher {
                         const named_schema* schema_left,
                         const named_schema* schema_right,
                         components::compute::function_types_mask allowed_function_types) {
-            const validation::expression_context_t expression_context{context.resource,
-                                                                      *schema_left,
-                                                                      parameters,
-                                                                      context.cast_registry,
-                                                                      context.function_registry,
-                                                                      context.execution_context,
-                                                                      allowed_function_types,
-                                                                      context.column_uses,
-                                                                      context.parameter_types,
-                                                                      schema_right};
+            validation::expression_context_t expression_context{context.resource,
+                                                                *schema_left,
+                                                                parameters,
+                                                                context.cast_registry,
+                                                                context.function_registry,
+                                                                context.execution_context,
+                                                                allowed_function_types,
+                                                                context.column_uses,
+                                                                context.parameter_types,
+                                                                schema_right};
+            expression_context.reg_names = context.reg_names;
             expression_ptr expression{expr};
             if (auto error = validation::resolve_expression(expression, expression_context); error.contains_error()) {
                 return error;
@@ -417,6 +419,7 @@ namespace services::dispatcher {
                                                                 context.parameter_types,
                                                                 schema_right};
             expression_context.literals = literals;
+            expression_context.reg_names = context.reg_names;
             expression_ptr expression{scalar_expr};
             return validation::resolve_expression(expression, expression_context, saw_reduction);
         }
@@ -427,7 +430,7 @@ namespace services::dispatcher {
                         const storage_parameters& parameters,
                         const named_schema* schema_left,
                         const named_schema* schema_right) {
-            const validation::expression_context_t expression_context{
+            validation::expression_context_t expression_context{
                 context.resource,
                 *schema_left,
                 parameters,
@@ -438,6 +441,7 @@ namespace services::dispatcher {
                 context.column_uses,
                 context.parameter_types,
                 schema_right};
+            expression_context.reg_names = context.reg_names;
             expression_ptr expression{expr};
             if (auto error = validation::resolve_expression(expression, expression_context); error.contains_error()) {
                 return error;
@@ -464,6 +468,7 @@ namespace services::dispatcher {
                 context.column_uses,
                 context.parameter_types,
                 schema_right};
+            predicate_context.reg_names = context.reg_names;
             predicate_context.required_type = components::types::complex_logical_type{logical_type::BOOLEAN};
             return validation::resolve_expression(clause, predicate_context);
         }
@@ -833,7 +838,7 @@ namespace services::dispatcher {
             }
             std::pmr::vector<expression_ptr> computed(resource);
             bool keep_computed_keys = false;
-            const validation::expression_context_t row_context{
+            validation::expression_context_t row_context{
                 resource,
                 incoming,
                 parameters,
@@ -843,6 +848,7 @@ namespace services::dispatcher {
                 components::compute::create_mask(components::compute::function_type_t::vector),
                 context.column_uses,
                 context.parameter_types};
+            row_context.reg_names = context.reg_names;
 
             auto input_path_of = [&](const components::expressions::key_t& read,
                                      components::expressions::key_t& out) -> core::error_t {
@@ -1153,7 +1159,7 @@ namespace services::dispatcher {
                 }
                 return bind_input_key(key, bound);
             };
-            const validation::expression_context_t projection_context{
+            validation::expression_context_t projection_context{
                 resource,
                 grouping,
                 parameters,
@@ -1166,6 +1172,7 @@ namespace services::dispatcher {
                 context.parameter_types,
                 nullptr,
                 &keys};
+            projection_context.reg_names = context.reg_names;
             auto bind_aggregate = [&](const expression_ptr& aggregate_expr,
                                       components::expressions::key_t& bound) -> core::error_t {
                 for (size_t index = 0; index < outputs.size(); ++index) {
@@ -1369,7 +1376,7 @@ namespace services::dispatcher {
                     continue;
                 }
                 if (exprs[idx]->group() != expression_group::scalar) {
-                    const validation::expression_context_t expression_context{
+                    validation::expression_context_t expression_context{
                         resource,
                         *schema_left,
                         parameters,
@@ -1380,6 +1387,9 @@ namespace services::dispatcher {
                         context.column_uses,
                         context.parameter_types,
                         schema_right};
+                    expression_context.reg_names = context.reg_names;
+                    // RETURNING is the statement's result.
+                    expression_context.reg_as_text = true;
                     if (auto error = validation::resolve_expression(exprs[idx], expression_context);
                         error.contains_error()) {
                         return error;
@@ -1711,6 +1721,33 @@ namespace services::dispatcher {
             }
             return core::error_t(core::error_code_t::sql_parse_error, std::move(msg));
         }
+
+        // A catalog write's rows are whole rows of its system table, column for column (node_insert_t::is_catalog_write).
+        core::error_t check_catalog_write(std::pmr::memory_resource* resource,
+                                          const components::logical_plan::node_insert_t& insert) {
+            const auto* def = components::catalog::find_system_table(insert.table_oid());
+            const bool values = insert.children().size() == 1 &&
+                                insert.children().front()->type() == components::logical_plan::node_type::data_t;
+            if (def == nullptr || !values) {
+                return core::error_t(
+                    core::error_code_t::internal_error,
+                    std::pmr::string{"a catalog write takes rows of a system table as values", resource});
+            }
+            const auto& rows =
+                static_cast<const components::logical_plan::node_data_t*>(insert.children().front().get())
+                    ->data_chunk();
+            bool layout = rows.column_count() == def->columns.size();
+            for (uint64_t column = 0; layout && column < rows.column_count(); ++column) {
+                layout = rows.data[column].type().type() == def->columns[column].type().type();
+            }
+            if (!layout) {
+                std::pmr::string msg{"a catalog write's rows do not have the columns of \"", resource};
+                msg.append(def->name);
+                msg += '"';
+                return core::error_t(core::error_code_t::internal_error, std::move(msg));
+            }
+            return core::error_t::no_error();
+        }
     } // namespace
 
     core::error_t check_type_exists(std::pmr::memory_resource* resource,
@@ -1861,6 +1898,69 @@ namespace services::dispatcher {
         return core::error_t::no_error();
     }
 
+    core::error_t reg_output_as_text(const validation::validation_context_t& context,
+                                     node_ptr& root,
+                                     const named_schema& schema,
+                                     const components::logical_plan::storage_parameters& parameters) {
+        const auto holds_reg = [](const complex_logical_type& type) {
+            return complex_logical_type::contains(type, [](const complex_logical_type& part) {
+                return components::types::is_reg_type(part.type());
+            });
+        };
+        if (std::none_of(schema.begin(), schema.end(), [&](const type_from_t& column) {
+                return holds_reg(column.type);
+            })) {
+            return core::error_t::no_error();
+        }
+        auto* resource = context.resource;
+        validation::expression_context_t expression_context{
+            resource,
+            schema,
+            parameters,
+            context.cast_registry,
+            context.function_registry,
+            context.execution_context,
+            components::compute::create_mask(components::compute::function_type_t::vector),
+            context.column_uses,
+            context.parameter_types};
+        expression_context.reg_names = context.reg_names;
+        auto select = components::logical_plan::make_node_select(resource);
+        std::pmr::vector<complex_logical_type> types(resource);
+        types.reserve(schema.size());
+        for (std::size_t position = 0; position < schema.size(); ++position) {
+            const auto& type = schema[position].type;
+            const std::string name = type.has_alias() ? std::string(type.alias()) : std::string{};
+            components::expressions::key_t read{resource, name};
+            read.set_path(std::pmr::vector<std::size_t>{{position}, resource});
+            expression_ptr column =
+                components::expressions::make_scalar_expression(resource,
+                                                                scalar_type::get_field,
+                                                                components::expressions::key_t{resource, name},
+                                                                read);
+            column->set_result_type(type);
+            column->set_cardinality(cardinality_t::row);
+            if (components::types::is_reg_type(type.type())) {
+                if (auto error = validation::reg_value_as_text(column, expression_context); error.contains_error()) {
+                    return error;
+                }
+            } else if (holds_reg(type)) {
+                return core::error_t(core::error_code_t::unimplemented_yet,
+                                     std::pmr::string{"a result column of type " +
+                                                          components::catalog::describe_type(type) +
+                                                          " is not supported",
+                                                      resource});
+            }
+            types.push_back(column->result_type());
+            select->append_expression(column);
+        }
+        auto wrapper = components::logical_plan::make_node_aggregate(resource, qualified_name_t{});
+        wrapper->append_child(root);
+        wrapper->append_child(select);
+        wrapper->set_output_types(std::move(types));
+        root = std::move(wrapper);
+        return core::error_t::no_error();
+    }
+
     core::error_t gate_storable_type(std::pmr::memory_resource* resource,
                                      const std::string& subject,
                                      const components::types::complex_logical_type& type) {
@@ -1870,6 +1970,15 @@ namespace services::dispatcher {
                                  std::pmr::string{subject + " of type " + components::catalog::describe_type(type) +
                                                       " cannot be stored: " + std::string(refused.what.c_str()),
                                                   resource});
+        }
+        // A stored reg* value would print through catalog names no table read binds.
+        if (components::types::complex_logical_type::contains(type, [](const complex_logical_type& part) {
+                return components::types::is_reg_type(part.type());
+            })) {
+            return core::error_t(
+                core::error_code_t::unimplemented_yet,
+                std::pmr::string{subject + " of type " + components::catalog::describe_type(type) + " cannot be stored",
+                                 resource});
         }
         return core::error_t::no_error();
     }
@@ -1899,6 +2008,10 @@ namespace services::dispatcher {
             }
             if (node->type() == node_type::insert_t) {
                 written_column_list = static_cast<const node_insert_t*>(node);
+                // Its rows were checked against the system table (check_catalog_write); no lookup names it.
+                if (written_column_list->is_catalog_write()) {
+                    return true;
+                }
             }
             if (auto oid = node->table_oid(); oid != components::catalog::INVALID_OID) {
                 const auto* tbl = resolves ? resolves->table_md(oid) : nullptr;
@@ -2294,6 +2407,7 @@ namespace services::dispatcher {
                             context.column_uses,
                             context.parameter_types};
                         expression_context.literals = literals;
+                        expression_context.reg_names = context.reg_names;
                         for (auto& expr : node_group->expressions()) {
                             if (expr->group() == expression_group::aggregate) {
                                 reduces = true;
@@ -2821,7 +2935,7 @@ namespace services::dispatcher {
                         }
                         // A vector-only mask is what refuses GROUP BY sum(x): an aggregate has no
                         // signature this clause admits.
-                        const validation::expression_context_t key_context{
+                        validation::expression_context_t key_context{
                             context.resource,
                             incoming_schema,
                             parameters,
@@ -2831,6 +2945,7 @@ namespace services::dispatcher {
                             components::compute::create_mask(components::compute::function_type_t::vector),
                             context.column_uses,
                             context.parameter_types};
+                        key_context.reg_names = context.reg_names;
                         if (!components::expressions::is_expr(scalar_expr->params().front()) ||
                             !components::expressions::as_expr(scalar_expr->params().front())) {
                             return core::error_t(
@@ -2872,6 +2987,7 @@ namespace services::dispatcher {
                             nullptr,
                             keys};
                         expression_context.literals = literals;
+                        expression_context.reg_names = context.reg_names;
                         expression_ptr expression{scalar_expr};
                         if (auto error = validation::resolve_expression(expression, expression_context);
                             error.contains_error()) {
@@ -2900,6 +3016,7 @@ namespace services::dispatcher {
                         nullptr,
                         &group_keys};
                     projection_context.literals = literals;
+                    projection_context.reg_names = context.reg_names;
                     for (auto& expr : node_group->expressions()) {
                         if (expr->group() == expression_group::scalar) {
                             const auto kind = static_cast<scalar_expression_t*>(expr.get())->type();
@@ -3035,7 +3152,7 @@ namespace services::dispatcher {
                             auto* agg_expr = reinterpret_cast<aggregate_expression_t*>(expr.get());
                             bool is_internal = (i >= select_end);
 
-                            const validation::expression_context_t aggregate_context{
+                            validation::expression_context_t aggregate_context{
                                 context.resource,
                                 grouping_schema,
                                 parameters,
@@ -3045,6 +3162,7 @@ namespace services::dispatcher {
                                 components::compute::create_mask(components::compute::function_type_t::aggregate),
                                 context.column_uses,
                                 context.parameter_types};
+                            aggregate_context.reg_names = context.reg_names;
                             if (auto error = validation::resolve_expression(expr, aggregate_context);
                                 error.contains_error()) {
                                 return error;
@@ -3253,7 +3371,7 @@ namespace services::dispatcher {
                 }
 
                 const named_schema no_input(resource);
-                const validation::expression_context_t call_context{
+                validation::expression_context_t call_context{
                     resource,
                     no_input,
                     parameters,
@@ -3264,6 +3382,7 @@ namespace services::dispatcher {
                                                      components::compute::function_type_t::expand),
                     context.column_uses,
                     context.parameter_types};
+                call_context.reg_names = context.reg_names;
                 expression_ptr call{function_node->call()};
                 if (auto error = validation::resolve_expression(call, call_context); error.contains_error()) {
                     return error;
@@ -3373,6 +3492,10 @@ namespace services::dispatcher {
             }
             case node_type::insert_t: {
                 auto* insert_node = reinterpret_cast<node_insert_t*>(node);
+                if (insert_node->is_catalog_write()) {
+                    RETURN_IF_ERROR(check_catalog_write(resource, *insert_node));
+                    return named_schema(resource);
+                }
                 if (auto guard = check_dml_target_not_catalog(resource, node); guard.contains_error()) {
                     return guard;
                 }
@@ -3812,7 +3935,7 @@ namespace services::dispatcher {
 
                         // The value is resolved toward the column it is assigned to, so an untyped literal takes
                         // the column's type (PostgreSQL transformAssignedExpr).
-                        const validation::expression_context_t assignment_context{
+                        validation::expression_context_t assignment_context{
                             resource,
                             table_schema,
                             parameters,
@@ -3826,6 +3949,7 @@ namespace services::dispatcher {
                             nullptr,
                             target_type,
                             components::casts::cast_type::assignment};
+                        assignment_context.reg_names = context.reg_names;
                         // The target column rides on the root expression; a cast wrapped around the value takes it.
                         const auto target_key = expr->key();
                         if (auto error = validation::resolve_expression(expr, assignment_context);
@@ -3967,6 +4091,7 @@ namespace services::dispatcher {
                                                                     check_expr_allowed_functions(),
                                                                     context.column_uses,
                                                                     context.parameter_types};
+                constraint_context.reg_names = context.reg_names;
                 constraint_context.required_type = components::types::complex_logical_type{logical_type::BOOLEAN};
                 bool saw_reduction = false;
                 if (auto error = validation::resolve_expression(expression, constraint_context, &saw_reduction);
@@ -4147,6 +4272,7 @@ namespace services::dispatcher {
                     context.column_uses,
                     context.parameter_types};
                 expression_context.literals = literals;
+                expression_context.reg_names = context.reg_names;
                 for (auto& expression : window->partition_by()) {
                     if (auto error = validation::resolve_expression(expression, expression_context);
                         error.contains_error()) {

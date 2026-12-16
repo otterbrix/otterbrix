@@ -63,6 +63,16 @@ namespace otterbrix {
                     return "UINTEGER";
                 case logical_type::OID:
                     return "OID";
+                case logical_type::REGCLASS:
+                    return "REGCLASS";
+                case logical_type::REGTYPE:
+                    return "REGTYPE";
+                case logical_type::REGNAMESPACE:
+                    return "REGNAMESPACE";
+                case logical_type::REGROLE:
+                    return "REGROLE";
+                case logical_type::REGPROC:
+                    return "REGPROC";
                 case logical_type::UBIGINT:
                     return "UBIGINT";
                 case logical_type::UHUGEINT:

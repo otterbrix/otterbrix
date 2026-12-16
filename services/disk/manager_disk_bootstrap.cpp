@@ -154,6 +154,11 @@ namespace services::disk {
                 {wk::int32_type, "int4", LT::INTEGER},
                 {wk::string_type, "text", LT::TEXT},
                 {wk::oid_type, "oid", LT::OID},
+                {wk::regclass_type, "regclass", LT::REGCLASS},
+                {wk::regtype_type, "regtype", LT::REGTYPE},
+                {wk::regnamespace_type, "regnamespace", LT::REGNAMESPACE},
+                {wk::regrole_type, "regrole", LT::REGROLE},
+                {wk::regproc_type, "regproc", LT::REGPROC},
                 {wk::float32_type, "float4", LT::FLOAT},
                 {wk::float64_type, "float8", LT::DOUBLE},
                 {wk::date_type, "date", LT::DATE},
@@ -263,7 +268,7 @@ namespace services::disk {
         auto has_builtin_seed_rows = [](catalog::oid_t tbl_oid) {
             return tbl_oid == catalog::well_known_oid::pg_settings_table || tbl_oid == pg_database_oid ||
                    tbl_oid == pg_namespace_oid_tbl || tbl_oid == pg_type_oid || tbl_oid == pg_proc_oid ||
-                   tbl_oid == pg_cast_oid;
+                   tbl_oid == pg_cast_oid || tbl_oid == wk::pg_authid_table;
         };
 
         auto rows_in_sync = [&](catalog::oid_t tbl_oid) -> std::uint64_t {
@@ -724,6 +729,15 @@ namespace services::disk {
                 seed_row(pg_database_oid, def->name, row);
                 RETURN_IF_ERROR(require_seeded(pg_database_oid, def->name, 1));
             }
+        }
+
+        // PostgreSQL's bootstrap superuser: every attribute but the connection limit.
+        if (freshly_created.count(wk::pg_authid_table)) {
+            const catalog::role_attributes_t superuser{true, true, true, true, true, true, true, -1};
+            auto row = catalog::make_pg_authid_row(resource(), wk::bootstrap_role, wk::default_role_name, superuser);
+            const auto* def = catalog::find_system_table(wk::pg_authid_table);
+            seed_row(wk::pg_authid_table, def->name, row);
+            RETURN_IF_ERROR(require_seeded(wk::pg_authid_table, def->name, 1));
         }
 
         if (freshly_created.count(pg_namespace_oid_tbl)) {

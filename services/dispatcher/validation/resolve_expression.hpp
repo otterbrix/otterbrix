@@ -45,6 +45,10 @@ namespace services::dispatcher::validation {
         // How the result may be converted to required_type: an assigned value (UPDATE SET) allows assignment casts.
         components::casts::cast_type required_level{components::casts::cast_type::implicit};
         untyped_literals literals{untyped_literals::become_text};
+        // A cast between text and a reg* type becomes a call of its input / output function with these lists.
+        reg_name_arguments_t* reg_names{nullptr};
+        // RETURNING, the result of the statement: a reg* value becomes its text.
+        bool reg_as_text{false};
     };
 
     // A result type the validator has set: INVALID is the type of an expression it has not resolved yet.
@@ -55,5 +59,9 @@ namespace services::dispatcher::validation {
     [[nodiscard]] core::error_t resolve_expression(components::expressions::expression_ptr& expression,
                                                    const expression_context_t& context,
                                                    bool* saw_reduction = nullptr);
+
+    // `expression`, a resolved value of a reg* type, becomes the call of its type's output function: its text.
+    [[nodiscard]] core::error_t reg_value_as_text(components::expressions::expression_ptr& expression,
+                                                  const expression_context_t& context);
 
 } // namespace services::dispatcher::validation

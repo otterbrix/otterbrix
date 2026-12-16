@@ -21,7 +21,7 @@
 
 namespace components::catalog {
 
-    // PostgreSQL-style system catalog schemas: 18 hardcoded relation definitions plus their
+    // PostgreSQL-style system catalog schemas: 19 hardcoded relation definitions plus their
     // bootstrap rows (deviations from PG-canonical columns are listed in system_table_schemas.cpp).
     // After bootstrap, every catalog operation is a regular insert/scan against one of these tables.
 
@@ -41,6 +41,10 @@ namespace components::catalog {
 
     // System tables are addressed by oid; nullptr means the OID isn't a system table.
     const system_table_def_t* find_system_table(oid_t relation_oid);
+
+    // The position of a system table's "oid" column, the row's identity; -1 for a table without one (or no system
+    // table).
+    [[nodiscard]] int64_t oid_column_of(oid_t relation_oid);
 
     // The system table a bare name finds in pg_catalog (name resolution only); nullptr when none is called so.
     const system_table_def_t* find_system_table_by_name(std::string_view name);

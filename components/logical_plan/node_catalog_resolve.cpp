@@ -140,6 +140,21 @@ namespace components::logical_plan {
         return nullptr;
     }
 
+    void catalog_resolves_t::ensure_type_names(std::pmr::memory_resource* resource, bool object_names) {
+        auto& node = ensure(resource, resolve_kind::type_names);
+        if (node.empty()) {
+            node.add(resolve_entry_t{});
+        }
+        if (object_names) {
+            node.entries().front().object_names = true;
+        }
+    }
+
+    void catalog_resolves_t::ensure_role_names(std::pmr::memory_resource* resource) {
+        ensure_type_names(resource, false);
+        type_names->entries().front().role_names_wanted = true;
+    }
+
     const resolve_entry_t* catalog_resolves_t::type_names_entry() const noexcept {
         if (!type_names || type_names->entries().empty()) {
             return nullptr;

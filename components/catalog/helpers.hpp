@@ -72,6 +72,20 @@ namespace components::catalog {
         constexpr std::uint64_t adnum = 2;
         constexpr std::uint64_t adbin = 3;
     } // namespace pg_attrdef_col
+    namespace pg_authid_col {
+        constexpr std::uint64_t oid = 0;
+        constexpr std::uint64_t rolname = 1;
+        constexpr std::uint64_t rolsuper = 2;
+        constexpr std::uint64_t rolinherit = 3;
+        constexpr std::uint64_t rolcreaterole = 4;
+        constexpr std::uint64_t rolcreatedb = 5;
+        constexpr std::uint64_t rolcanlogin = 6;
+        constexpr std::uint64_t rolreplication = 7;
+        constexpr std::uint64_t rolbypassrls = 8;
+        constexpr std::uint64_t rolconnlimit = 9;
+        constexpr std::uint64_t rolpassword = 10;
+        constexpr std::uint64_t rolvaliduntil = 11;
+    } // namespace pg_authid_col
 
     // atttypid/atttypmod/attndims of a pg_attribute row read with every column: what a rewrite of the row carries.
     pg_attribute_type_t pg_attribute_type_in(const vector::data_chunk_t& chunk, std::uint64_t row);

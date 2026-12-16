@@ -622,6 +622,16 @@ namespace services::catalog_resolve {
                                     }
                                     break;
                                 }
+                                case drop_target_kind::role: {
+                                    if (const auto* names = resolves.type_names_entry()) {
+                                        for (const auto& role : names->role_names) {
+                                            if (role.name == d->target().collection.t) {
+                                                d->set_role_oid(role.oid);
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
                             }
                             break;
                         }

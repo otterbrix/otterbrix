@@ -5,11 +5,14 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace components::compute;
 using namespace components::types;
@@ -258,11 +261,649 @@ namespace {
         return fn;
     }
 
+    // The catalog a reg* type names the rows of.
+    enum class reg_kind : uint8_t
+    {
+        relation,
+        type,
+        schema,
+        role,
+        proc
+    };
+
+    // A schema and a role have no schema: their name is one part.
+    constexpr bool is_unqualified_kind(reg_kind kind) { return kind == reg_kind::schema || kind == reg_kind::role; }
+
+    // The search path rank of a name's schema: pg_catalog 0, the place's schema 1, any other schema hidden_rank.
+    constexpr int32_t hidden_rank = 2;
+
+    struct visible_name_t {
+        uint32_t oid{0};
+        int32_t rank{0};
+    };
+
+    // The names of one catalog the place sees, read from the bound arguments once for the statement: by oid for
+    // output, by name for input.
+    struct reg_names_state_t final : kernel_state {
+        explicit reg_names_state_t(std::pmr::memory_resource* resource)
+            : printed(resource)
+            , qualified(resource)
+            , visible(resource)
+            , spelled(resource)
+            , overloaded(resource) {}
+
+        std::pmr::unordered_map<uint32_t, std::pmr::string> printed;
+        // Keyed by schema, '\0', name.
+        std::pmr::unordered_map<std::pmr::string, uint32_t> qualified;
+        // An unqualified name: the object of the first schema of the search path that has one.
+        std::pmr::unordered_map<std::pmr::string, visible_name_t> visible;
+        // regtype: the name format_type gives each type.
+        std::pmr::unordered_map<std::pmr::string, uint32_t> spelled;
+        // regproc: the qualified keys and the visible names more than one function has, which name none of them.
+        std::pmr::unordered_set<std::pmr::string> overloaded;
+        bool loaded{false};
+    };
+
+    core::result_wrapper_t<kernel_state_ptr> init_reg_names(kernel_context& ctx, kernel_init_args) {
+        return kernel_state_ptr{std::make_unique<reg_names_state_t>(ctx.exec_context().resource())};
+    }
+
+    template<typename T>
+    const T* list_values(const vector_t& list, uint64_t* length) {
+        const auto entry = list.data<list_entry_t>()[0];
+        *length = entry.length;
+        return list.entry().data<T>() + entry.offset;
+    }
+
+    std::pmr::string
+    qualified_key(std::string_view schema, std::string_view name, std::pmr::memory_resource* resource) {
+        std::pmr::string key{schema, resource};
+        key.push_back('\0');
+        key.append(name);
+        return key;
+    }
+
+    // The bound arguments after the value: oids, names, schema names, search path ranks, array element types.
+    void load_reg_names(reg_names_state_t& state, reg_kind kind, const data_chunk_t& inputs) {
+        auto* resource = state.printed.get_allocator().resource();
+        uint64_t count = 0;
+        uint64_t same_count = 0;
+        const auto* oids = list_values<uint32_t>(inputs.data[1], &count);
+        const auto* names = list_values<std::string_view>(inputs.data[2], &same_count);
+        const auto* schemas = list_values<std::string_view>(inputs.data[3], &same_count);
+        const auto* ranks = list_values<int32_t>(inputs.data[4], &same_count);
+        const auto* elements = list_values<uint32_t>(inputs.data[5], &same_count);
+        format_type_state_t types{resource};
+        if (kind == reg_kind::proc) {
+            std::pmr::unordered_set<std::pmr::string> seen{resource};
+            for (uint64_t at = 0; at < count; ++at) {
+                auto key = qualified_key(schemas[at], names[at], resource);
+                if (!seen.insert(key).second) {
+                    state.overloaded.insert(std::move(key));
+                }
+                if (ranks[at] != hidden_rank) {
+                    std::pmr::string name{names[at], resource};
+                    if (!seen.insert(name).second) {
+                        state.overloaded.insert(std::move(name));
+                    }
+                }
+            }
+        }
+        for (uint64_t at = 0; at < count; ++at) {
+            std::pmr::string printed{resource};
+            // PostgreSQL 18 regprocout: a function the bare name would not find alone prints schema-qualified.
+            const bool ambiguous_bare =
+                kind == reg_kind::proc && state.overloaded.contains(std::pmr::string{names[at], resource});
+            if (ranks[at] == hidden_rank || ambiguous_bare) {
+                append_identifier(schemas[at], &printed);
+                printed.push_back('.');
+            }
+            append_identifier(names[at], &printed);
+            if (kind == reg_kind::type) {
+                types.types.emplace(oids[at], named_type_t{std::move(printed), elements[at]});
+            } else {
+                state.printed.emplace(oids[at], std::move(printed));
+            }
+            state.qualified.emplace(qualified_key(schemas[at], names[at], resource), oids[at]);
+            if (ranks[at] != hidden_rank) {
+                const visible_name_t named{oids[at], ranks[at]};
+                auto [found, added] = state.visible.emplace(std::pmr::string{names[at], resource}, named);
+                if (!added && named.rank < found->second.rank) {
+                    found->second = named;
+                }
+            }
+        }
+        if (kind == reg_kind::type) {
+            for (const auto& type : types.types) {
+                const std::string text = format_type(types, type.first, -1, false);
+                state.spelled.emplace(std::pmr::string{text, resource}, type.first);
+                state.printed.emplace(type.first, std::pmr::string{text, resource});
+            }
+        }
+        state.loaded = true;
+    }
+
+    // PostgreSQL's SplitIdentifierString on '.': an unquoted part is trimmed and folded to lower case, a quoted one
+    // keeps its case, "" standing for a quote. False on a malformed name.
+    bool split_qualified_name(std::string_view text, std::pmr::vector<std::pmr::string>* parts) {
+        auto* resource = parts->get_allocator().resource();
+        const auto is_space = [](char symbol) { return std::isspace(static_cast<unsigned char>(symbol)) != 0; };
+        uint64_t at = 0;
+        const auto skip_spaces = [&]() {
+            while (at < text.size() && is_space(text[at])) {
+                ++at;
+            }
+        };
+        skip_spaces();
+        while (true) {
+            std::pmr::string part{resource};
+            if (at < text.size() && text[at] == '"') {
+                ++at;
+                while (true) {
+                    if (at >= text.size()) {
+                        return false;
+                    }
+                    if (text[at] == '"') {
+                        if (at + 1 < text.size() && text[at + 1] == '"') {
+                            part.push_back('"');
+                            at += 2;
+                            continue;
+                        }
+                        ++at;
+                        break;
+                    }
+                    part.push_back(text[at++]);
+                }
+            } else {
+                while (at < text.size() && text[at] != '.' && text[at] != '"' && !is_space(text[at])) {
+                    const char symbol = text[at++];
+                    part.push_back(symbol >= 'A' && symbol <= 'Z' ? static_cast<char>(symbol - 'A' + 'a') : symbol);
+                }
+            }
+            if (part.empty()) {
+                return false;
+            }
+            parts->push_back(std::move(part));
+            skip_spaces();
+            if (at == text.size()) {
+                return true;
+            }
+            if (text[at] != '.') {
+                return false;
+            }
+            ++at;
+            skip_spaces();
+        }
+    }
+
+    enum class lookup_t : uint8_t
+    {
+        found,
+        missing,
+        malformed,
+        ambiguous
+    };
+
+    // A schema-qualified or search-path name of a relation, a type, a schema, a role or a function.
+    lookup_t lookup_object_name(const reg_names_state_t& state,
+                                reg_kind kind,
+                                std::string_view text,
+                                std::pmr::memory_resource* resource,
+                                uint32_t* oid) {
+        std::pmr::vector<std::pmr::string> parts{resource};
+        if (!split_qualified_name(text, &parts) || parts.size() > 2 ||
+            (is_unqualified_kind(kind) && parts.size() != 1)) {
+            return lookup_t::malformed;
+        }
+        if (parts.size() == 2) {
+            auto key = qualified_key(parts[0], parts[1], resource);
+            if (state.overloaded.contains(key)) {
+                return lookup_t::ambiguous;
+            }
+            const auto found = state.qualified.find(key);
+            if (found == state.qualified.end()) {
+                return lookup_t::missing;
+            }
+            *oid = found->second;
+            return lookup_t::found;
+        }
+        if (state.overloaded.contains(parts[0])) {
+            return lookup_t::ambiguous;
+        }
+        const auto found = state.visible.find(parts[0]);
+        if (found == state.visible.end()) {
+            return lookup_t::missing;
+        }
+        *oid = found->second.oid;
+        return lookup_t::found;
+    }
+
+    // A type name as the grammar writes it: outside quotes, its modifier "(...)" and array bounds "[...]" set apart
+    // and spaces collapsed.
+    struct written_type_t {
+        std::pmr::string name;
+        std::pmr::string modifier;
+        bool array{false};
+        bool quoted{false};
+    };
+
+    bool read_written_type(std::string_view text, written_type_t* written) {
+        const auto is_space = [](char symbol) { return std::isspace(static_cast<unsigned char>(symbol)) != 0; };
+        bool pending_space = false;
+        for (uint64_t at = 0; at < text.size(); ++at) {
+            const char symbol = text[at];
+            if (symbol == '"') {
+                written->quoted = true;
+                const auto closing = text.find('"', at + 1);
+                if (closing == std::string_view::npos) {
+                    return false;
+                }
+                if (pending_space && !written->name.empty()) {
+                    written->name.push_back(' ');
+                }
+                pending_space = false;
+                written->name.append(text.substr(at, closing - at + 1));
+                at = closing;
+            } else if (symbol == '(' || symbol == '[') {
+                const char closer = symbol == '(' ? ')' : ']';
+                const auto closing = text.find(closer, at + 1);
+                if (closing == std::string_view::npos || (symbol == '(' && !written->modifier.empty())) {
+                    return false;
+                }
+                if (symbol == '(') {
+                    written->modifier.append(text.substr(at + 1, closing - at - 1));
+                } else {
+                    written->array = true;
+                }
+                pending_space = true;
+                at = closing;
+            } else if (is_space(symbol)) {
+                pending_space = true;
+            } else {
+                if (written->array) {
+                    return false;
+                }
+                if (pending_space && !written->name.empty()) {
+                    written->name.push_back(' ');
+                }
+                pending_space = false;
+                written->name.push_back(symbol);
+            }
+        }
+        return !written->name.empty();
+    }
+
+    struct sql_type_name_t {
+        std::string_view written;
+        std::string_view name;
+    };
+
+    // The names a column type is written by that are not its pg_type row: the grammar's SQL names (gram.y
+    // SimpleTypename) and the engine's own. Character types are all text here.
+    constexpr sql_type_name_t sql_type_names[] = {
+        {"int", "int4"},
+        {"integer", "int4"},
+        {"smallint", "int2"},
+        {"bigint", "int8"},
+        {"real", "float4"},
+        {"float", "float8"},
+        {"double precision", "float8"},
+        {"decimal", "numeric"},
+        {"dec", "numeric"},
+        {"boolean", "bool"},
+        {"char", "text"},
+        {"character", "text"},
+        {"nchar", "text"},
+        {"national char", "text"},
+        {"national character", "text"},
+        {"bpchar", "text"},
+        {"varchar", "text"},
+        {"char varying", "text"},
+        {"character varying", "text"},
+        {"nchar varying", "text"},
+        {"national char varying", "text"},
+        {"national character varying", "text"},
+        {"timestamp without time zone", "timestamp"},
+        {"timestamp with time zone", "timestamptz"},
+        {"time without time zone", "time"},
+        {"time with time zone", "timetz"},
+        {"string", "text"},
+        {"blob", "bytea"},
+        {"double", "float8"},
+        {"tinyint", "int1"},
+        {"hugeint", "int16"},
+        {"utinyint", "uint1"},
+        {"usmallint", "uint2"},
+        {"uinteger", "uint4"},
+        {"uint", "uint4"},
+        {"ubigint", "uint8"},
+        {"uhugeint", "uint16"},
+    };
+
+    // regtypein: a type written as the grammar reads it, an SQL name, a modifier and array bounds included.
+    lookup_t lookup_type_name(const reg_names_state_t& state,
+                              std::string_view text,
+                              std::pmr::memory_resource* resource,
+                              uint32_t* oid) {
+        const auto spelled = state.spelled.find(std::pmr::string{text, resource});
+        if (spelled != state.spelled.end()) {
+            *oid = spelled->second;
+            return lookup_t::found;
+        }
+        written_type_t written{std::pmr::string{resource}, std::pmr::string{resource}};
+        if (!read_written_type(text, &written)) {
+            return lookup_t::malformed;
+        }
+        std::string_view name = written.name;
+        std::pmr::string folded{resource};
+        if (!written.quoted) {
+            folded.reserve(written.name.size());
+            for (const char symbol : written.name) {
+                folded.push_back(symbol >= 'A' && symbol <= 'Z' ? static_cast<char>(symbol - 'A' + 'a') : symbol);
+            }
+            for (const auto& sql : sql_type_names) {
+                if (sql.written == folded) {
+                    name = sql.name;
+                    break;
+                }
+            }
+            // float(p): a precision of at most 24 bits is real.
+            if (folded == "float" && !written.modifier.empty()) {
+                int32_t precision = 0;
+                const auto* first = written.modifier.data();
+                const auto* last = first + written.modifier.size();
+                const auto parsed = std::from_chars(first, last, precision);
+                if (parsed.ec == std::errc{} && parsed.ptr == last && precision >= 1 && precision <= 24) {
+                    name = "float4";
+                }
+            }
+        }
+        uint32_t element = 0;
+        const auto looked = lookup_object_name(state, reg_kind::type, name, resource, &element);
+        if (looked != lookup_t::found || !written.array) {
+            *oid = element;
+            return looked;
+        }
+        const auto printed = state.printed.find(element);
+        if (printed == state.printed.end()) {
+            return lookup_t::missing;
+        }
+        const auto array = state.spelled.find(printed->second + "[]");
+        if (array == state.spelled.end()) {
+            return lookup_t::missing;
+        }
+        *oid = array->second;
+        return lookup_t::found;
+    }
+
+    // The oid `text` names (regclassin / regtypein / regnamespacein): digits are an oid as they are, "-" is none.
+    lookup_t lookup_reg_name(const reg_names_state_t& state,
+                             reg_kind kind,
+                             std::string_view text,
+                             std::pmr::memory_resource* resource,
+                             uint32_t* oid) {
+        if (text == "-") {
+            *oid = 0;
+            return lookup_t::found;
+        }
+        if (!text.empty() &&
+            std::all_of(text.begin(), text.end(), [](char symbol) { return symbol >= '0' && symbol <= '9'; })) {
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), *oid);
+            return parsed.ec == std::errc{} ? lookup_t::found : lookup_t::malformed;
+        }
+        if (kind == reg_kind::type) {
+            return lookup_type_name(state, text, resource, oid);
+        }
+        return lookup_object_name(state, kind, text, resource, oid);
+    }
+
+    core::error_t
+    refuse_reg_name(reg_kind kind, lookup_t looked, std::string_view text, std::pmr::memory_resource* resource) {
+        if (looked == lookup_t::malformed) {
+            return core::error_t{core::error_code_t::invalid_parameter,
+                                 std::pmr::string{"invalid name syntax: \"", resource} +
+                                     std::pmr::string{text, resource} + "\""};
+        }
+        if (looked == lookup_t::ambiguous) {
+            return core::error_t{core::error_code_t::ambiguous_function,
+                                 std::pmr::string{"more than one function named \"", resource} +
+                                     std::pmr::string{text, resource} + "\""};
+        }
+        switch (kind) {
+            case reg_kind::role:
+                return core::error_t{core::error_code_t::undefined_object,
+                                     std::pmr::string{"role \"", resource} + std::pmr::string{text, resource} +
+                                         "\" does not exist"};
+            case reg_kind::proc:
+                return core::error_t{core::error_code_t::unrecognized_function,
+                                     std::pmr::string{"function \"", resource} + std::pmr::string{text, resource} +
+                                         "\" does not exist"};
+            case reg_kind::relation:
+                return core::error_t{core::error_code_t::table_not_exists,
+                                     std::pmr::string{"relation \"", resource} + std::pmr::string{text, resource} +
+                                         "\" does not exist"};
+            case reg_kind::type:
+                return core::error_t{core::error_code_t::undefined_object,
+                                     std::pmr::string{"type \"", resource} + std::pmr::string{text, resource} +
+                                         "\" does not exist"};
+            case reg_kind::schema:
+                break;
+        }
+        return core::error_t{core::error_code_t::schema_not_exists,
+                             std::pmr::string{"schema \"", resource} + std::pmr::string{text, resource} +
+                                 "\" does not exist"};
+    }
+
+    // regclassin and its kin refuse a name that names nothing; to_regclass and its kin answer NULL for it.
+    template<reg_kind Kind, bool Soft>
+    core::error_t vector_reg_in(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* state = static_cast<reg_names_state_t*>(ctx.state());
+        if (!state->loaded) {
+            load_reg_names(*state, Kind, inputs);
+        }
+        auto* resource = ctx.exec_context().resource();
+        const auto& texts = inputs.data[0];
+        const auto* source = texts.data<std::string_view>();
+        auto* rows = output.data<uint32_t>();
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            if (texts.is_null(row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            uint32_t oid = 0;
+            const auto looked = lookup_reg_name(*state, Kind, source[row], resource, &oid);
+            if (looked == lookup_t::found) {
+                rows[row] = oid;
+                output.set_null(row, false);
+            } else if (Soft) {
+                output.set_null(row, true);
+            } else {
+                return refuse_reg_name(Kind, looked, source[row], resource);
+            }
+        }
+        return core::error_t::no_error();
+    }
+
+    // An oid the place sees prints as its name, schema-qualified when the search path would not find it; any other
+    // as its digits, none as "-".
+    template<reg_kind Kind>
+    core::error_t vector_reg_out(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* state = static_cast<reg_names_state_t*>(ctx.state());
+        if (!state->loaded) {
+            load_reg_names(*state, Kind, inputs);
+        }
+        const auto* source = inputs.data[0].data<uint32_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) {
+            const auto oid = source[row];
+            const auto found = state->printed.find(oid);
+            if (found != state->printed.end()) {
+                output.set_value(row, std::string_view{found->second});
+            } else if (oid == 0) {
+                output.set_value(row, std::string_view{"-"});
+            } else {
+                const auto digits = std::to_string(oid);
+                output.set_value(row, std::string_view{digits});
+            }
+        });
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_reg_func(std::pmr::memory_resource* resource,
+                                                                     std::string_view name,
+                                                                     std::string_view description,
+                                                                     logical_type input,
+                                                                     logical_type output,
+                                                                     vector_exec_fn kernel) {
+        function_doc doc{resource, description, description, {"value"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      std::string{name},
+                                                                      arity::fixed_num(6),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::stable);
+        const complex_logical_type oid_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::OID});
+        const complex_logical_type name_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::TEXT});
+        const complex_logical_type rank_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::INTEGER});
+        kernel_signature_t sig(function_type_t::vector,
+                               {parameter_type::exact(input),
+                                parameter_type::exact(oid_list),
+                                parameter_type::exact(name_list),
+                                parameter_type::exact(name_list),
+                                parameter_type::exact(rank_list),
+                                parameter_type::exact(oid_list)},
+                               {output_type::fixed(output)});
+        vector_kernel k(std::move(sig), kernel, init_reg_names);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "catalog kernel must fit the declared slots and arity");
+        return fn;
+    }
+
+    // pg_typeof(value, type): the type of its argument, which validation finds and the executor binds as `type`.
+    core::error_t vector_pg_typeof(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+        const auto type_oid = inputs.data[1].data<uint32_t>()[0];
+        auto* rows = output.data<uint32_t>();
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            rows[row] = type_oid;
+            output.set_null(row, false);
+        }
+        return core::error_t::no_error();
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_pg_typeof_func(std::pmr::memory_resource* resource) {
+        constexpr std::string_view description = "pg_typeof(any) -> regtype: the type of the value";
+        function_doc doc{resource, description, description, {"value"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      std::string{pg_typeof_name},
+                                                                      arity::fixed_num(2),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::stable);
+        kernel_signature_t sig(
+            function_type_t::vector,
+            {parameter_type::variable(0), parameter_type::exact(complex_logical_type{logical_type::REGTYPE})},
+            {output_type::fixed(complex_logical_type{logical_type::REGTYPE})});
+        vector_kernel k(std::move(sig), vector_pg_typeof);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "catalog kernel must fit the declared slots and arity");
+        return fn;
+    }
+
 } // namespace
 
 namespace components::compute {
 
     // WARNING: the uid must mirror DEFAULT_FUNCTIONS entry 29 in function.hpp — a uid is the registration order.
     void register_catalog_functions(function_registry_t& r) { r.add_builtin(make_format_type_func(r.resource())); }
+
+    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries regclassin (216) .. to_regproc (231);
+    // this stage runs last, after register_pg_compat_functions.
+    void register_reg_type_functions(function_registry_t& r) {
+        const auto add = [&r](std::string_view name,
+                              std::string_view description,
+                              logical_type input,
+                              logical_type output,
+                              vector_exec_fn kernel) {
+            r.add_builtin(make_reg_func(r.resource(), name, description, input, output, kernel));
+        };
+        constexpr auto text = logical_type::TEXT;
+        add(regclassin_name,
+            "regclassin(text) -> regclass: the relation the name finds",
+            text,
+            logical_type::REGCLASS,
+            vector_reg_in<reg_kind::relation, false>);
+        add(regclassout_name,
+            "regclassout(regclass) -> text: the relation's name",
+            logical_type::REGCLASS,
+            text,
+            vector_reg_out<reg_kind::relation>);
+        add(regtypein_name,
+            "regtypein(text) -> regtype: the type the name finds",
+            text,
+            logical_type::REGTYPE,
+            vector_reg_in<reg_kind::type, false>);
+        add(regtypeout_name,
+            "regtypeout(regtype) -> text: the type's name",
+            logical_type::REGTYPE,
+            text,
+            vector_reg_out<reg_kind::type>);
+        add(regnamespacein_name,
+            "regnamespacein(text) -> regnamespace: the schema the name finds",
+            text,
+            logical_type::REGNAMESPACE,
+            vector_reg_in<reg_kind::schema, false>);
+        add(regnamespaceout_name,
+            "regnamespaceout(regnamespace) -> text: the schema's name",
+            logical_type::REGNAMESPACE,
+            text,
+            vector_reg_out<reg_kind::schema>);
+        add(to_regclass_name,
+            "to_regclass(text) -> regclass: the relation the name finds, NULL for none",
+            text,
+            logical_type::REGCLASS,
+            vector_reg_in<reg_kind::relation, true>);
+        add(to_regtype_name,
+            "to_regtype(text) -> regtype: the type the name finds, NULL for none",
+            text,
+            logical_type::REGTYPE,
+            vector_reg_in<reg_kind::type, true>);
+        add(to_regnamespace_name,
+            "to_regnamespace(text) -> regnamespace: the schema the name finds, NULL for none",
+            text,
+            logical_type::REGNAMESPACE,
+            vector_reg_in<reg_kind::schema, true>);
+        r.add_builtin(make_pg_typeof_func(r.resource()));
+        add(regrolein_name,
+            "regrolein(text) -> regrole: the role the name finds",
+            text,
+            logical_type::REGROLE,
+            vector_reg_in<reg_kind::role, false>);
+        add(regroleout_name,
+            "regroleout(regrole) -> text: the role's name",
+            logical_type::REGROLE,
+            text,
+            vector_reg_out<reg_kind::role>);
+        add(to_regrole_name,
+            "to_regrole(text) -> regrole: the role the name finds, NULL for none",
+            text,
+            logical_type::REGROLE,
+            vector_reg_in<reg_kind::role, true>);
+        add(regprocin_name,
+            "regprocin(text) -> regproc: the one function the name finds",
+            text,
+            logical_type::REGPROC,
+            vector_reg_in<reg_kind::proc, false>);
+        add(regprocout_name,
+            "regprocout(regproc) -> text: the function's name",
+            logical_type::REGPROC,
+            text,
+            vector_reg_out<reg_kind::proc>);
+        add(to_regproc_name,
+            "to_regproc(text) -> regproc: the one function the name finds, NULL for none or several",
+            text,
+            logical_type::REGPROC,
+            vector_reg_in<reg_kind::proc, true>);
+    }
 
 } // namespace components::compute

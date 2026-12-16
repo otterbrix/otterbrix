@@ -226,6 +226,18 @@ namespace services::disk {
         co_return co_await std::move(fut);
     }
 
+    // A catalog table only: a user table's rows are read through its scan blocks.
+    manager_disk_t::unique_future<core::result_wrapper_t<std::pmr::vector<components::vector::data_chunk_t>>>
+    manager_disk_t::read_catalog_table(execution_context_t ctx,
+                                       components::catalog::oid_t table_oid,
+                                       std::vector<std::size_t> projected_cols) {
+        if (catalog::find_system_table(table_oid) == nullptr) {
+            co_return core::error_t{core::error_code_t::internal_error,
+                                    std::pmr::string{"read_catalog_table: not a system table", resource()}};
+        }
+        co_return co_await scan_table(table_oid, std::move(projected_cols), ctx.txn);
+    }
+
     manager_disk_t::unique_future<
         core::result_wrapper_t<std::pmr::vector<std::pmr::vector<components::vector::data_chunk_t>>>>
     manager_disk_t::read_chunks_by_keys(execution_context_t ctx,

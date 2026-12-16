@@ -239,6 +239,11 @@ namespace components::vector::arrow {
             case logical_type::UHUGEINT:
             case logical_type::BIT:
             case logical_type::STRING_LITERAL:
+            case logical_type::REGCLASS:
+            case logical_type::REGTYPE:
+            case logical_type::REGNAMESPACE:
+            case logical_type::REGROLE:
+            case logical_type::REGPROC:
             case logical_type::INTEGER_LITERAL:
             case logical_type::POINTER:
             case logical_type::VALIDITY:

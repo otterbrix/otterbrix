@@ -77,6 +77,10 @@ namespace components::operators {
                 out.push_back({pg_namespace_table, 0});
                 out.push_back({pg_depend_table, 1});
                 out.push_back({pg_depend_table, 3});
+            } else if (classid == pg_authid_table) {
+                out.push_back({pg_authid_table, 0});
+                out.push_back({pg_depend_table, 1});
+                out.push_back({pg_depend_table, 3});
             } else if (classid == pg_database_table) {
                 out.push_back({pg_database_table, 0});
                 out.push_back({pg_depend_table, 1});

@@ -19,6 +19,7 @@
 #include <logical_plan/node_create_sequence.hpp>
 #include <logical_plan/node_create_type.hpp>
 #include <logical_plan/node_create_view.hpp>
+#include <logical_plan/node_data.hpp>
 #include <logical_plan/node_delete.hpp>
 #include <logical_plan/node_drop.hpp>
 #include <logical_plan/node_dynamic_cascade_delete.hpp>
@@ -46,6 +47,41 @@ namespace components::planner {
             auto ins = logical_plan::make_node_insert(r, std::move(row));
             ins->set_table_oid(catalog_table_oid);
             return ins;
+        }
+
+        // The VALUES rows of a catalog write; nullptr when its source is anything else.
+        const logical_plan::node_data_t* catalog_write_rows(const logical_plan::node_insert_t& insert) {
+            if (insert.children().size() != 1 || insert.children().front()->type() != logical_plan::node_type::data_t) {
+                return nullptr;
+            }
+            return static_cast<const logical_plan::node_data_t*>(insert.children().front().get());
+        }
+
+        // A catalog row's identity comes from the oid generator alone: each row's NULL "oid" cell takes the next oid
+        // of the statement's round (compute_oid_demand counted one per row); an oid written by the caller could be
+        // one the generator hands out later.
+        core::result_wrapper_t<node_ptr>
+        rewrite_catalog_insert(std::pmr::memory_resource* r, node_ptr node, catalog::oid_batch_t& oid_batch) {
+            auto* insert = static_cast<logical_plan::node_insert_t*>(node.get());
+            const auto oid_column = catalog::oid_column_of(insert->table_oid());
+            if (oid_column < 0) {
+                return node;
+            }
+            if (catalog_write_rows(*insert) == nullptr) {
+                return core::error_t{core::error_code_t::unimplemented_yet,
+                                     std::pmr::string{"a catalog write takes its rows as values", r}};
+            }
+            auto& rows = static_cast<logical_plan::node_data_t*>(insert->children().front().get())->data_chunk();
+            auto& oids = rows.data[static_cast<uint64_t>(oid_column)];
+            for (uint64_t row = 0; row < rows.size(); ++row) {
+                if (!oids.is_null(row)) {
+                    return core::error_t{core::error_code_t::invalid_parameter,
+                                         std::pmr::string{"a catalog row's oid is assigned, never written", r}};
+                }
+                oids.data<catalog::oid_t>()[row] = oid_batch.allocate();
+                oids.validity().set(row, true);
+            }
+            return node;
         }
 
         node_ptr rewrite_insert(std::pmr::memory_resource* r,
@@ -651,6 +687,11 @@ namespace components::planner {
                     seed_objid = d->type_oid();
                     target = qualified_name_t{d->target().collection};
                     break;
+                case logical_plan::drop_target_kind::role:
+                    classid = catalog::well_known_oid::pg_authid_table;
+                    seed_objid = d->role_oid();
+                    target = qualified_name_t{d->target().collection};
+                    break;
                 case logical_plan::drop_target_kind::collection:
                     break;
                 case logical_plan::drop_target_kind::index:
@@ -744,6 +785,9 @@ namespace components::planner {
             using namespace logical_plan;
             switch (node->type()) {
                 case node_type::insert_t:
+                    if (static_cast<const node_insert_t*>(node.get())->is_catalog_write()) {
+                        return rewrite_catalog_insert(r, node, oid_batch);
+                    }
                     return rewrite_insert(r, node);
                 case node_type::insert_on_conflict_t:
                     return rewrite_insert_on_conflict(r, node);
@@ -895,6 +939,15 @@ namespace components::planner {
                     }
                 }
                 return need;
+            }
+            case nt::insert_t: {
+                // A catalog write: one oid per row of a table whose rows have one (rewrite_catalog_insert).
+                const auto* insert = static_cast<const logical_plan::node_insert_t*>(node);
+                if (!insert->is_catalog_write() || catalog::oid_column_of(insert->table_oid()) < 0) {
+                    return 0;
+                }
+                const auto* rows = catalog_write_rows(*insert);
+                return rows == nullptr ? 0 : static_cast<std::size_t>(rows->data_chunk().size());
             }
             default:
                 // DROP * / DML / non-DDL — no pre-allocated OIDs.

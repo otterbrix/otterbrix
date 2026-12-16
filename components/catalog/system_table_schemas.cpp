@@ -89,6 +89,25 @@ namespace components::catalog {
             return c;
         }
 
+        // PostgreSQL 18's roles. Rows come from the host (CREATE ROLE) and the bootstrap role; nothing reads the
+        // attributes to grant or refuse. rolpassword stays NULL: authentication is the host's.
+        std::vector<column_definition_t> pg_authid_columns() {
+            std::vector<column_definition_t> c;
+            c.emplace_back("oid", oid_col(), true);
+            c.emplace_back("rolname", str_col(), true);
+            c.emplace_back("rolsuper", bool_col(), true);
+            c.emplace_back("rolinherit", bool_col(), true);
+            c.emplace_back("rolcreaterole", bool_col(), true);
+            c.emplace_back("rolcreatedb", bool_col(), true);
+            c.emplace_back("rolcanlogin", bool_col(), true);
+            c.emplace_back("rolreplication", bool_col(), true);
+            c.emplace_back("rolbypassrls", bool_col(), true);
+            c.emplace_back("rolconnlimit", i32_col(), true);
+            c.emplace_back("rolpassword", str_col(), false);
+            c.emplace_back("rolvaliduntil", complex_logical_type{logical_type::TIMESTAMP_TZ}, false);
+            return c;
+        }
+
         std::vector<column_definition_t> pg_type_columns() {
             std::vector<column_definition_t> c;
             c.emplace_back("oid", oid_col(), true);
@@ -263,9 +282,9 @@ namespace components::catalog {
     std::span<const system_table_def_t> all_system_tables() {
         // pg_database must come first — every catalog object is scoped to a database (seeded via
         // well_known_oid::main_database, manager_disk_t::bootstrap_system_tables_sync).
-        static const std::array<system_table_def_t, 18> tables = []() {
+        static const std::array<system_table_def_t, 19> tables = []() {
             const oid_t pg_catalog = well_known_oid::pg_catalog_namespace;
-            std::array<system_table_def_t, 18> defs{{
+            std::array<system_table_def_t, 19> defs{{
                 {"pg_database", well_known_oid::pg_database_table, pg_catalog, relkind::regular, pg_database_columns()},
                 {"pg_namespace",
                  well_known_oid::pg_namespace_table,
@@ -304,6 +323,7 @@ namespace components::catalog {
                 {"pg_enum", well_known_oid::pg_enum_table, pg_catalog, relkind::regular, pg_enum_columns()},
                 {"pg_range", well_known_oid::pg_range_table, pg_catalog, relkind::regular, pg_range_columns()},
                 {"pg_attrdef", well_known_oid::pg_attrdef_table, pg_catalog, relkind::regular, pg_attrdef_columns()},
+                {"pg_authid", well_known_oid::pg_authid_table, pg_catalog, relkind::regular, pg_authid_columns()},
             }};
             // oids have no arithmetic: the counters count, each number becomes an oid.
             std::uint32_t next_attoid = static_cast<unsigned>(FIRST_SYSTEM_ATTOID);
@@ -350,6 +370,19 @@ namespace components::catalog {
             }
         }
         return nullptr;
+    }
+
+    int64_t oid_column_of(oid_t relation_oid) {
+        const auto* def = find_system_table(relation_oid);
+        if (def == nullptr) {
+            return -1;
+        }
+        for (std::size_t column = 0; column < def->columns.size(); ++column) {
+            if (def->columns[column].name() == "oid") {
+                return static_cast<int64_t>(column);
+            }
+        }
+        return -1;
     }
 
     const system_table_def_t* find_system_table_by_name(std::string_view name) {
@@ -400,6 +433,16 @@ namespace components::catalog {
                 return "uint8";
             case LT::OID:
                 return "oid";
+            case LT::REGCLASS:
+                return "regclass";
+            case LT::REGTYPE:
+                return "regtype";
+            case LT::REGNAMESPACE:
+                return "regnamespace";
+            case LT::REGROLE:
+                return "regrole";
+            case LT::REGPROC:
+                return "regproc";
             case LT::HUGEINT:
                 return "int16"; // no PG equivalent
             case LT::UHUGEINT:
@@ -453,6 +496,16 @@ namespace components::catalog {
             return LT::UBIGINT;
         if (n == "oid")
             return LT::OID;
+        if (n == "regclass")
+            return LT::REGCLASS;
+        if (n == "regtype")
+            return LT::REGTYPE;
+        if (n == "regnamespace")
+            return LT::REGNAMESPACE;
+        if (n == "regrole")
+            return LT::REGROLE;
+        if (n == "regproc")
+            return LT::REGPROC;
         if (n == "int16")
             return LT::HUGEINT;
         if (n == "uint16")
@@ -1198,6 +1251,16 @@ namespace components::catalog {
                 return ns::float64_array_type;
             case LT::OID:
                 return ns::oid_array_type;
+            case LT::REGCLASS:
+                return ns::regclass_array_type;
+            case LT::REGTYPE:
+                return ns::regtype_array_type;
+            case LT::REGNAMESPACE:
+                return ns::regnamespace_array_type;
+            case LT::REGROLE:
+                return ns::regrole_array_type;
+            case LT::REGPROC:
+                return ns::regproc_array_type;
             case LT::TIMESTAMP:
                 return ns::timestamp_array_type;
             case LT::DATE:
@@ -1290,6 +1353,11 @@ namespace components::catalog {
             case LT::INTEGER:
             case LT::UINTEGER:
             case LT::OID:
+            case LT::REGCLASS:
+            case LT::REGTYPE:
+            case LT::REGNAMESPACE:
+            case LT::REGROLE:
+            case LT::REGPROC:
             case LT::FLOAT:
                 return base(4, true, typcategory::numeric);
             case LT::BIGINT:
@@ -1360,6 +1428,16 @@ namespace components::catalog {
                 return LT::TEXT;
             case static_cast<unsigned>(ns::oid_type):
                 return LT::OID;
+            case static_cast<unsigned>(ns::regclass_type):
+                return LT::REGCLASS;
+            case static_cast<unsigned>(ns::regtype_type):
+                return LT::REGTYPE;
+            case static_cast<unsigned>(ns::regnamespace_type):
+                return LT::REGNAMESPACE;
+            case static_cast<unsigned>(ns::regrole_type):
+                return LT::REGROLE;
+            case static_cast<unsigned>(ns::regproc_type):
+                return LT::REGPROC;
             case static_cast<unsigned>(ns::timestamp_type):
                 return LT::TIMESTAMP;
             case static_cast<unsigned>(ns::timestamp_tz_type):
@@ -1415,6 +1493,16 @@ namespace components::catalog {
                 return ns::string_type;
             case LT::OID:
                 return ns::oid_type;
+            case LT::REGCLASS:
+                return ns::regclass_type;
+            case LT::REGTYPE:
+                return ns::regtype_type;
+            case LT::REGNAMESPACE:
+                return ns::regnamespace_type;
+            case LT::REGROLE:
+                return ns::regrole_type;
+            case LT::REGPROC:
+                return ns::regproc_type;
             case LT::TIMESTAMP:
                 return ns::timestamp_type;
             case LT::TIMESTAMP_TZ:

@@ -731,6 +731,31 @@ namespace components::catalog {
         return result;
     }
 
+    vector::data_chunk_t make_pg_authid_row(std::pmr::memory_resource* resource,
+                                            oid_t role_oid,
+                                            std::string_view role_name,
+                                            const role_attributes_t& attributes) {
+        const auto& def = system_table(well_known_oid::pg_authid_table);
+        return make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
+            if (role_oid == INVALID_OID) {
+                c.data[pg_authid_col::oid].set_null(0, true);
+            } else {
+                set_oid(c, pg_authid_col::oid, 0, role_oid);
+            }
+            set_str(c, pg_authid_col::rolname, 0, role_name, r);
+            set_bool(c, pg_authid_col::rolsuper, 0, attributes.superuser);
+            set_bool(c, pg_authid_col::rolinherit, 0, attributes.inherit);
+            set_bool(c, pg_authid_col::rolcreaterole, 0, attributes.create_role);
+            set_bool(c, pg_authid_col::rolcreatedb, 0, attributes.create_db);
+            set_bool(c, pg_authid_col::rolcanlogin, 0, attributes.can_login);
+            set_bool(c, pg_authid_col::rolreplication, 0, attributes.replication);
+            set_bool(c, pg_authid_col::rolbypassrls, 0, attributes.bypass_rls);
+            set_i32(c, pg_authid_col::rolconnlimit, 0, attributes.connection_limit);
+            c.data[pg_authid_col::rolpassword].set_null(0, true);
+            c.data[pg_authid_col::rolvaliduntil].set_null(0, true);
+        });
+    }
+
     vector::data_chunk_t make_pg_type_row(std::pmr::memory_resource* resource,
                                           oid_t type_oid,
                                           std::string_view type_name,

@@ -64,6 +64,24 @@ namespace services::dispatcher::validation {
 
         const complex_logical_type invalid_type{logical_type::INVALID};
         const complex_logical_type boolean_type{logical_type::BOOLEAN};
+        const complex_logical_type text_type{logical_type::TEXT};
+
+        // The input or output function of a reg* type.
+        std::string_view reg_function_of(logical_type reg, bool input) {
+            namespace compute = components::compute;
+            switch (reg) {
+                case logical_type::REGCLASS:
+                    return input ? compute::regclassin_name : compute::regclassout_name;
+                case logical_type::REGTYPE:
+                    return input ? compute::regtypein_name : compute::regtypeout_name;
+                case logical_type::REGROLE:
+                    return input ? compute::regrolein_name : compute::regroleout_name;
+                case logical_type::REGPROC:
+                    return input ? compute::regprocin_name : compute::regprocout_name;
+                default:
+                    return input ? compute::regnamespacein_name : compute::regnamespaceout_name;
+            }
+        }
 
         template<typename... Args>
         std::pmr::string message(std::pmr::memory_resource* resource, const Args&... args) {
@@ -133,7 +151,7 @@ namespace services::dispatcher::validation {
                         resolve_function_call(expression, inside_aggregate);
                         break;
                     case expression_group::cast:
-                        resolve_cast(static_cast<cast_expression_t*>(expression.get()), inside_aggregate);
+                        resolve_cast(expression, inside_aggregate);
                         break;
                     case expression_group::aggregate:
                         resolve_aggregate(static_cast<aggregate_expression_t*>(expression.get()), inside_aggregate);
@@ -213,9 +231,53 @@ namespace services::dispatcher::validation {
                 splice_cast(context_.resource, operand, target, cast);
             }
 
+            // An untyped literal or $n among values of one reg* type is read as that type, by its input function.
+            void read_untyped_as_reg(std::span<param_storage* const> operands, std::span<complex_logical_type> types) {
+                auto reg = logical_type::INVALID;
+                for (const auto& type : types) {
+                    if (!components::types::is_reg_type(type.type())) {
+                        continue;
+                    }
+                    if (reg != logical_type::INVALID && reg != type.type()) {
+                        return;
+                    }
+                    reg = type.type();
+                }
+                if (reg == logical_type::INVALID) {
+                    return;
+                }
+                for (size_t index = 0; index < operands.size(); index++) {
+                    auto& operand = *operands[index];
+                    if (const auto parameter = untyped_parameter(operand); parameter) {
+                        if (auto refused = context_.parameter_types->give(*parameter, text_type);
+                            refused.contains_error()) {
+                            error_ = std::move(refused);
+                            return;
+                        }
+                        types[index] = text_type;
+                    } else if (types[index].type() != logical_type::STRING_LITERAL) {
+                        continue;
+                    }
+                    const auto cardinality =
+                        is_expr(operand) ? as_expr(operand)->cardinality() : cardinality_t::constant;
+                    const param_storage value = operand;
+                    expression_ptr call;
+                    call_reg_function(call, value, types[index], cardinality, reg, true, false);
+                    if (error_.contains_error()) {
+                        return;
+                    }
+                    operand = call;
+                    types[index] = call->result_type();
+                }
+            }
+
             [[nodiscard]] complex_logical_type unify_operands(std::span<param_storage* const> operands,
                                                               std::span<complex_logical_type> types,
                                                               std::string_view what) {
+                read_untyped_as_reg(operands, types);
+                if (error_.contains_error()) {
+                    return invalid_type;
+                }
                 auto common = context_.cast_registry.find_best_common_type(types);
                 if (!common.has_value()) {
                     error_ = core::error_t(core::error_code_t::datatype_mismatch,
@@ -611,12 +673,47 @@ namespace services::dispatcher::validation {
                 last_cardinality_ = combined;
             }
 
-            void resolve_cast(cast_expression_t* conversion, bool inside_aggregate) {
-                const auto source = slot(conversion->child(), inside_aggregate);
+            void resolve_cast(expression_ptr& expression, bool inside_aggregate) {
+                auto* conversion = static_cast<cast_expression_t*>(expression.get());
+                auto source = slot(conversion->child(), inside_aggregate);
                 if (error_.contains_error()) {
                     return;
                 }
                 if (conversion->cast()) {
+                    return;
+                }
+                // A reg* value reads and prints as a catalog name: its input / output function, not a cast.
+                const auto target_kind = conversion->result_type().type();
+                if (components::types::is_reg_type(target_kind)) {
+                    if (const auto parameter = untyped_parameter(conversion->child()); parameter) {
+                        if (auto refused = context_.parameter_types->give(*parameter, text_type);
+                            refused.contains_error()) {
+                            error_ = std::move(refused);
+                            return;
+                        }
+                        source = text_type;
+                    }
+                    if (source.type() == logical_type::TEXT || source.type() == logical_type::STRING_LITERAL) {
+                        const param_storage value = conversion->child();
+                        call_reg_function(expression,
+                                          value,
+                                          source,
+                                          last_cardinality_,
+                                          target_kind,
+                                          true,
+                                          inside_aggregate);
+                        return;
+                    }
+                }
+                if (components::types::is_reg_type(source.type()) && target_kind == logical_type::TEXT) {
+                    const param_storage value = conversion->child();
+                    call_reg_function(expression,
+                                      value,
+                                      source,
+                                      last_cardinality_,
+                                      source.type(),
+                                      false,
+                                      inside_aggregate);
                     return;
                 }
                 if (complex_logical_type::contains(conversion->result_type(), [](const complex_logical_type& part) {
@@ -722,7 +819,88 @@ namespace services::dispatcher::validation {
                     }
                     argument_types.front() = boolean_type;
                 }
+                bind_call(expression, argument_types, combined, inside_aggregate);
+            }
 
+        public:
+            // `value`, of type `value_type` and `cardinality`, handed to the input (`input`) or output function of the
+            // reg* type `reg` with the catalog names it reads; `expression` becomes that call and keeps its name, if any.
+            void call_reg_function(expression_ptr& expression,
+                                   const param_storage& value,
+                                   const complex_logical_type& value_type,
+                                   cardinality_t cardinality,
+                                   logical_type reg,
+                                   bool input,
+                                   bool inside_aggregate) {
+                if (context_.reg_names == nullptr) {
+                    fail(core::error_code_t::unimplemented_yet,
+                         message(context_.resource,
+                                 "type ",
+                                 components::catalog::describe_type(complex_logical_type{reg}),
+                                 " is not supported here"));
+                    return;
+                }
+                if (!context_.reg_names->bound) {
+                    fail(core::error_code_t::internal_error, "a reg* value without the catalog names it reads");
+                    return;
+                }
+                const auto& names = *context_.reg_names;
+                const auto* lists = names.lists_of(reg);
+                std::pmr::vector<param_storage> args(context_.resource);
+                std::pmr::vector<complex_logical_type> argument_types(context_.resource);
+                args.push_back(value);
+                argument_types.push_back(value_type);
+                for (std::size_t at = 0; at < reg_name_arguments_t::list_count; ++at) {
+                    args.emplace_back(lists[at]);
+                    argument_types.push_back(parameter_type(lists[at]));
+                }
+                expression_ptr call = make_function_expression(
+                    context_.resource,
+                    function_qualified_name_t{core::function_name_t{std::string{reg_function_of(reg, input)}}},
+                    std::move(args));
+                std::string alias;
+                if (expression != nullptr) {
+                    call->key() = expression->key();
+                    call->set_result_alias(expression->result_alias());
+                    if (expression->result_type().has_alias()) {
+                        alias = std::string(expression->result_type().alias());
+                    }
+                }
+                expression = call;
+                bind_call(expression, argument_types, cardinality, inside_aggregate);
+                if (!error_.contains_error() && !alias.empty()) {
+                    auto typed = expression->result_type();
+                    typed.set_alias(alias);
+                    expression->set_result_type(typed);
+                }
+            }
+
+        private:
+            [[nodiscard]] bool is_pg_typeof(components::compute::function_uid uid) const {
+                if (!components::compute::is_builtin(uid)) {
+                    return false;
+                }
+                const auto* function = context_.function_registry.get_function(uid);
+                return function != nullptr && function->name() == components::compute::pg_typeof_name;
+            }
+
+            // pg_typeof: the slot the executor bound takes the type of the argument once validation is done.
+            void note_type_of(const function_expression_t& call,
+                              const std::pmr::vector<complex_logical_type>& argument_types) {
+                if (context_.reg_names == nullptr || call.args().size() != 2 || !is_parameter(call.args()[1])) {
+                    fail(core::error_code_t::internal_error, "pg_typeof without the slot of its answer");
+                    return;
+                }
+                context_.reg_names->type_of_values.push_back(
+                    reg_name_arguments_t::type_of_value_t{as_parameter(call.args()[1]), argument_types.front()});
+            }
+
+            // `expression`, a call whose arguments are resolved to `argument_types`, bound to its function.
+            void bind_call(expression_ptr& expression,
+                           const std::pmr::vector<complex_logical_type>& argument_types,
+                           cardinality_t combined,
+                           bool inside_aggregate) {
+                auto* call = static_cast<function_expression_t*>(expression.get());
                 // An aggregate's argument is row-wise, so a call inside one is a vector function
                 // however the surrounding clause was masked. Aggregates stay admissible so a
                 // nested reduction is reported as nesting below, not as a masked-out name.
@@ -769,6 +947,12 @@ namespace services::dispatcher::validation {
                 call->set_function(resolved_copy(resolved.value().pin));
                 call->set_volatility(resolved.value().volatility);
                 call->set_result_type(resolved.value().result);
+                if (is_pg_typeof(resolved.value().pin.uid)) {
+                    note_type_of(*call, argument_types);
+                    if (error_.contains_error()) {
+                        return;
+                    }
+                }
                 if (!reduces) {
                     last_cardinality_ = combined;
                     return;
@@ -1044,6 +1228,10 @@ namespace services::dispatcher::validation {
                 core::error_code_t::indeterminate_datatype,
                 std::pmr::string{"could not resolve a concrete type for expression", context.resource});
         }
+        // The statement answers a reg* value as its name.
+        if (context.reg_as_text && components::types::is_reg_type(result_type.type())) {
+            return reg_value_as_text(expression, context);
+        }
         if (result_type.type() == logical_type::STRING_LITERAL && context.required_type.type() == logical_type::ANY &&
             context.literals == untyped_literals::become_text) {
             // Nothing gave the literal a type, so it is text (PostgreSQL resolveTargetListUnknowns).
@@ -1077,5 +1265,14 @@ namespace services::dispatcher::validation {
         }
         expression = components::expressions::as_expr(required);
         return core::error_t::no_error();
+    }
+
+    core::error_t reg_value_as_text(expression_ptr& expression, const expression_context_t& context) {
+        resolver_t resolver{context, nullptr};
+        const complex_logical_type reg_type = expression->result_type();
+        const param_storage value{expression};
+        resolver
+            .call_reg_function(expression, value, reg_type, expression->cardinality(), reg_type.type(), false, false);
+        return resolver.take_error();
     }
 } // namespace services::dispatcher::validation

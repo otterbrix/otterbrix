@@ -77,6 +77,10 @@ namespace components::logical_plan {
     public:
         explicit node_insert_t(std::pmr::memory_resource* resource);
 
+        // Catalog rows the engine or its host built: a system table addressed by oid, never by a written name (SQL
+        // DML naming pg_catalog is refused). An "oid" cell left NULL gets its oid in the statement's oid round.
+        [[nodiscard]] bool is_catalog_write() const noexcept;
+
         std::pmr::vector<expressions::key_t>& key_translation();
         const std::pmr::vector<expressions::key_t>& key_translation() const;
 

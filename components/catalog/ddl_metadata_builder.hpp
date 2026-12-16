@@ -117,6 +117,25 @@ namespace components::catalog {
                               const std::vector<oid_t>& column_attoids,
                               char indtype);
 
+    // A role's attributes as pg_authid keeps them (PostgreSQL 18 CREATE ROLE defaults).
+    struct role_attributes_t {
+        bool superuser{false};
+        bool inherit{true};
+        bool create_role{false};
+        bool create_db{false};
+        bool can_login{false};
+        bool replication{false};
+        bool bypass_rls{false};
+        std::int32_t connection_limit{-1};
+    };
+
+    // One pg_authid row, as bootstrap seeds its role and CREATE ROLE writes one. INVALID_OID leaves the oid NULL: the
+    // statement's oid round assigns it (a catalog write).
+    vector::data_chunk_t make_pg_authid_row(std::pmr::memory_resource* resource,
+                                            oid_t role_oid,
+                                            std::string_view role_name,
+                                            const role_attributes_t& attributes);
+
     // One pg_type row, as bootstrap seeds a built-in and CREATE TYPE writes a user type.
     vector::data_chunk_t make_pg_type_row(std::pmr::memory_resource* resource,
                                           oid_t type_oid,

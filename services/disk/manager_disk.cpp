@@ -63,6 +63,7 @@ namespace services::disk {
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::update_pg_attribute_commit_id_fields>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::scan_by_keys>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::read_chunks_by_key>,
+            actor_zeta::msg_id<manager_disk_t, &manager_disk_t::read_catalog_table>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::read_chunks_by_keys>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::compact_relkind_g_storage>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::add_storage_column>,
@@ -694,6 +695,10 @@ namespace services::disk {
             }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::read_chunks_by_keys>: {
                 co_await actor_zeta::dispatch(this, &manager_disk_t::read_chunks_by_keys, msg);
+                break;
+            }
+            case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::read_catalog_table>: {
+                co_await actor_zeta::dispatch(this, &manager_disk_t::read_catalog_table, msg);
                 break;
             }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::delete_pg_catalog_rows>: {

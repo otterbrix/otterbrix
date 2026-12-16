@@ -141,6 +141,8 @@ set( ${PROJECT_NAME}_SOURCES
         test_transaction_access.cpp
         test_insert_default_cells.cpp
         test_pg_attrdef.cpp
+        test_reg_types.cpp
+        test_roles.cpp
         test_current_place.cpp
         test_remote_databases.cpp
         test_connection_names.cpp

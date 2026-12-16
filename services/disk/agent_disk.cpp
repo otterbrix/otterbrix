@@ -2760,6 +2760,14 @@ namespace services::disk {
                                                             int64_t{-1},
                                                             false,
                                                             true};
+            // PostgreSQL 18 pg_authid_rolname_index: a role name is unique in the whole catalog, no scope.
+            static constexpr catalog_name_key_t pg_authid_key{cat::pg_authid_col::rolname,
+                                                              int64_t{-1},
+                                                              "rolname",
+                                                              nullptr,
+                                                              core::error_code_t::duplicate_object,
+                                                              "role",
+                                                              int64_t{-1}};
             switch (static_cast<unsigned>(table_oid)) {
                 case static_cast<unsigned>(cat::well_known_oid::pg_class_table):
                     return &pg_class_key;
@@ -2775,6 +2783,8 @@ namespace services::disk {
                     return &pg_proc_key;
                 case static_cast<unsigned>(cat::well_known_oid::pg_cast_table):
                     return &pg_cast_key;
+                case static_cast<unsigned>(cat::well_known_oid::pg_authid_table):
+                    return &pg_authid_key;
                 default:
                     return nullptr;
             }

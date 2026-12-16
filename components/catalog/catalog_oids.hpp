@@ -49,8 +49,10 @@ namespace components::catalog {
         // databases get OIDs from oid_generator (>= FIRST_USER_OID) via ddl_create_database.
         inline constexpr oid_t main_database{5};
         inline constexpr const char* main_database_name = "main";
-        // The one role: current_user, and the owner pg_tables / pg_views / pg_matviews report. Otterbrix has no roles,
-        // so every privilege check answers true (PostgreSQL's bootstrap superuser is "postgres").
+        // The bootstrap role (pg_authid, PostgreSQL's BOOTSTRAP_SUPERUSERID): current_user, and the owner pg_tables /
+        // pg_views / pg_matviews report. The host adds its roles to pg_authid; nothing checks privileges, so every
+        // privilege check answers true (PostgreSQL's bootstrap superuser is "postgres").
+        inline constexpr oid_t bootstrap_role{10};
         inline constexpr const char* default_role_name = "otterbrix";
 
         // Namespaces (pg_namespace.oid). PostgreSQL assigns information_schema at initdb, from 12000 up.
@@ -66,6 +68,7 @@ namespace components::catalog {
         inline constexpr oid_t pg_database_table{1262};
         inline constexpr oid_t pg_sequence_table{2224};
         inline constexpr oid_t pg_attrdef_table{2604};
+        inline constexpr oid_t pg_authid_table{1260};
         inline constexpr oid_t pg_cast_table{2605};
         inline constexpr oid_t pg_constraint_table{2606};
         inline constexpr oid_t pg_depend_table{2608};
@@ -97,6 +100,11 @@ namespace components::catalog {
         inline constexpr oid_t time_tz_type{1266};
         inline constexpr oid_t numeric_type{1700};
         inline constexpr oid_t uuid_type{2950};
+        inline constexpr oid_t regclass_type{2205};
+        inline constexpr oid_t regtype_type{2206};
+        inline constexpr oid_t regnamespace_type{4089};
+        inline constexpr oid_t regrole_type{4096};
+        inline constexpr oid_t regproc_type{24};
         inline constexpr oid_t int8_type{8000};
         inline constexpr oid_t uint8_type{8001};
         inline constexpr oid_t uint16_type{8002};
@@ -135,6 +143,11 @@ namespace components::catalog {
         inline constexpr oid_t numeric_array_type{1231};
         inline constexpr oid_t time_tz_array_type{1270};
         inline constexpr oid_t uuid_array_type{2951};
+        inline constexpr oid_t regclass_array_type{2210};
+        inline constexpr oid_t regtype_array_type{2211};
+        inline constexpr oid_t regnamespace_array_type{4090};
+        inline constexpr oid_t regrole_array_type{4097};
+        inline constexpr oid_t regproc_array_type{1008};
         inline constexpr oid_t int8_array_type{8050};
         inline constexpr oid_t uint8_array_type{8051};
         inline constexpr oid_t uint16_array_type{8052};

@@ -138,7 +138,88 @@ namespace components::operators {
                                 chunk.get_value<std::string_view>(col::typcategory, row) == "A") {
                                 named.element = element;
                             }
+                            named.typname = std::string{chunk.get_value<std::string_view>(col::typname, row)};
+                            named.namespace_oid = type_namespace;
                             entry.type_names.push_back(std::move(named));
+                        }
+                    }
+                }
+                entry.namespace_oid = place_schema;
+                if (entry.role_names_wanted || entry.object_names) {
+                    auto [_a, af] = actor_zeta::otterbrix::send(
+                        ctx->disk_address,
+                        &services::disk::manager_disk_t::read_catalog_table,
+                        exec_ctx,
+                        catalog::well_known_oid::pg_authid_table,
+                        std::vector<std::size_t>{catalog::pg_authid_col::oid, catalog::pg_authid_col::rolname});
+                    auto roles = co_await std::move(af);
+                    if (roles.has_error()) {
+                        set_error(roles.error());
+                        co_return;
+                    }
+                    for (const auto& chunk : roles.value()) {
+                        for (uint64_t row = 0; row < chunk.size(); ++row) {
+                            entry.role_names.push_back(components::logical_plan::resolved_object_name_t{
+                                chunk.get_value<catalog::oid_t>(0, row),
+                                catalog::INVALID_OID,
+                                std::string{chunk.get_value<std::string_view>(1, row)}});
+                        }
+                    }
+                }
+                if (!entry.object_names) {
+                    continue;
+                }
+                for (const auto oid : namespace_oids) {
+                    entry.namespace_names.push_back(
+                        components::logical_plan::resolved_object_name_t{oid, catalog::INVALID_OID, schemas[oid]});
+                }
+                std::pmr::vector<std::uint64_t> class_keys(resource_);
+                class_keys.emplace_back(catalog::pg_class_col::relnamespace);
+                auto [_c, cf] = actor_zeta::otterbrix::send(ctx->disk_address,
+                                                            &services::disk::manager_disk_t::read_chunks_by_keys,
+                                                            exec_ctx,
+                                                            catalog::well_known_oid::pg_class_table,
+                                                            std::move(class_keys),
+                                                            make_keys_batch(resource_, namespace_oids),
+                                                            std::pmr::vector<std::uint64_t>{resource_});
+                auto classes = co_await std::move(cf);
+                if (classes.has_error()) {
+                    set_error(classes.error());
+                    co_return;
+                }
+                for (const auto& batches : classes.value()) {
+                    for (const auto& chunk : batches) {
+                        for (uint64_t row = 0; row < chunk.size(); ++row) {
+                            namespace col = catalog::pg_class_col;
+                            entry.class_names.push_back(components::logical_plan::resolved_object_name_t{
+                                chunk.get_value<catalog::oid_t>(col::oid, row),
+                                chunk.get_value<catalog::oid_t>(col::relnamespace, row),
+                                std::string{chunk.get_value<std::string_view>(col::relname, row)}});
+                        }
+                    }
+                }
+                std::pmr::vector<std::uint64_t> proc_keys(resource_);
+                proc_keys.emplace_back(catalog::pg_proc_col::pronamespace);
+                auto [_p, pf] = actor_zeta::otterbrix::send(ctx->disk_address,
+                                                            &services::disk::manager_disk_t::read_chunks_by_keys,
+                                                            exec_ctx,
+                                                            catalog::well_known_oid::pg_proc_table,
+                                                            std::move(proc_keys),
+                                                            make_keys_batch(resource_, namespace_oids),
+                                                            std::pmr::vector<std::uint64_t>{resource_});
+                auto procs = co_await std::move(pf);
+                if (procs.has_error()) {
+                    set_error(procs.error());
+                    co_return;
+                }
+                for (const auto& batches : procs.value()) {
+                    for (const auto& chunk : batches) {
+                        for (uint64_t row = 0; row < chunk.size(); ++row) {
+                            namespace col = catalog::pg_proc_col;
+                            entry.proc_names.push_back(components::logical_plan::resolved_object_name_t{
+                                chunk.get_value<catalog::oid_t>(col::oid, row),
+                                chunk.get_value<catalog::oid_t>(col::pronamespace, row),
+                                std::string{chunk.get_value<std::string_view>(col::proname, row)}});
                         }
                     }
                 }

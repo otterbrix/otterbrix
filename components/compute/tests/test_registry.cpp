@@ -262,6 +262,20 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regclassin" || name == "regclassout" || name == "regtypein" || name == "regtypeout" ||
+                       name == "regnamespacein" || name == "regnamespaceout" || name == "to_regclass" ||
+                       name == "to_regtype" || name == "to_regnamespace" || name == "regrolein" ||
+                       name == "regroleout" || name == "to_regrole" || name == "regprocin" || name == "regprocout" ||
+                       name == "to_regproc") {
+                // The value, then the five name lists the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 6);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_typeof") {
+                // The value, then the type oid the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pg_client_encoding") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

@@ -16,11 +16,30 @@ namespace services::dispatcher::validation {
             case logical_type::REGROLE:
                 return 3;
             case logical_type::REGPROC:
+            case logical_type::REGPROCEDURE:
                 return 4;
             default:
                 assert(false && "group_of takes a reg* type");
                 return 0;
         }
+    }
+
+    std::size_t reg_name_arguments_t::lists_of(components::types::logical_type reg,
+                                               core::parameter_id_t (&lists)[max_lists]) const {
+        using components::types::logical_type;
+        std::size_t count = 0;
+        for (const auto id : groups[group_of(reg)]) {
+            lists[count++] = id;
+        }
+        if (reg == logical_type::REGPROCEDURE) {
+            for (const auto id : proc_arguments) {
+                lists[count++] = id;
+            }
+            for (const auto id : groups[group_of(logical_type::REGTYPE)]) {
+                lists[count++] = id;
+            }
+        }
+        return count;
     }
 
 } // namespace services::dispatcher::validation

@@ -2691,8 +2691,8 @@ namespace services::disk {
             bool text_scope{false};
             // The name column is an oid (pg_cast.castsource), not text.
             bool oid_name{false};
-            // A text column that tells apart rows of one name and scope (pg_proc.proargmatchers: one row per argument
-            // list); -1 when the key has none.
+            // A text or oid-list column that tells apart rows of one name and scope (pg_proc.proargtypes: one row per
+            // argument list); -1 when the key has none.
             int64_t match_col{-1};
             const char* match_alias{nullptr};
         };
@@ -2749,8 +2749,8 @@ namespace services::disk {
                                                             int64_t{-1},
                                                             false,
                                                             false,
-                                                            static_cast<int64_t>(cat::pg_proc_col::proargmatchers),
-                                                            "proargmatchers"};
+                                                            static_cast<int64_t>(cat::pg_proc_col::proargtypes),
+                                                            "proargtypes"};
             static constexpr catalog_name_key_t pg_cast_key{cat::pg_cast_col::castsource,
                                                             static_cast<int64_t>(cat::pg_cast_col::casttarget),
                                                             "castsource",
@@ -2880,10 +2880,19 @@ namespace services::disk {
                 return key.oid_name ? rows.get_value<components::catalog::oid_t>(column, i)
                                     : components::catalog::INVALID_OID;
             };
+            // Text as it is; a list of oids (pg_proc.proargtypes) as the bytes of its oids, equal when the lists are.
             const auto match_of = [](const components::vector::data_chunk_t& rows, int64_t column, uint64_t i) {
-                return column < 0 || rows.is_null(static_cast<uint64_t>(column), i)
-                           ? std::string_view{}
-                           : rows.get_value<std::string_view>(static_cast<uint64_t>(column), i);
+                if (column < 0 || rows.is_null(static_cast<uint64_t>(column), i)) {
+                    return std::string_view{};
+                }
+                const auto& values = rows.data[static_cast<uint64_t>(column)];
+                if (values.type().type() != components::types::logical_type::LIST) {
+                    return rows.get_value<std::string_view>(static_cast<uint64_t>(column), i);
+                }
+                const auto entry = values.data<components::types::list_entry_t>()[i];
+                const auto* oids = values.entry().data<components::catalog::oid_t>() + entry.offset;
+                return std::string_view{reinterpret_cast<const char*>(oids),
+                                        entry.length * sizeof(components::catalog::oid_t)};
             };
             const auto oid_scope = [&key](const components::vector::data_chunk_t& rows, uint64_t column, uint64_t i) {
                 return key.text_scope ? components::catalog::INVALID_OID

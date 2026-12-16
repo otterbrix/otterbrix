@@ -652,6 +652,8 @@ namespace {
         vector_kernel k(std::move(sig), vector_place_name);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
         assert(!added.contains_error() && "string kernel must fit the declared slots and arity");
+        // The place's name, which the executor binds.
+        fn->set_bound_arguments(1);
         return fn;
     }
 

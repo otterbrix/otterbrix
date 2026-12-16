@@ -226,22 +226,24 @@ struct dispatcher_fixture : actor_zeta::actor::actor_mixin<dispatcher_fixture> {
         return components::execution_context_t{session_id_t{}, components::table::transaction_data::committed(), {}};
     }
 
-    void seed_pg_proc_row(const std::string& fname) {
+    // The pg_proc row `function` would get in `schema`, returning another type.
+    void seed_pg_proc_row_returning_another_type(const components::compute::function& function,
+                                                 components::catalog::oid_t schema) {
         auto ctx = read_ctx();
         components::catalog::oid_batch_t batch;
         batch.oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
                                  components::table::transaction_data::committed(),
                                  std::size_t{1});
         const auto fn_oid = batch.allocate();
-        auto writes =
-            components::catalog::build_create_function_writes(resource_,
-                                                              fname,
-                                                              components::catalog::well_known_oid::pg_catalog_namespace,
-                                                              fn_oid,
-                                                              /*pronargs=*/1,
-                                                              /*prouid=*/0,
-                                                              /*proargmatchers=*/"",
-                                                              /*prorettype=*/"");
+        auto rows = components::catalog::proc_rows(resource_, function);
+        REQUIRE_FALSE(rows.has_error());
+        REQUIRE(rows.value().size() == 1);
+        auto& row = rows.value().front();
+        row.signature.prorettype += "|another";
+        const std::string fname{function.name()};
+        auto writes = components::catalog::build_create_function_writes(
+            resource_,
+            components::catalog::pg_proc_row_t{fn_oid, fname, schema, /*prouid=*/0, &row});
         for (auto& w : writes) {
             auto appended = disk_invoke(&manager_disk_t::append_pg_catalog_row, ctx, w.table_oid, std::move(w.row));
             REQUIRE_FALSE(appended.has_error());
@@ -365,18 +367,19 @@ TEST_CASE("services::dispatcher::register_udf_operator_refusal_leaves_no_registr
     dispatcher_fixture test(mr.get(), dispatcher_dir("udf_unwind"));
 
     const std::string fname = "udf_unwind_probe";
-    test.seed_pg_proc_row(fname);
+    // The operator refuses to change the return type of the row the catalog holds.
+    test.seed_pg_proc_row_returning_another_type(*make_probe_func(mr.get(), fname),
+                                                 components::catalog::well_known_oid::public_namespace);
 
     {
         auto err = registry_statements::register_udf(test, make_probe_func(mr.get(), fname));
         REQUIRE(err.contains_error());
-        REQUIRE(mentions(err, "already exists in the catalog"));
+        REQUIRE(err.type == core::error_code_t::invalid_function_definition);
     }
     {
         auto err = registry_statements::register_udf(test, make_probe_func(mr.get(), fname));
         REQUIRE(err.contains_error());
-        REQUIRE(mentions(err, "already exists in the catalog"));
-        REQUIRE(err.type == core::error_code_t::duplicate_function);
+        REQUIRE(err.type == core::error_code_t::invalid_function_definition);
     }
 }
 

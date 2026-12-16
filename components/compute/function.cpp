@@ -58,7 +58,8 @@ namespace components::compute {
         , arity_(other.arity_)
         , doc_(other.doc_, resource)
         , default_options_(other.default_options_)
-        , volatility_(other.volatility_) {}
+        , volatility_(other.volatility_)
+        , bound_arguments_(other.bound_arguments_) {}
 
     core::result_wrapper_t<std::reference_wrapper<const compute_kernel>>
     function::dispatch_exact(std::pmr::memory_resource* resource,

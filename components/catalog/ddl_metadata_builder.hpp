@@ -4,6 +4,7 @@
 #include "catalog_oids.hpp"
 #include "catalog_write.hpp"
 #include "oid_batch.hpp"
+#include "proc_arguments.hpp"
 #include "system_table_schemas.hpp"
 #include "view_binding.hpp"
 
@@ -155,14 +156,12 @@ namespace components::catalog {
                                                           oid_t array_type_oid,
                                                           std::span<const oid_t> enum_label_oids);
 
+    // One pg_proc row.
+    vector::data_chunk_t make_pg_proc_row(std::pmr::memory_resource* resource, const pg_proc_row_t& proc);
+
+    // The pg_proc row and its pg_depend edge to its schema.
     std::vector<catalog_write_t> build_create_function_writes(std::pmr::memory_resource* resource,
-                                                              const std::string& function_name,
-                                                              oid_t namespace_oid,
-                                                              oid_t fn_oid,
-                                                              std::int32_t pronargs,
-                                                              std::int64_t prouid,
-                                                              const std::string& proargmatchers,
-                                                              const std::string& prorettype);
+                                                              const pg_proc_row_t& proc);
 
     // One pg_cast row; castfunc is 0, a cast function has no pg_proc row.
     vector::data_chunk_t make_pg_cast_row(std::pmr::memory_resource* resource,

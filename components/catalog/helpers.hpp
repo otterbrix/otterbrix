@@ -180,6 +180,8 @@ namespace components::catalog {
         constexpr std::uint64_t prouid = 4;
         constexpr std::uint64_t proargmatchers = 5;
         constexpr std::uint64_t prorettype = 6;
+        constexpr std::uint64_t proargtypes = 7;
+        constexpr std::uint64_t provariadic = 8;
     } // namespace pg_proc_col
     namespace pg_enum_col {
         constexpr std::uint64_t oid = 0;

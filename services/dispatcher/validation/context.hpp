@@ -37,16 +37,21 @@ namespace services::dispatcher::validation {
 
         static constexpr std::size_t list_count = 5;
         static constexpr std::size_t group_count = 5;
+        // regprocedure's: each function's argument count, and the argument types of all in a row.
+        static constexpr std::size_t argument_list_count = 2;
+        // The most lists a reg* type's functions take: regprocedure's, the functions', their argument types and the
+        // types'.
+        static constexpr std::size_t max_lists = 2 * list_count + argument_list_count;
         bool bound{false};
         // Indexed by group_of.
         core::parameter_id_t groups[group_count][list_count]{};
+        core::parameter_id_t proc_arguments[argument_list_count]{};
 
-        // The group of a reg* type: regclass, regtype, regnamespace, regrole, regproc.
+        // The group of a reg* type: regclass, regtype, regnamespace, regrole, regproc (regprocedure's functions).
         static std::size_t group_of(components::types::logical_type reg);
-        const core::parameter_id_t* lists_of(components::types::logical_type reg) const {
-            return groups[group_of(reg)];
-        }
-        core::parameter_id_t* lists_of(components::types::logical_type reg) { return groups[group_of(reg)]; }
+        core::parameter_id_t* group(components::types::logical_type reg) { return groups[group_of(reg)]; }
+        // The lists a reg* type's functions take after the value, in order; their count.
+        std::size_t lists_of(components::types::logical_type reg, core::parameter_id_t (&lists)[max_lists]) const;
         // Validation finds them, the slots take them after.
         std::pmr::vector<type_of_value_t> type_of_values;
     };

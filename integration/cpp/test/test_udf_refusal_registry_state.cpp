@@ -316,15 +316,50 @@ TEST_CASE("integration::cpp::test_udf_refusal_registry_state::a_seeded_builtin_r
 
     { test_spaces space(config); }
 
-    test_spaces restarted(config);
-    auto* dispatcher = restarted.dispatcher();
-    REQUIRE(pg_proc_rows_named(restarted, "count") == 1);
+    const auto udf_argument = [](otterbrix::wrapper_dispatcher_t* dispatcher) {
+        auto cur = test_helpers::exec(dispatcher,
+                                      "SELECT proargtypes[1] AS t FROM pg_proc WHERE proname = 'count' AND "
+                                      "prouid IS NOT NULL;");
+        REQUIRE(cur->is_success());
+        REQUIRE(cur->size() == 1);
+        return cur->chunks().front().get_value<std::uint32_t>(0, 0);
+    };
 
-    auto refused =
-        dispatcher->register_udf(otterbrix::session_id_t(), make_probe_unary(dispatcher->resource(), "count"));
-    INFO("register_udf over the seeded count: " << refused.what.c_str());
-    CHECK(refused.contains_error());
-    CHECK(pg_proc_rows_named(restarted, "count") == 1);
+    {
+        test_spaces restarted(config);
+        auto* dispatcher = restarted.dispatcher();
+        const auto builtin_rows = [&] {
+            auto cur = test_helpers::exec(dispatcher,
+                                          "SELECT oid FROM pg_proc WHERE proname = 'count' AND pronamespace = 11 "
+                                          "AND prouid IS NULL;");
+            REQUIRE(cur->is_success());
+            return cur->size();
+        };
+        const auto seeded = builtin_rows();
+        REQUIRE(seeded > 0);
+        // The argument types come back from storage: pg_typeof("any").
+        {
+            auto cur =
+                test_helpers::exec(dispatcher, "SELECT proargtypes[1] AS t FROM pg_proc WHERE proname = 'pg_typeof';");
+            INFO((cur->is_error() ? cur->get_error().what.c_str() : "<ok>"));
+            REQUIRE(cur->is_success());
+            REQUIRE(cur->size() == 1);
+            CHECK(cur->chunks().front().get_value<std::uint32_t>(0, 0) == 2276);
+        }
+
+        // count(BIGINT) is another signature than the built-in count("any"): it gets a row of its own.
+        auto registered =
+            dispatcher->register_udf(otterbrix::session_id_t(), make_probe_unary(dispatcher->resource(), "count"));
+        INFO("register_udf of count(BIGINT): " << registered.what.c_str());
+        REQUIRE_FALSE(registered.contains_error());
+        CHECK(builtin_rows() == seeded);
+        CHECK(pg_proc_rows_named(restarted, "count") == seeded + 1);
+        CHECK(udf_argument(dispatcher) == 20);
+    }
+
+    // The registration's row comes back from the WAL with its argument types: int8.
+    test_spaces reopened(config);
+    CHECK(udf_argument(reopened.dispatcher()) == 20);
 }
 
 TEST_CASE("integration::cpp::test_udf_refusal_registry_state::a_leftover_is_unregistered") {

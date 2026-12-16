@@ -87,6 +87,14 @@ namespace components::logical_plan {
         std::string name;
     };
 
+    // A pg_proc row the session's place sees: its name and its argument types (proargtypes).
+    struct resolved_proc_name_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+        std::string name;
+        std::vector<components::catalog::oid_t> arguments;
+    };
+
     // namespace_ is spelled that way because namespace is a C++ keyword.
     enum class resolve_kind : uint8_t
     {
@@ -170,8 +178,8 @@ namespace components::logical_plan {
         // Every role, which no place scopes: asked for by DROP ROLE, and read with object_names for regrole.
         bool role_names_wanted{false};
         std::vector<resolved_object_name_t> role_names;
-        // With object_names, for regproc: every pg_proc row, one per signature.
-        std::vector<resolved_object_name_t> proc_names;
+        // With object_names, for regproc and regprocedure: every pg_proc row, one per argument list.
+        std::vector<resolved_proc_name_t> proc_names;
 
         bool operator==(const resolve_entry_t& other) const noexcept;
     };

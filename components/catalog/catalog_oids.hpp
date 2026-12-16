@@ -42,6 +42,10 @@ namespace components::catalog {
     inline constexpr oid_t FIRST_INFORMATION_SCHEMA_OID{12001};
     inline constexpr oid_t FIRST_PG_CATALOG_VIEW_OID{14000};
 
+    // Built-in pg_proc rows, numbered at bootstrap in registration order (builtin_procs) from here, below
+    // FIRST_USER_OID.
+    inline constexpr oid_t FIRST_BUILTIN_PROC_OID{15000};
+
     // Well-known OIDs — built-in objects assigned at bootstrap.
     namespace well_known_oid {
         // Default database (pg_database.oid), PostgreSQL's "postgres". Otterbrix has no cluster-vs-database split, so
@@ -105,6 +109,7 @@ namespace components::catalog {
         inline constexpr oid_t regnamespace_type{4089};
         inline constexpr oid_t regrole_type{4096};
         inline constexpr oid_t regproc_type{24};
+        inline constexpr oid_t regprocedure_type{2202};
         inline constexpr oid_t int8_type{8000};
         inline constexpr oid_t uint8_type{8001};
         inline constexpr oid_t uint16_type{8002};
@@ -148,6 +153,15 @@ namespace components::catalog {
         inline constexpr oid_t regnamespace_array_type{4090};
         inline constexpr oid_t regrole_array_type{4097};
         inline constexpr oid_t regproc_array_type{1008};
+        inline constexpr oid_t regprocedure_array_type{2207};
+
+        // Pseudo-types (PostgreSQL 18 pg_type.dat, typtype 'p'): what a pg_proc row of a polymorphic parameter names.
+        inline constexpr oid_t any_pseudo_type{2276};
+        inline constexpr oid_t anyarray_pseudo_type{2277};
+        inline constexpr oid_t anyelement_pseudo_type{2283};
+        inline constexpr oid_t anyenum_pseudo_type{3500};
+        inline constexpr oid_t anycompatible_pseudo_type{5077};
+        inline constexpr oid_t anycompatiblearray_pseudo_type{5078};
         inline constexpr oid_t int8_array_type{8050};
         inline constexpr oid_t uint8_array_type{8051};
         inline constexpr oid_t uint16_array_type{8052};
@@ -155,13 +169,6 @@ namespace components::catalog {
         inline constexpr oid_t uint64_array_type{8054};
         inline constexpr oid_t int128_array_type{8055};
         inline constexpr oid_t uint128_array_type{8056};
-
-        // Built-in functions (pg_proc.oid) — subset.
-        inline constexpr oid_t fn_count{101};
-        inline constexpr oid_t fn_sum{102};
-        inline constexpr oid_t fn_avg{103};
-        inline constexpr oid_t fn_min{104};
-        inline constexpr oid_t fn_max{105};
     } // namespace well_known_oid
 
     // Thread-safe monotonic OID allocator. Single global instance lives in manager_disk_t

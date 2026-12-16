@@ -51,7 +51,7 @@ namespace services::disk {
     manager_disk_t::unique_future<core::result_wrapper_t<std::pmr::vector<resolve_function_result_t>>>
     manager_disk_t::resolve_function_by_name(execution_context_t ctx, std::string name) {
         std::pmr::vector<resolve_function_result_t> out(resource());
-        auto batches_r = co_await scan_table(pg_proc_oid, std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6}, ctx.txn);
+        auto batches_r = co_await scan_table(pg_proc_oid, std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}, ctx.txn);
         if (batches_r.has_error()) {
             co_return batches_r.convert_error<std::pmr::vector<resolve_function_result_t>>();
         }

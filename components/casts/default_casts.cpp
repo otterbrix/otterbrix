@@ -400,7 +400,8 @@ namespace components::casts {
                                    types::logical_type::REGTYPE,
                                    types::logical_type::REGNAMESPACE,
                                    types::logical_type::REGROLE,
-                                   types::logical_type::REGPROC}) {
+                                   types::logical_type::REGPROC,
+                                   types::logical_type::REGPROCEDURE}) {
                 const complex_logical_type alias{reg};
                 add(alias,
                     oid,

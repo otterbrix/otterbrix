@@ -354,14 +354,10 @@ namespace disk_test_helpers {
                               components::table::transaction_data::committed(),
                               std::size_t{1});
         const catalog::oid_t fn_oid = oids[0];
+        catalog::proc_row_t row{&fx.resource};
+        row.signature = catalog::proc_signature_t{pronargs, proargmatchers, prorettype};
         auto writes = catalog::build_create_function_writes(&fx.resource,
-                                                            name,
-                                                            ns_oid,
-                                                            fn_oid,
-                                                            pronargs,
-                                                            prouid,
-                                                            proargmatchers,
-                                                            prorettype);
+                                                            catalog::pg_proc_row_t{fn_oid, name, ns_oid, prouid, &row});
         std::vector<components::pg_catalog_append_range_t> appends_local;
         append_writes(fx, auto_ctx(), writes, appends_local);
         fx.invoke(&manager_disk_t::storage_publish_commits,

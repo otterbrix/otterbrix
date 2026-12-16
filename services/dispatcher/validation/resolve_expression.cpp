@@ -78,6 +78,8 @@ namespace services::dispatcher::validation {
                     return input ? compute::regrolein_name : compute::regroleout_name;
                 case logical_type::REGPROC:
                     return input ? compute::regprocin_name : compute::regprocout_name;
+                case logical_type::REGPROCEDURE:
+                    return input ? compute::regprocedurein_name : compute::regprocedureout_name;
                 default:
                     return input ? compute::regnamespacein_name : compute::regnamespaceout_name;
             }
@@ -845,12 +847,13 @@ namespace services::dispatcher::validation {
                     return;
                 }
                 const auto& names = *context_.reg_names;
-                const auto* lists = names.lists_of(reg);
+                core::parameter_id_t lists[reg_name_arguments_t::max_lists]{};
+                const auto list_count = names.lists_of(reg, lists);
                 std::pmr::vector<param_storage> args(context_.resource);
                 std::pmr::vector<complex_logical_type> argument_types(context_.resource);
                 args.push_back(value);
                 argument_types.push_back(value_type);
-                for (std::size_t at = 0; at < reg_name_arguments_t::list_count; ++at) {
+                for (std::size_t at = 0; at < list_count; ++at) {
                     args.emplace_back(lists[at]);
                     argument_types.push_back(parameter_type(lists[at]));
                 }

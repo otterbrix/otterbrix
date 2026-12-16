@@ -1014,6 +1014,8 @@ namespace components::sql::transform {
                     return "REGROLE";
                 case LT::REGPROC:
                     return "REGPROC";
+                case LT::REGPROCEDURE:
+                    return "REGPROCEDURE";
                 case LT::FLOAT:
                     return "REAL";
                 case LT::DOUBLE:

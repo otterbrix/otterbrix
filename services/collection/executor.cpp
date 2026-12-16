@@ -2422,6 +2422,10 @@ namespace services::collection::executor {
                 called == compute::to_regproc_name) {
                 return logical_type::REGPROC;
             }
+            if (called == compute::regprocedurein_name || called == compute::regprocedureout_name ||
+                called == compute::to_regprocedure_name) {
+                return logical_type::REGPROCEDURE;
+            }
             return logical_type::INVALID;
         }
 
@@ -2845,7 +2849,7 @@ namespace services::collection::executor {
                                               rank_of(relation.namespace_oid),
                                               catalog::INVALID_OID});
             }
-            bind_reg_name_group(resource, rows, parameters, bound->lists_of(logical_type::REGCLASS));
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGCLASS));
             rows.clear();
             for (const auto& type : seen->type_names) {
                 rows.push_back(reg_name_row_t{type.oid,
@@ -2854,17 +2858,17 @@ namespace services::collection::executor {
                                               rank_of(type.namespace_oid),
                                               type.element});
             }
-            bind_reg_name_group(resource, rows, parameters, bound->lists_of(logical_type::REGTYPE));
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGTYPE));
             rows.clear();
             for (const auto& schema : seen->namespace_names) {
                 rows.push_back(reg_name_row_t{schema.oid, schema.name, std::string_view{}, 0, catalog::INVALID_OID});
             }
-            bind_reg_name_group(resource, rows, parameters, bound->lists_of(logical_type::REGNAMESPACE));
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGNAMESPACE));
             rows.clear();
             for (const auto& role : seen->role_names) {
                 rows.push_back(reg_name_row_t{role.oid, role.name, std::string_view{}, 0, catalog::INVALID_OID});
             }
-            bind_reg_name_group(resource, rows, parameters, bound->lists_of(logical_type::REGROLE));
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGROLE));
             rows.clear();
             for (const auto& function : seen->proc_names) {
                 rows.push_back(reg_name_row_t{function.oid,
@@ -2873,7 +2877,43 @@ namespace services::collection::executor {
                                               rank_of(function.namespace_oid),
                                               catalog::INVALID_OID});
             }
-            bind_reg_name_group(resource, rows, parameters, bound->lists_of(logical_type::REGPROC));
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGPROC));
+            {
+                // regprocedure: each function's argument count, in the order of its rows, and their types in a row.
+                uint64_t argument_total = 0;
+                for (const auto& function : seen->proc_names) {
+                    argument_total += function.arguments.size();
+                }
+                const uint64_t function_count = seen->proc_names.size();
+                components::vector::vector_t counts(resource,
+                                                    components::types::complex_logical_type{logical_type::INTEGER},
+                                                    std::max<uint64_t>(function_count, 1));
+                components::vector::vector_t arguments(resource,
+                                                       components::types::complex_logical_type{logical_type::OID},
+                                                       std::max<uint64_t>(argument_total, 1));
+                uint64_t at = 0;
+                for (uint64_t function = 0; function < function_count; ++function) {
+                    const auto& types = seen->proc_names[function].arguments;
+                    counts.set_value(function, static_cast<int32_t>(types.size()));
+                    for (const auto type : types) {
+                        arguments.set_value(at++, type);
+                    }
+                }
+                const components::vector::vector_t* columns[]{&counts, &arguments};
+                const uint64_t sizes[]{function_count, argument_total};
+                for (std::size_t position = 0;
+                     position < services::dispatcher::validation::reg_name_arguments_t::argument_list_count;
+                     ++position) {
+                    auto list = components::vector::make_list(resource, columns[position]->type(), {});
+                    auto* buffer = static_cast<components::vector::list_vector_buffer_t*>(list.auxiliary().get());
+                    buffer->reserve(sizes[position]);
+                    buffer->append(*columns[position], sizes[position]);
+                    list.data<components::types::list_entry_t>()[0] =
+                        components::types::list_entry_t{0, sizes[position]};
+                    bound->proc_arguments[position] =
+                        parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
+                }
+            }
             bound->bound = true;
 
             core::error_t refused = core::error_t::no_error();
@@ -2904,9 +2944,9 @@ namespace services::collection::executor {
                             parameters.add_parameter(std::move(type_oid), components::vector::parameter_kind::literal));
                         return;
                     }
-                    const auto* ids = bound->lists_of(reg);
-                    for (std::size_t at = 0; at < services::dispatcher::validation::reg_name_arguments_t::list_count;
-                         ++at) {
+                    core::parameter_id_t ids[services::dispatcher::validation::reg_name_arguments_t::max_lists]{};
+                    const auto count = bound->lists_of(reg, ids);
+                    for (std::size_t at = 0; at < count; ++at) {
                         call.args().emplace_back(ids[at]);
                     }
                 }

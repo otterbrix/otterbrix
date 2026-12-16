@@ -4,6 +4,7 @@
 
 #include <components/compute/function.hpp>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -162,10 +163,16 @@ TEST_CASE("integration::cpp::reg_types::regproc") {
     REQUIRE_FALSE(
         dispatcher->register_udf(session, make_probe(dispatcher->resource(), logical_type::BIGINT)).contains_error());
 
-    check_text_column(db, session, "SELECT 'sum'::regproc;");
-    CHECK(db.strings(session, "SELECT 'sum'::regproc;") == strings{"sum"});
-    CHECK(db.oids(session, "SELECT 'pg_catalog.sum'::regproc::oid;") == oids{components::types::oid_t{102}});
-    CHECK(db.strings(session, "SELECT 102::regproc;") == strings{"sum"});
+    const auto typeof_oid = db.oids(session, "SELECT oid FROM pg_catalog.pg_proc WHERE proname = 'pg_typeof';");
+    REQUIRE(typeof_oid.size() == 1);
+    check_text_column(db, session, "SELECT 'pg_typeof'::regproc;");
+    CHECK(db.strings(session, "SELECT 'pg_typeof'::regproc;") == strings{"pg_typeof"});
+    CHECK(db.oids(session, "SELECT 'pg_catalog.pg_typeof'::regproc::oid;") == typeof_oid);
+    CHECK(db.strings(session, "SELECT " + std::to_string(static_cast<unsigned>(typeof_oid.front())) + "::regproc;") ==
+          strings{"pg_typeof"});
+    // sum has a row per argument type.
+    CHECK(db.run(session, "SELECT 'sum'::regproc;")->is_error());
+    CHECK(db.strings(session, "SELECT to_regproc('sum');") == strings{"<null>"});
     CHECK(db.strings(session, "SELECT 0::regproc;") == strings{"-"});
     CHECK(db.oids(session, "SELECT 'probe'::regproc::oid;") ==
           db.oids(session, "SELECT oid FROM pg_catalog.pg_proc WHERE proname = 'probe';"));
@@ -191,6 +198,56 @@ TEST_CASE("integration::cpp::reg_types::regproc") {
     }
 }
 
+TEST_CASE("integration::cpp::reg_types::regprocedure") {
+    session_sql::fixture_t db("test_reg_types/regprocedure");
+    const otterbrix::session_id_t session;
+    auto* dispatcher = db.dispatcher();
+    REQUIRE_FALSE(
+        dispatcher->register_udf(session, make_probe(dispatcher->resource(), logical_type::BIGINT)).contains_error());
+    REQUIRE_FALSE(
+        dispatcher->register_udf(session, make_probe(dispatcher->resource(), logical_type::TEXT)).contains_error());
+
+    // Every function prints as text that reads back to it.
+    CHECK(db.ok(session, "SELECT oid FROM pg_catalog.pg_proc;")->size() > 0);
+    CHECK(db.ok(session, "SELECT oid FROM pg_catalog.pg_proc WHERE oid::regprocedure::text::regprocedure::oid <> oid;")
+              ->size() == 0);
+
+    check_text_column(db, session, "SELECT 'sum(bigint)'::regprocedure;");
+    CHECK(db.strings(session, "SELECT 'sum(bigint)'::regprocedure;") == strings{"sum(bigint)"});
+    CHECK(db.strings(session, "SELECT 'SUM( int8 )'::regprocedure;") == strings{"sum(bigint)"});
+    CHECK(db.oids(session, "SELECT 'pg_catalog.sum(bigint)'::regprocedure::oid;") ==
+          db.oids(session, "SELECT 'sum(bigint)'::regprocedure::oid;"));
+    CHECK(db.oids(session, "SELECT 'sum(bigint)'::regprocedure::oid;") !=
+          db.oids(session, "SELECT 'sum(integer)'::regprocedure::oid;"));
+    CHECK(db.strings(session, "SELECT 'pg_typeof(\"any\")'::regprocedure;") == strings{"pg_typeof(\"any\")"});
+    CHECK(db.strings(session, "SELECT 'pg_client_encoding()'::regprocedure;") == strings{"pg_client_encoding()"});
+    // The arguments the executor binds are no argument of the function.
+    CHECK(db.strings(session, "SELECT 'current_database()'::regprocedure;") == strings{"current_database()"});
+    CHECK(db.oids(session, "SELECT '-'::regprocedure::oid;") == oids{components::types::oid_t{0}});
+    CHECK(db.strings(session, "SELECT 0::regprocedure;") == strings{"-"});
+
+    // Each overload of a user function by its argument types.
+    const auto probes = db.oids(session, "SELECT oid FROM pg_catalog.pg_proc WHERE proname = 'probe' ORDER BY oid;");
+    REQUIRE(probes.size() == 2);
+    const auto by_bigint = db.oids(session, "SELECT 'probe(bigint)'::regprocedure::oid;");
+    const auto by_text = db.oids(session, "SELECT 'probe(text)'::regprocedure::oid;");
+    REQUIRE(by_bigint.size() == 1);
+    REQUIRE(by_text.size() == 1);
+    CHECK(by_bigint.front() != by_text.front());
+    CHECK(std::find(probes.begin(), probes.end(), by_bigint.front()) != probes.end());
+    CHECK(std::find(probes.begin(), probes.end(), by_text.front()) != probes.end());
+    CHECK(db.strings(session, "SELECT 'probe(bigint)'::regprocedure;") == strings{"probe(bigint)"});
+
+    CHECK(db.run(session, "SELECT 'sum'::regprocedure;")->is_error());
+    CHECK(db.run(session, "SELECT 'sum(bigint'::regprocedure;")->is_error());
+    CHECK(db.run(session, "SELECT 'sum(text)'::regprocedure;")->is_error());
+    CHECK(db.run(session, "SELECT 'sum(no_such_type)'::regprocedure;")->is_error());
+    CHECK(db.run(session, "SELECT 'pg_catalog.probe(bigint)'::regprocedure;")->is_error());
+    CHECK(db.strings(session, "SELECT to_regprocedure('sum(text)');") == strings{"<null>"});
+    CHECK(db.strings(session, "SELECT to_regprocedure('sum(no_such_type)');") == strings{"<null>"});
+    CHECK(db.strings(session, "SELECT to_regprocedure('sum(bigint)');") == strings{"sum(bigint)"});
+}
+
 TEST_CASE("integration::cpp::reg_types::columns") {
     session_sql::fixture_t db("test_reg_types/columns");
     const otterbrix::session_id_t session;
@@ -198,6 +255,7 @@ TEST_CASE("integration::cpp::reg_types::columns") {
     CHECK(db.run(session, "CREATE TABLE r (c regtype[]);")->is_error());
     db.ok(session, "CREATE TABLE r (c bigint);");
     CHECK(db.run(session, "ALTER TABLE r ADD COLUMN d regnamespace;")->is_error());
+    CHECK(db.run(session, "ALTER TABLE r ADD COLUMN e regprocedure;")->is_error());
 }
 
 // Wherever a reg* value reaches the result, it is its text; ORDER BY orders it as the oid it is.

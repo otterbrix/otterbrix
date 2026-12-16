@@ -271,6 +271,11 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 6);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regprocedurein" || name == "regprocedureout" || name == "to_regprocedure") {
+                // The value, the function lists, their argument counts and types, then the type lists.
+                REQUIRE(fn->fn_arity().num_args == 13);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pg_typeof") {
                 // The value, then the type oid the executor binds.
                 REQUIRE(fn->fn_arity().num_args == 2);

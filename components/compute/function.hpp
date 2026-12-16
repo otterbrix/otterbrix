@@ -121,6 +121,10 @@ namespace components::compute {
         const arity& fn_arity() const { return arity_; }
         volatility_t volatility() const noexcept { return volatility_; }
         const function_doc& doc() const { return doc_; }
+        // The trailing parameters the executor binds and no call writes (catalog lists, the place's name): a pg_proc
+        // row leaves them out.
+        uint64_t bound_arguments() const noexcept { return bound_arguments_; }
+        void set_bound_arguments(uint64_t count) noexcept { bound_arguments_ = count; }
 
         virtual size_t num_kernels() const = 0;
         virtual void accept_visitor(function_visitor& visitor) const = 0;
@@ -179,6 +183,7 @@ namespace components::compute {
         function_doc doc_;
         const function_options* default_options_;
         volatility_t volatility_;
+        uint64_t bound_arguments_{0};
     };
 
     using function_uid = size_t;
@@ -406,7 +411,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 232> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 235> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -638,7 +643,10 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"to_regrole", 228},
         std::pair<std::string, function_uid>{"regprocin", 229},
         std::pair<std::string, function_uid>{"regprocout", 230},
-        std::pair<std::string, function_uid>{"to_regproc", 231}};
+        std::pair<std::string, function_uid>{"to_regproc", 231},
+        std::pair<std::string, function_uid>{"regprocedurein", 232},
+        std::pair<std::string, function_uid>{"regprocedureout", 233},
+        std::pair<std::string, function_uid>{"to_regprocedure", 234}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -730,6 +738,9 @@ namespace components::compute {
     inline constexpr std::string_view regprocin_name = "regprocin";
     inline constexpr std::string_view regprocout_name = "regprocout";
     inline constexpr std::string_view to_regproc_name = "to_regproc";
+    inline constexpr std::string_view regprocedurein_name = "regprocedurein";
+    inline constexpr std::string_view regprocedureout_name = "regprocedureout";
+    inline constexpr std::string_view to_regprocedure_name = "to_regprocedure";
     inline constexpr std::string_view pg_typeof_name = "pg_typeof";
 
 } // namespace components::compute

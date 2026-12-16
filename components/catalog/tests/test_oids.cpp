@@ -16,7 +16,7 @@ TEST_CASE("catalog::oid::invalid_oid_is_zero") {
     REQUIRE(INVALID_OID == oid_t{0});
     REQUIRE(FIRST_USER_OID > INVALID_OID);
     REQUIRE(FIRST_USER_OID > well_known_oid::pg_catalog_namespace);
-    REQUIRE(FIRST_USER_OID > well_known_oid::fn_max);
+    REQUIRE(FIRST_USER_OID > FIRST_BUILTIN_PROC_OID);
 }
 
 // 2. Well-known OIDs are stable + distinct (ODR check).
@@ -36,7 +36,7 @@ TEST_CASE("catalog::oid::well_known_distinct_and_stable") {
         well_known_oid::pg_computed_column_table,
         well_known_oid::int64_type,
         well_known_oid::string_type,
-        well_known_oid::fn_count,
+        well_known_oid::any_pseudo_type,
     };
     // 15 distinct values were inserted.
     REQUIRE(ids.size() == 15);

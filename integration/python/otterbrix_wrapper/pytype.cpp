@@ -73,6 +73,8 @@ namespace otterbrix {
                     return "REGROLE";
                 case logical_type::REGPROC:
                     return "REGPROC";
+                case logical_type::REGPROCEDURE:
+                    return "REGPROCEDURE";
                 case logical_type::UBIGINT:
                     return "UBIGINT";
                 case logical_type::UHUGEINT:

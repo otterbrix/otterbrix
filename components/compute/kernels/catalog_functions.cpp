@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -258,6 +259,8 @@ namespace {
         vector_kernel k(std::move(sig), vector_format_type, init_format_type);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
         assert(!added.contains_error() && "catalog kernel must fit the declared slots and arity");
+        // The type lists.
+        fn->set_bound_arguments(3);
         return fn;
     }
 
@@ -323,16 +326,16 @@ namespace {
         return key;
     }
 
-    // The bound arguments after the value: oids, names, schema names, search path ranks, array element types.
-    void load_reg_names(reg_names_state_t& state, reg_kind kind, const data_chunk_t& inputs) {
+    // The bound arguments from `first` on: oids, names, schema names, search path ranks, array element types.
+    void load_reg_names(reg_names_state_t& state, reg_kind kind, const data_chunk_t& inputs, uint64_t first = 1) {
         auto* resource = state.printed.get_allocator().resource();
         uint64_t count = 0;
         uint64_t same_count = 0;
-        const auto* oids = list_values<uint32_t>(inputs.data[1], &count);
-        const auto* names = list_values<std::string_view>(inputs.data[2], &same_count);
-        const auto* schemas = list_values<std::string_view>(inputs.data[3], &same_count);
-        const auto* ranks = list_values<int32_t>(inputs.data[4], &same_count);
-        const auto* elements = list_values<uint32_t>(inputs.data[5], &same_count);
+        const auto* oids = list_values<uint32_t>(inputs.data[first], &count);
+        const auto* names = list_values<std::string_view>(inputs.data[first + 1], &same_count);
+        const auto* schemas = list_values<std::string_view>(inputs.data[first + 2], &same_count);
+        const auto* ranks = list_values<int32_t>(inputs.data[first + 3], &same_count);
+        const auto* elements = list_values<uint32_t>(inputs.data[first + 4], &same_count);
         format_type_state_t types{resource};
         if (kind == reg_kind::proc) {
             std::pmr::unordered_set<std::pmr::string> seen{resource};
@@ -747,6 +750,315 @@ namespace {
         });
     }
 
+    // regprocedure's arguments: the value, the function lists, each function's argument count and the argument types
+    // of all in a row, then the type lists.
+    constexpr uint64_t regprocedure_counts = 6;
+    constexpr uint64_t regprocedure_arguments = 7;
+    constexpr uint64_t regprocedure_types = 8;
+    constexpr uint64_t regprocedure_arity = 13;
+
+    // The functions the place sees by name and argument types, read from the bound arguments once for the statement.
+    struct regprocedure_state_t final : kernel_state {
+        explicit regprocedure_state_t(std::pmr::memory_resource* resource)
+            : types(resource)
+            , printed(resource)
+            , qualified(resource)
+            , visible(resource) {}
+
+        reg_names_state_t types;
+        std::pmr::unordered_map<uint32_t, std::pmr::string> printed;
+        // Keyed by schema, '\0', name, then the argument types' oids (signature_key).
+        std::pmr::unordered_map<std::pmr::string, uint32_t> qualified;
+        // Keyed by name, then the argument types' oids: the function of the first schema of the search path that has
+        // one.
+        std::pmr::unordered_map<std::pmr::string, visible_name_t> visible;
+        bool loaded{false};
+    };
+
+    core::result_wrapper_t<kernel_state_ptr> init_regprocedure(kernel_context& ctx, kernel_init_args) {
+        return kernel_state_ptr{std::make_unique<regprocedure_state_t>(ctx.exec_context().resource())};
+    }
+
+    void append_signature(std::span<const uint32_t> arguments, std::pmr::string* key) {
+        key->push_back('\0');
+        key->append(reinterpret_cast<const char*>(arguments.data()), arguments.size() * sizeof(uint32_t));
+    }
+
+    void load_regprocedure(regprocedure_state_t& state, const data_chunk_t& inputs) {
+        load_reg_names(state.types, reg_kind::type, inputs, regprocedure_types);
+        auto* resource = state.printed.get_allocator().resource();
+        uint64_t count = 0;
+        uint64_t same_count = 0;
+        uint64_t argument_count = 0;
+        const auto* oids = list_values<uint32_t>(inputs.data[1], &count);
+        const auto* names = list_values<std::string_view>(inputs.data[2], &same_count);
+        const auto* schemas = list_values<std::string_view>(inputs.data[3], &same_count);
+        const auto* ranks = list_values<int32_t>(inputs.data[4], &same_count);
+        const auto* counts = list_values<int32_t>(inputs.data[regprocedure_counts], &same_count);
+        const auto* arguments = list_values<uint32_t>(inputs.data[regprocedure_arguments], &argument_count);
+        const auto arguments_of = [&](uint64_t at, uint64_t offset) {
+            return std::span<const uint32_t>{arguments + offset, static_cast<uint64_t>(counts[at])};
+        };
+        uint64_t offset = 0;
+        for (uint64_t at = 0; at < count; ++at) {
+            const auto signature = arguments_of(at, offset);
+            offset += signature.size();
+            auto key = qualified_key(schemas[at], names[at], resource);
+            append_signature(signature, &key);
+            state.qualified.emplace(std::move(key), oids[at]);
+            if (ranks[at] != hidden_rank) {
+                std::pmr::string visible{names[at], resource};
+                append_signature(signature, &visible);
+                const visible_name_t named{oids[at], ranks[at]};
+                auto [found, added] = state.visible.emplace(std::move(visible), named);
+                if (!added && named.rank < found->second.rank) {
+                    found->second = named;
+                }
+            }
+        }
+        // PostgreSQL 18 format_procedure: the name schema-qualified when the search path would find another function
+        // of these argument types first, then the argument types as format_type names them.
+        offset = 0;
+        for (uint64_t at = 0; at < count; ++at) {
+            const auto signature = arguments_of(at, offset);
+            offset += signature.size();
+            std::pmr::string visible{names[at], resource};
+            append_signature(signature, &visible);
+            const auto found = state.visible.find(visible);
+            std::pmr::string printed{resource};
+            if (found == state.visible.end() || found->second.oid != oids[at]) {
+                append_identifier(schemas[at], &printed);
+                printed.push_back('.');
+            }
+            append_identifier(names[at], &printed);
+            printed.push_back('(');
+            for (uint64_t position = 0; position < signature.size(); ++position) {
+                if (position != 0) {
+                    printed.append(",");
+                }
+                const auto type = state.types.printed.find(signature[position]);
+                if (type != state.types.printed.end()) {
+                    printed.append(type->second);
+                } else {
+                    printed.append(std::to_string(signature[position]));
+                }
+            }
+            printed.push_back(')');
+            state.printed.emplace(oids[at], std::move(printed));
+        }
+        state.loaded = true;
+    }
+
+    // The argument types between a function name's parentheses: split at the commas outside double quotes and nested
+    // parentheses, none for blank text. False on a malformed list.
+    bool split_argument_types(std::string_view text, std::pmr::vector<std::string_view>* parts) {
+        const auto trimmed = [](std::string_view part) {
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front())) != 0) {
+                part.remove_prefix(1);
+            }
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back())) != 0) {
+                part.remove_suffix(1);
+            }
+            return part;
+        };
+        if (trimmed(text).empty()) {
+            return true;
+        }
+        bool quoted = false;
+        int32_t depth = 0;
+        uint64_t start = 0;
+        for (uint64_t at = 0; at <= text.size(); ++at) {
+            if (at < text.size()) {
+                const char symbol = text[at];
+                if (symbol == '"') {
+                    quoted = !quoted;
+                }
+                if (quoted) {
+                    continue;
+                }
+                if (symbol == '(') {
+                    ++depth;
+                } else if (symbol == ')') {
+                    --depth;
+                }
+                if (symbol != ',' || depth != 0) {
+                    continue;
+                }
+            }
+            const auto part = trimmed(text.substr(start, at - start));
+            if (part.empty()) {
+                return false;
+            }
+            parts->push_back(part);
+            start = at + 1;
+        }
+        return !quoted && depth == 0;
+    }
+
+    // PostgreSQL 18 parseNameAndArgTypes: a function name, then its argument types in parentheses, which find the one
+    // function of that name and those argument types. Digits are an oid as they are, "-" is none. A type the
+    // arguments name that no type is is `missing_type`.
+    lookup_t lookup_regprocedure(const regprocedure_state_t& state,
+                                 std::string_view text,
+                                 std::pmr::memory_resource* resource,
+                                 uint32_t* oid,
+                                 std::string_view* missing_type) {
+        if (text == "-") {
+            *oid = 0;
+            return lookup_t::found;
+        }
+        if (!text.empty() &&
+            std::all_of(text.begin(), text.end(), [](char symbol) { return symbol >= '0' && symbol <= '9'; })) {
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), *oid);
+            return parsed.ec == std::errc{} ? lookup_t::found : lookup_t::malformed;
+        }
+        uint64_t open = 0;
+        bool quoted = false;
+        while (open < text.size() && (quoted || text[open] != '(')) {
+            quoted = text[open] == '"' ? !quoted : quoted;
+            ++open;
+        }
+        auto rest = text.substr(std::min<uint64_t>(open + 1, text.size()));
+        while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.back())) != 0) {
+            rest.remove_suffix(1);
+        }
+        if (open == text.size() || rest.empty() || rest.back() != ')') {
+            return lookup_t::malformed;
+        }
+        rest.remove_suffix(1);
+        std::pmr::vector<std::pmr::string> parts{resource};
+        std::pmr::vector<std::string_view> written{resource};
+        if (!split_qualified_name(text.substr(0, open), &parts) || parts.size() > 2 ||
+            !split_argument_types(rest, &written)) {
+            return lookup_t::malformed;
+        }
+        std::pmr::vector<uint32_t> signature{resource};
+        signature.reserve(written.size());
+        for (const auto type : written) {
+            uint32_t type_oid = 0;
+            const auto looked = lookup_type_name(state.types, type, resource, &type_oid);
+            if (looked == lookup_t::missing) {
+                *missing_type = type;
+            }
+            if (looked != lookup_t::found) {
+                return looked;
+            }
+            signature.push_back(type_oid);
+        }
+        if (parts.size() == 2) {
+            auto key = qualified_key(parts[0], parts[1], resource);
+            append_signature(signature, &key);
+            const auto found = state.qualified.find(key);
+            if (found == state.qualified.end()) {
+                return lookup_t::missing;
+            }
+            *oid = found->second;
+            return lookup_t::found;
+        }
+        std::pmr::string key{parts[0], resource};
+        append_signature(signature, &key);
+        const auto found = state.visible.find(key);
+        if (found == state.visible.end()) {
+            return lookup_t::missing;
+        }
+        *oid = found->second.oid;
+        return lookup_t::found;
+    }
+
+    // regprocedurein refuses text that names no function; to_regprocedure answers NULL for it.
+    template<bool Soft>
+    core::error_t vector_regprocedure_in(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* state = static_cast<regprocedure_state_t*>(ctx.state());
+        if (!state->loaded) {
+            load_regprocedure(*state, inputs);
+        }
+        auto* resource = ctx.exec_context().resource();
+        const auto& texts = inputs.data[0];
+        const auto* source = texts.data<std::string_view>();
+        auto* rows = output.data<uint32_t>();
+        for (uint64_t row = 0; row < inputs.size(); row++) {
+            if (texts.is_null(row)) {
+                output.set_null(row, true);
+                continue;
+            }
+            uint32_t oid = 0;
+            std::string_view missing_type;
+            const auto looked = lookup_regprocedure(*state, source[row], resource, &oid, &missing_type);
+            if (looked == lookup_t::found) {
+                rows[row] = oid;
+                output.set_null(row, false);
+            } else if (Soft) {
+                output.set_null(row, true);
+            } else if (!missing_type.empty()) {
+                return refuse_reg_name(reg_kind::type, looked, missing_type, resource);
+            } else {
+                return refuse_reg_name(reg_kind::proc, looked, source[row], resource);
+            }
+        }
+        return core::error_t::no_error();
+    }
+
+    core::error_t vector_regprocedure_out(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* state = static_cast<regprocedure_state_t*>(ctx.state());
+        if (!state->loaded) {
+            load_regprocedure(*state, inputs);
+        }
+        const auto* source = inputs.data[0].data<uint32_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) {
+            const auto oid = source[row];
+            const auto found = state->printed.find(oid);
+            if (found != state->printed.end()) {
+                output.set_value(row, std::string_view{found->second});
+            } else if (oid == 0) {
+                output.set_value(row, std::string_view{"-"});
+            } else {
+                const auto digits = std::to_string(oid);
+                output.set_value(row, std::string_view{digits});
+            }
+        });
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function> make_regprocedure_func(std::pmr::memory_resource* resource,
+                                                                              std::string_view name,
+                                                                              std::string_view description,
+                                                                              logical_type input,
+                                                                              logical_type output,
+                                                                              vector_exec_fn kernel) {
+        function_doc doc{resource, description, description, {"value"}, false};
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      std::string{name},
+                                                                      arity::fixed_num(regprocedure_arity),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::stable);
+        const complex_logical_type oid_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::OID});
+        const complex_logical_type name_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::TEXT});
+        const complex_logical_type rank_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::INTEGER});
+        kernel_signature_t sig(function_type_t::vector,
+                               {parameter_type::exact(input),
+                                parameter_type::exact(oid_list),
+                                parameter_type::exact(name_list),
+                                parameter_type::exact(name_list),
+                                parameter_type::exact(rank_list),
+                                parameter_type::exact(oid_list),
+                                parameter_type::exact(rank_list),
+                                parameter_type::exact(oid_list),
+                                parameter_type::exact(oid_list),
+                                parameter_type::exact(name_list),
+                                parameter_type::exact(name_list),
+                                parameter_type::exact(rank_list),
+                                parameter_type::exact(oid_list)},
+                               {output_type::fixed(output)});
+        vector_kernel k(std::move(sig), kernel, init_regprocedure);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "catalog kernel must fit the declared slots and arity");
+        fn->set_bound_arguments(regprocedure_arity - 1);
+        return fn;
+    }
+
     core::pmr::polymorphic_unique_ptr<vector_function> make_reg_func(std::pmr::memory_resource* resource,
                                                                      std::string_view name,
                                                                      std::string_view description,
@@ -777,6 +1089,8 @@ namespace {
         vector_kernel k(std::move(sig), kernel, init_reg_names);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
         assert(!added.contains_error() && "catalog kernel must fit the declared slots and arity");
+        // The name lists.
+        fn->set_bound_arguments(5);
         return fn;
     }
 
@@ -807,6 +1121,8 @@ namespace {
         vector_kernel k(std::move(sig), vector_pg_typeof);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
         assert(!added.contains_error() && "catalog kernel must fit the declared slots and arity");
+        // The argument's type.
+        fn->set_bound_arguments(1);
         return fn;
     }
 
@@ -817,7 +1133,7 @@ namespace components::compute {
     // WARNING: the uid must mirror DEFAULT_FUNCTIONS entry 29 in function.hpp — a uid is the registration order.
     void register_catalog_functions(function_registry_t& r) { r.add_builtin(make_format_type_func(r.resource())); }
 
-    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries regclassin (216) .. to_regproc (231);
+    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries regclassin (216) .. to_regprocedure (234);
     // this stage runs last, after register_pg_compat_functions.
     void register_reg_type_functions(function_registry_t& r) {
         const auto add = [&r](std::string_view name,
@@ -904,6 +1220,29 @@ namespace components::compute {
             text,
             logical_type::REGPROC,
             vector_reg_in<reg_kind::proc, true>);
+        const auto add_regprocedure = [&r](std::string_view name,
+                                           std::string_view description,
+                                           logical_type input,
+                                           logical_type output,
+                                           vector_exec_fn kernel) {
+            r.add_builtin(make_regprocedure_func(r.resource(), name, description, input, output, kernel));
+        };
+        add_regprocedure(regprocedurein_name,
+                         "regprocedurein(text) -> regprocedure: the function of the name and argument types",
+                         text,
+                         logical_type::REGPROCEDURE,
+                         vector_regprocedure_in<false>);
+        add_regprocedure(regprocedureout_name,
+                         "regprocedureout(regprocedure) -> text: the function's name and argument types",
+                         logical_type::REGPROCEDURE,
+                         text,
+                         vector_regprocedure_out);
+        add_regprocedure(to_regprocedure_name,
+                         "to_regprocedure(text) -> regprocedure: the function of the name and argument types, NULL "
+                         "for none",
+                         text,
+                         logical_type::REGPROCEDURE,
+                         vector_regprocedure_in<true>);
     }
 
 } // namespace components::compute

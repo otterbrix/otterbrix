@@ -113,6 +113,7 @@ namespace components::types {
         REGNAMESPACE = 40,
         REGROLE = 41,
         REGPROC = 42,
+        REGPROCEDURE = 43,
 
         POINTER = 51,
         VALIDITY = 53,
@@ -284,7 +285,7 @@ namespace components::types {
 
     constexpr bool is_reg_type(logical_type type) {
         return type == logical_type::REGCLASS || type == logical_type::REGTYPE || type == logical_type::REGNAMESPACE ||
-               type == logical_type::REGROLE || type == logical_type::REGPROC;
+               type == logical_type::REGROLE || type == logical_type::REGPROC || type == logical_type::REGPROCEDURE;
     }
 
     constexpr bool is_duration(logical_type type) {

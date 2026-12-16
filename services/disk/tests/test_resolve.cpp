@@ -151,7 +151,8 @@ TEST_CASE("services::disk::resolve::function_finds_bootstrap_count") {
     fixture fx;
     auto r = test_probe::probe_function(fx, fx.ctx(), well_known_oid::pg_catalog_namespace, std::string("count"));
     REQUIRE(r.found);
-    REQUIRE(r.oid == well_known_oid::fn_count);
+    REQUIRE(r.oid >= components::catalog::FIRST_BUILTIN_PROC_OID);
+    REQUIRE(r.oid < components::catalog::FIRST_USER_OID);
 }
 
 // read_chunks_by_keys batches N read_chunks_by_key calls: result[k] must equal the singular call for key k.
@@ -537,7 +538,16 @@ TEST_CASE("services::disk::resolve::a_failed_catalog_scan_is_not_no_rows") {
     plan.crashed = false;
     auto healthy = fd2.invoke(&manager_disk_t::resolve_function_by_name, fd2.ctx(), std::string("count"));
     REQUIRE_FALSE(healthy.has_error());
-    REQUIRE(healthy.value().size() == 1);
+    auto builtins = components::catalog::builtin_procs(&fd2.resource);
+    REQUIRE_FALSE(builtins.has_error());
+    std::size_t count_rows = 0;
+    for (const auto& proc : builtins.value()) {
+        if (proc.name == "count") {
+            count_rows += proc.rows.size();
+        }
+    }
+    REQUIRE(count_rows > 0);
+    REQUIRE(healthy.value().size() == count_rows);
     CHECK(healthy.value()[0].found);
     CHECK(healthy.value()[0].name == "count");
 

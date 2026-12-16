@@ -29,6 +29,7 @@ namespace components::types {
             t[uint8_t(logical_type::REGNAMESPACE)] = physical_type::UINT32;
             t[uint8_t(logical_type::REGROLE)] = physical_type::UINT32;
             t[uint8_t(logical_type::REGPROC)] = physical_type::UINT32;
+            t[uint8_t(logical_type::REGPROCEDURE)] = physical_type::UINT32;
             t[uint8_t(logical_type::BIGINT)] = physical_type::INT64;
             t[uint8_t(logical_type::DATE)] = physical_type::INT32;
             t[uint8_t(logical_type::TIME)] = physical_type::INT64;

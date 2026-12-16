@@ -72,6 +72,15 @@ namespace components::catalog {
         if (!chunk.is_null(pg_proc_col::prorettype, row)) {
             r.signature.prorettype = std::string{chunk.get_value<std::string_view>(pg_proc_col::prorettype, row)};
         }
+        if (!chunk.is_null(pg_proc_col::proargtypes, row)) {
+            const auto& list = chunk.data[pg_proc_col::proargtypes];
+            const auto entry = list.data<types::list_entry_t>()[row];
+            const auto* oids = list.entry().data<oid_t>() + entry.offset;
+            r.proargtypes.assign(oids, oids + entry.length);
+        }
+        if (!chunk.is_null(pg_proc_col::provariadic, row)) {
+            r.provariadic = chunk.get_value<oid_t>(pg_proc_col::provariadic, row);
+        }
         return r;
     }
 

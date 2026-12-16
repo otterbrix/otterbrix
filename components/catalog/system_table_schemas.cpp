@@ -26,6 +26,7 @@ namespace components::catalog {
         complex_logical_type i32_col() { return complex_logical_type{logical_type::INTEGER}; }
         complex_logical_type i64_col() { return complex_logical_type{logical_type::BIGINT}; }
         complex_logical_type str_col() { return complex_logical_type{logical_type::TEXT}; }
+        complex_logical_type oid_list_col() { return complex_logical_type::create_list(oid_col()); }
         complex_logical_type bool_col() { return complex_logical_type{logical_type::BOOLEAN}; }
 
         std::vector<column_definition_t> pg_database_columns() {
@@ -141,6 +142,9 @@ namespace components::catalog {
             c.emplace_back("prouid", i64_col(), false);         // opaque function_uid from register_udf
             c.emplace_back("proargmatchers", str_col(), false); // see encode_proargmatchers below
             c.emplace_back("prorettype", str_col(), false);     // see encode_prorettype below
+            // PostgreSQL 18's oidvector, as a list of oids: one pg_type row per argument (proc_arguments.hpp).
+            c.emplace_back("proargtypes", oid_list_col(), false);
+            c.emplace_back("provariadic", oid_col(), false);
             return c;
         }
 
@@ -443,6 +447,8 @@ namespace components::catalog {
                 return "regrole";
             case LT::REGPROC:
                 return "regproc";
+            case LT::REGPROCEDURE:
+                return "regprocedure";
             case LT::HUGEINT:
                 return "int16"; // no PG equivalent
             case LT::UHUGEINT:
@@ -506,6 +512,8 @@ namespace components::catalog {
             return LT::REGROLE;
         if (n == "regproc")
             return LT::REGPROC;
+        if (n == "regprocedure")
+            return LT::REGPROCEDURE;
         if (n == "int16")
             return LT::HUGEINT;
         if (n == "uint16")
@@ -1261,6 +1269,8 @@ namespace components::catalog {
                 return ns::regrole_array_type;
             case LT::REGPROC:
                 return ns::regproc_array_type;
+            case LT::REGPROCEDURE:
+                return ns::regprocedure_array_type;
             case LT::TIMESTAMP:
                 return ns::timestamp_array_type;
             case LT::DATE:
@@ -1358,6 +1368,7 @@ namespace components::catalog {
             case LT::REGNAMESPACE:
             case LT::REGROLE:
             case LT::REGPROC:
+            case LT::REGPROCEDURE:
             case LT::FLOAT:
                 return base(4, true, typcategory::numeric);
             case LT::BIGINT:
@@ -1438,6 +1449,8 @@ namespace components::catalog {
                 return LT::REGROLE;
             case static_cast<unsigned>(ns::regproc_type):
                 return LT::REGPROC;
+            case static_cast<unsigned>(ns::regprocedure_type):
+                return LT::REGPROCEDURE;
             case static_cast<unsigned>(ns::timestamp_type):
                 return LT::TIMESTAMP;
             case static_cast<unsigned>(ns::timestamp_tz_type):
@@ -1503,6 +1516,8 @@ namespace components::catalog {
                 return ns::regrole_type;
             case LT::REGPROC:
                 return ns::regproc_type;
+            case LT::REGPROCEDURE:
+                return ns::regprocedure_type;
             case LT::TIMESTAMP:
                 return ns::timestamp_type;
             case LT::TIMESTAMP_TZ:

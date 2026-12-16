@@ -67,6 +67,23 @@ namespace components::catalog {
             vec.validity().set(row, true);
         }
 
+        void set_oid_list(vector::data_chunk_t& c,
+                          size_t col,
+                          size_t row,
+                          std::span<const oid_t> values,
+                          std::pmr::memory_resource* r) {
+            auto& vec = c.data[col];
+            auto* buffer = static_cast<vector::list_vector_buffer_t*>(vec.auxiliary().get());
+            const uint64_t offset = buffer->size();
+            if (!values.empty()) {
+                vector::vector_t elements(r, types::complex_logical_type{types::logical_type::OID}, values.size());
+                std::copy(values.begin(), values.end(), elements.template data<oid_t>());
+                buffer->append(elements, values.size());
+            }
+            vec.template data<types::list_entry_t>()[row] = types::list_entry_t{offset, values.size()};
+            vec.validity().set(row, true);
+        }
+
         struct pg_rows_t {
             std::pmr::vector<vector::data_chunk_t> chunks;
         };
@@ -852,30 +869,32 @@ namespace components::catalog {
         return result;
     }
 
-    std::vector<catalog_write_t> build_create_function_writes(std::pmr::memory_resource* resource,
-                                                              const std::string& function_name,
-                                                              oid_t namespace_oid,
-                                                              oid_t fn_oid,
-                                                              std::int32_t pronargs,
-                                                              std::int64_t prouid,
-                                                              const std::string& proargmatchers,
-                                                              const std::string& prorettype) {
-        std::vector<catalog_write_t> result;
+    vector::data_chunk_t make_pg_proc_row(std::pmr::memory_resource* resource, const pg_proc_row_t& proc) {
+        const auto& def = system_table(pg_proc_oid);
+        return make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
+            const auto& row = *proc.row;
+            set_oid(c, pg_proc_col::oid, 0, proc.oid);
+            set_str(c, pg_proc_col::proname, 0, proc.name, r);
+            set_oid(c, pg_proc_col::pronamespace, 0, proc.namespace_oid);
+            set_i32(c, pg_proc_col::pronargs, 0, row.signature.pronargs);
+            if (proc.prouid < 0) {
+                c.data[pg_proc_col::prouid].set_null(0, true);
+            } else {
+                set_i64(c, pg_proc_col::prouid, 0, proc.prouid);
+            }
+            set_str(c, pg_proc_col::proargmatchers, 0, row.signature.proargmatchers, r);
+            set_str(c, pg_proc_col::prorettype, 0, row.signature.prorettype, r);
+            set_oid_list(c, pg_proc_col::proargtypes, 0, row.arguments.proargtypes, r);
+            set_oid(c, pg_proc_col::provariadic, 0, row.arguments.provariadic);
+        });
+    }
 
-        {
-            const auto& def = system_table(pg_proc_oid);
-            auto chunk =
-                make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
-                    set_oid(c, 0, 0, fn_oid);
-                    set_str(c, 1, 0, function_name, r);
-                    set_oid(c, 2, 0, namespace_oid);
-                    set_i32(c, 3, 0, pronargs);
-                    set_i64(c, 4, 0, prouid);
-                    set_str(c, 5, 0, proargmatchers, r);
-                    set_str(c, 6, 0, prorettype, r);
-                });
-            result.push_back(make_write(pg_proc_oid, std::move(chunk)));
-        }
+    std::vector<catalog_write_t> build_create_function_writes(std::pmr::memory_resource* resource,
+                                                              const pg_proc_row_t& proc) {
+        std::vector<catalog_write_t> result;
+        result.push_back(make_write(pg_proc_oid, make_pg_proc_row(resource, proc)));
+        const oid_t fn_oid = proc.oid;
+        const oid_t namespace_oid = proc.namespace_oid;
 
         {
             const auto& def = system_table(pg_depend_oid);

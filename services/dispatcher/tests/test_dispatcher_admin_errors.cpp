@@ -216,15 +216,15 @@ struct admin_fixture : actor_zeta::actor::actor_mixin<admin_fixture> {
                                  components::table::transaction_data::committed(),
                                  std::size_t{1});
         const auto fn_oid = batch.allocate();
-        auto writes =
-            components::catalog::build_create_function_writes(resource_,
-                                                              fname,
-                                                              components::catalog::well_known_oid::pg_catalog_namespace,
-                                                              fn_oid,
-                                                              /*pronargs=*/1,
-                                                              /*prouid=*/0,
-                                                              /*proargmatchers=*/"",
-                                                              /*prorettype=*/"");
+        components::catalog::proc_row_t row{resource_};
+        row.signature.pronargs = 1;
+        auto writes = components::catalog::build_create_function_writes(
+            resource_,
+            components::catalog::pg_proc_row_t{fn_oid,
+                                               fname,
+                                               components::catalog::well_known_oid::pg_catalog_namespace,
+                                               /*prouid=*/0,
+                                               &row});
         for (auto& w : writes) {
             auto appended = disk_invoke(&manager_disk_t::append_pg_catalog_row, ctx, w.table_oid, std::move(w.row));
             REQUIRE_FALSE(appended.has_error());

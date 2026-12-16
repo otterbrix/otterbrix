@@ -129,9 +129,10 @@ namespace services::disk {
             std::string_view name;
             components::types::logical_type type;
         };
-        struct proc_seed_row_t {
+        struct pseudo_type_seed_row_t {
             components::catalog::oid_t oid;
             std::string_view name;
+            std::int16_t typlen;
         };
 
         ns_seed_row_t builtin_database_row() { return {wk::main_database, wk::main_database_name}; }
@@ -159,6 +160,7 @@ namespace services::disk {
                 {wk::regnamespace_type, "regnamespace", LT::REGNAMESPACE},
                 {wk::regrole_type, "regrole", LT::REGROLE},
                 {wk::regproc_type, "regproc", LT::REGPROC},
+                {wk::regprocedure_type, "regprocedure", LT::REGPROCEDURE},
                 {wk::float32_type, "float4", LT::FLOAT},
                 {wk::float64_type, "float8", LT::DOUBLE},
                 {wk::date_type, "date", LT::DATE},
@@ -213,13 +215,15 @@ namespace services::disk {
             return rows;
         }
 
-        std::vector<proc_seed_row_t> builtin_proc_rows() {
+        // The pseudo-types a built-in's pg_proc rows name (proc_arguments.hpp), as PostgreSQL 18 pg_type.dat has them.
+        std::vector<pseudo_type_seed_row_t> pseudo_type_rows() {
             return {
-                {wk::fn_count, "count"},
-                {wk::fn_sum, "sum"},
-                {wk::fn_avg, "avg"},
-                {wk::fn_min, "min"},
-                {wk::fn_max, "max"},
+                {wk::any_pseudo_type, "any", 4},
+                {wk::anyarray_pseudo_type, "anyarray", -1},
+                {wk::anyelement_pseudo_type, "anyelement", 4},
+                {wk::anyenum_pseudo_type, "anyenum", 4},
+                {wk::anycompatible_pseudo_type, "anycompatible", 4},
+                {wk::anycompatiblearray_pseudo_type, "anycompatiblearray", -1},
             };
         }
     } // namespace
@@ -775,6 +779,23 @@ namespace services::disk {
                     seed_row(pg_type_oid, def->name, array_row);
                     ++written;
                 }
+                for (const auto& pseudo : pseudo_type_rows()) {
+                    const catalog::pg_type_attributes_t attributes{pseudo.typlen,
+                                                                   pseudo.typlen > 0,
+                                                                   'p',
+                                                                   'P',
+                                                                   catalog::INVALID_OID,
+                                                                   catalog::INVALID_OID,
+                                                                   catalog::INVALID_OID};
+                    auto row = catalog::make_pg_type_row(resource(),
+                                                         pseudo.oid,
+                                                         std::string{pseudo.name},
+                                                         pg_catalog_ns_oid,
+                                                         {},
+                                                         attributes);
+                    seed_row(pg_type_oid, def->name, row);
+                    ++written;
+                }
                 // Every system table's row type, as PostgreSQL has one for each catalog.
                 for (const auto& table : catalog::all_system_tables()) {
                     auto attributes =
@@ -803,15 +824,19 @@ namespace services::disk {
 
         if (freshly_created.count(pg_proc_oid)) {
             if (auto* def = catalog::find_system_table(pg_proc_oid)) {
+                VALUE_OR_RETURN(const auto procs, catalog::builtin_procs(resource()));
                 std::uint64_t written = 0;
-                for (const auto& frow : builtin_proc_rows()) {
-                    auto row = make_row(resource(), def->columns, [&](data_chunk_t& chunk, auto*) {
-                        chunk.set_value(0, 0, frow.oid);
-                        chunk.set_value(1, 0, frow.name);
-                        chunk.set_value(2, 0, pg_catalog_ns_oid);
-                    });
-                    seed_row(pg_proc_oid, def->name, row);
-                    ++written;
+                for (const auto& proc : procs) {
+                    for (const auto& proc_row : proc.rows) {
+                        // test_proc_arguments pins that every built-in row stays below FIRST_USER_OID.
+                        const catalog::oid_t oid{static_cast<unsigned>(catalog::FIRST_BUILTIN_PROC_OID) +
+                                                 static_cast<std::uint32_t>(written)};
+                        auto row = catalog::make_pg_proc_row(
+                            resource(),
+                            catalog::pg_proc_row_t{oid, proc.name, pg_catalog_ns_oid, -1, &proc_row});
+                        seed_row(pg_proc_oid, def->name, row);
+                        ++written;
+                    }
                 }
                 RETURN_IF_ERROR(require_seeded(pg_proc_oid, def->name, written));
             }

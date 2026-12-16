@@ -216,10 +216,15 @@ namespace components::operators {
                     for (const auto& chunk : batches) {
                         for (uint64_t row = 0; row < chunk.size(); ++row) {
                             namespace col = catalog::pg_proc_col;
-                            entry.proc_names.push_back(components::logical_plan::resolved_object_name_t{
+                            const auto& argument_lists = chunk.data[col::proargtypes];
+                            const auto arguments = argument_lists.data<components::types::list_entry_t>()[row];
+                            const auto* argument_types =
+                                argument_lists.entry().data<catalog::oid_t>() + arguments.offset;
+                            entry.proc_names.push_back(components::logical_plan::resolved_proc_name_t{
                                 chunk.get_value<catalog::oid_t>(col::oid, row),
                                 chunk.get_value<catalog::oid_t>(col::pronamespace, row),
-                                std::string{chunk.get_value<std::string_view>(col::proname, row)}});
+                                std::string{chunk.get_value<std::string_view>(col::proname, row)},
+                                std::vector<catalog::oid_t>(argument_types, argument_types + arguments.length)});
                         }
                     }
                 }

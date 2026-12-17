@@ -141,6 +141,73 @@ namespace components::catalog {
                    shown.objects;
         }
 
+        // A constraint `c` (pg_constraint_store) on its relation `r`, in schema `n` of database `d`.
+        constexpr const char* constraint_owner =
+            " FROM pg_catalog.pg_constraint_store c JOIN pg_catalog.pg_class r ON r.oid = c.conrelid JOIN "
+            "pg_catalog.pg_namespace n ON n.oid = r.relnamespace JOIN pg_catalog.pg_database d ON d.oid = "
+            "n.nspdatabase";
+
+        // The unique constraint a foreign key `c` references, as `u`: the PRIMARY KEY or UNIQUE of the referenced
+        // table over the referenced columns; of two over the same columns, the older.
+        constexpr const char* referenced_unique =
+            " LEFT JOIN (SELECT k.oid AS id, min(CAST(q.oid AS bigint)) AS unique_oid FROM "
+            "pg_catalog.pg_constraint_store k JOIN pg_catalog.pg_constraint_store q ON q.conrelid = k.confrelid AND "
+            "q.contype IN ('p', 'u') AND array_to_string(array_sort(string_to_array(q.conkey, ',')), ',') = "
+            "array_to_string(array_sort(string_to_array(k.confkey, ',')), ',') WHERE k.contype = 'f' GROUP BY k.oid) "
+            "uk ON uk.id = c.oid LEFT JOIN pg_catalog.pg_constraint_store u ON CAST(u.oid AS bigint) = uk.unique_oid "
+            "LEFT JOIN pg_catalog.pg_class ur ON ur.oid = u.conrelid LEFT JOIN pg_catalog.pg_namespace un ON un.oid = "
+            "ur.relnamespace";
+
+        // PostgreSQL 18's table_constraints: a NOT NULL constraint shows as CHECK; none is deferrable.
+        std::string table_constraints_body(const shown_t& shown) {
+            return "SELECT CAST(" + shown.catalog +
+                   " AS text) AS constraint_catalog, CAST(n.nspname AS text) AS constraint_schema, CAST(c.conname AS "
+                   "text) AS constraint_name, CAST(" +
+                   shown.catalog +
+                   " AS text) AS table_catalog, CAST(n.nspname AS text) AS table_schema, CAST(r.relname AS text) AS "
+                   "table_name, CAST(CASE c.contype WHEN 'p' THEN 'PRIMARY KEY' WHEN 'u' THEN 'UNIQUE' WHEN 'f' THEN "
+                   "'FOREIGN KEY' ELSE 'CHECK' END AS text) AS constraint_type, CAST('NO' AS text) AS is_deferrable, "
+                   "CAST('NO' AS text) AS initially_deferred, CAST('YES' AS text) AS enforced, CAST(CASE WHEN "
+                   "c.contype = 'u' THEN 'YES' ELSE NULL END AS text) AS nulls_distinct" +
+                   constraint_owner + " WHERE r.relkind IN ('r', 'g', 'p') AND " + shown.objects;
+        }
+
+        // PostgreSQL 18's key_column_usage: a row per column of a PRIMARY KEY, UNIQUE or FOREIGN KEY, at its place in
+        // the key; a foreign key's column also carries the place of the column it references in the referenced key.
+        std::string key_column_usage_body(const shown_t& shown) {
+            return "SELECT CAST(" + shown.catalog +
+                   " AS text) AS constraint_catalog, CAST(n.nspname AS text) AS constraint_schema, CAST(c.conname AS "
+                   "text) AS constraint_name, CAST(" +
+                   shown.catalog +
+                   " AS text) AS table_catalog, CAST(n.nspname AS text) AS table_schema, CAST(r.relname AS text) AS "
+                   "table_name, CAST(a.attname AS text) AS column_name, CAST(array_position(string_to_array(c.conkey, "
+                   "','), CAST(a.attoid AS text)) AS integer) AS ordinal_position, CAST(CASE WHEN c.contype = 'f' THEN "
+                   "array_position(string_to_array(u.conkey, ','), split_part(c.confkey, ',', array_position("
+                   "string_to_array(c.conkey, ','), CAST(a.attoid AS text)))) ELSE NULL END AS integer) AS "
+                   "position_in_unique_constraint" +
+                   constraint_owner +
+                   " JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND CAST(a.attoid AS text) = "
+                   "ANY(string_to_array(c.conkey, ','))" +
+                   referenced_unique + " WHERE c.contype IN ('p', 'u', 'f') AND r.relkind IN ('r', 'g', 'p') AND " +
+                   shown.objects;
+        }
+
+        // PostgreSQL 18's referential_constraints: a foreign key, the unique constraint it references, its MATCH and
+        // its ON UPDATE / ON DELETE. An unset code is the default (MATCH SIMPLE, NO ACTION).
+        std::string referential_constraints_body(const shown_t& shown) {
+            const std::string rule = " WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' "
+                                     "WHEN 'r' THEN 'RESTRICT' ELSE 'NO ACTION' END AS text)";
+            return "SELECT CAST(" + shown.catalog +
+                   " AS text) AS constraint_catalog, CAST(n.nspname AS text) AS constraint_schema, CAST(c.conname AS "
+                   "text) AS constraint_name, CAST(CASE WHEN u.oid IS NULL THEN NULL ELSE " +
+                   shown.catalog +
+                   " END AS text) AS unique_constraint_catalog, CAST(un.nspname AS text) AS unique_constraint_schema, "
+                   "CAST(u.conname AS text) AS unique_constraint_name, CAST(CASE c.confmatchtype WHEN 'f' THEN 'FULL' "
+                   "WHEN 'p' THEN 'PARTIAL' ELSE 'NONE' END AS text) AS match_option, CAST(CASE c.confupdtype" +
+                   rule + " AS update_rule, CAST(CASE c.confdeltype" + rule + " AS delete_rule" + constraint_owner +
+                   referenced_unique + " WHERE c.contype = 'f' AND r.relkind IN ('r', 'g', 'p') AND " + shown.objects;
+        }
+
         const std::vector<system_view_t>& system_views() {
             static const std::vector<system_view_t> views{
                 {"schemata",
@@ -222,6 +289,54 @@ namespace components::catalog {
                   well_known_oid::pg_namespace_table,
                   well_known_oid::pg_database_table},
                  &tables_body},
+                {"table_constraints",
+                 {{"constraint_catalog", logical_type::TEXT},
+                  {"constraint_schema", logical_type::TEXT},
+                  {"constraint_name", logical_type::TEXT},
+                  {"table_catalog", logical_type::TEXT},
+                  {"table_schema", logical_type::TEXT},
+                  {"table_name", logical_type::TEXT},
+                  {"constraint_type", logical_type::TEXT},
+                  {"is_deferrable", logical_type::TEXT},
+                  {"initially_deferred", logical_type::TEXT},
+                  {"enforced", logical_type::TEXT},
+                  {"nulls_distinct", logical_type::TEXT}},
+                 {well_known_oid::pg_constraint_table,
+                  well_known_oid::pg_class_table,
+                  well_known_oid::pg_namespace_table,
+                  well_known_oid::pg_database_table},
+                 &table_constraints_body},
+                {"key_column_usage",
+                 {{"constraint_catalog", logical_type::TEXT},
+                  {"constraint_schema", logical_type::TEXT},
+                  {"constraint_name", logical_type::TEXT},
+                  {"table_catalog", logical_type::TEXT},
+                  {"table_schema", logical_type::TEXT},
+                  {"table_name", logical_type::TEXT},
+                  {"column_name", logical_type::TEXT},
+                  {"ordinal_position", logical_type::INTEGER},
+                  {"position_in_unique_constraint", logical_type::INTEGER}},
+                 {well_known_oid::pg_constraint_table,
+                  well_known_oid::pg_class_table,
+                  well_known_oid::pg_namespace_table,
+                  well_known_oid::pg_database_table,
+                  well_known_oid::pg_attribute_table},
+                 &key_column_usage_body},
+                {"referential_constraints",
+                 {{"constraint_catalog", logical_type::TEXT},
+                  {"constraint_schema", logical_type::TEXT},
+                  {"constraint_name", logical_type::TEXT},
+                  {"unique_constraint_catalog", logical_type::TEXT},
+                  {"unique_constraint_schema", logical_type::TEXT},
+                  {"unique_constraint_name", logical_type::TEXT},
+                  {"match_option", logical_type::TEXT},
+                  {"update_rule", logical_type::TEXT},
+                  {"delete_rule", logical_type::TEXT}},
+                 {well_known_oid::pg_constraint_table,
+                  well_known_oid::pg_class_table,
+                  well_known_oid::pg_namespace_table,
+                  well_known_oid::pg_database_table},
+                 &referential_constraints_body},
             };
             return views;
         }

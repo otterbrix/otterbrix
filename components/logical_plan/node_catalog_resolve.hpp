@@ -87,6 +87,14 @@ namespace components::logical_plan {
         std::string name;
     };
 
+    // A constraint or index of a relation the session's place sees, as pg_get_constraintdef / pg_get_indexdef print
+    // it; an index's key column names too, which pg_get_indexdef prints one at a time.
+    struct resolved_definition_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        std::string text;
+        std::vector<std::string> columns;
+    };
+
     // A pg_proc row the session's place sees: its name and its argument types (proargtypes).
     struct resolved_proc_name_t {
         components::catalog::oid_t oid{components::catalog::INVALID_OID};
@@ -180,6 +188,11 @@ namespace components::logical_plan {
         std::vector<resolved_object_name_t> role_names;
         // With object_names, for regproc and regprocedure: every pg_proc row, one per argument list.
         std::vector<resolved_proc_name_t> proc_names;
+        // With object_names, for pg_get_constraintdef and pg_get_indexdef: every constraint and index of a relation the
+        // place sees.
+        bool definitions_wanted{false};
+        std::vector<resolved_definition_t> constraint_definitions;
+        std::vector<resolved_definition_t> index_definitions;
 
         bool operator==(const resolve_entry_t& other) const noexcept;
     };
@@ -245,6 +258,8 @@ namespace components::logical_plan {
         void ensure_type_names(std::pmr::memory_resource* resource, bool object_names);
         // Asks for the one type_names entry with every role.
         void ensure_role_names(std::pmr::memory_resource* resource);
+        // Asks for the one type_names entry with the constraint and index definitions the place sees.
+        void ensure_definitions(std::pmr::memory_resource* resource);
         // The one type_names entry, or nullptr when the statement asked for none.
         [[nodiscard]] const resolve_entry_t* type_names_entry() const noexcept;
 

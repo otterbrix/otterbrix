@@ -8,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
@@ -1243,6 +1244,179 @@ namespace components::compute {
                          text,
                          logical_type::REGPROCEDURE,
                          vector_regprocedure_in<true>);
+    }
+
+} // namespace components::compute
+namespace {
+
+    // The bound definitions, read from the arguments once for the statement: an oid's text, and an index's key
+    // column names as a run of `columns`.
+    struct definition_t {
+        std::pmr::string text;
+        uint64_t first_column{0};
+        uint64_t column_count{0};
+    };
+
+    struct definitions_state_t final : kernel_state {
+        explicit definitions_state_t(std::pmr::memory_resource* resource)
+            : definitions(resource)
+            , columns(resource) {}
+
+        std::pmr::unordered_map<uint32_t, definition_t> definitions;
+        std::pmr::vector<std::pmr::string> columns;
+        bool loaded{false};
+    };
+
+    core::result_wrapper_t<kernel_state_ptr> init_definitions(kernel_context& ctx, kernel_init_args) {
+        return kernel_state_ptr{std::make_unique<definitions_state_t>(ctx.exec_context().resource())};
+    }
+
+    // `oids` and `texts` are lists of one entry each; `counts` and `names`, when given, the key column count of each
+    // oid and the column names of all in a row.
+    void load_definitions(definitions_state_t& state,
+                          const vector_t& oids,
+                          const vector_t& texts,
+                          const vector_t* counts,
+                          const vector_t* names) {
+        auto* resource = state.definitions.get_allocator().resource();
+        const auto oid_entry = oids.data<list_entry_t>()[0];
+        const auto text_start = texts.data<list_entry_t>()[0].offset;
+        const auto* oid_values = oids.entry().data<uint32_t>();
+        const auto* text_values = texts.entry().data<std::string_view>();
+        if (names != nullptr) {
+            const auto name_entry = names->data<list_entry_t>()[0];
+            const auto* name_values = names->entry().data<std::string_view>();
+            state.columns.reserve(name_entry.length);
+            for (uint64_t at = 0; at < name_entry.length; ++at) {
+                state.columns.emplace_back(name_values[name_entry.offset + at]);
+            }
+        }
+        uint64_t first_column = 0;
+        for (uint64_t at = 0; at < oid_entry.length; ++at) {
+            definition_t definition{std::pmr::string{text_values[text_start + at], resource}, first_column, 0};
+            if (counts != nullptr) {
+                const auto count_start = counts->data<list_entry_t>()[0].offset;
+                definition.column_count = static_cast<uint64_t>(counts->entry().data<int32_t>()[count_start + at]);
+                first_column += definition.column_count;
+            }
+            state.definitions.emplace(oid_values[oid_entry.offset + at], std::move(definition));
+        }
+        state.loaded = true;
+    }
+
+    void set_text(vector_t& output, uint64_t row, std::string_view text) {
+        auto* heap = static_cast<string_vector_buffer_t*>(output.auxiliary().get());
+        auto* copy = reinterpret_cast<char*>(heap->empty_string(text.size()));
+        std::copy(text.begin(), text.end(), copy);
+        output.data<std::string_view>()[row] = std::string_view{copy, text.size()};
+        output.set_null(row, false);
+    }
+
+    // pg_get_constraintdef(oid, pretty, oids, texts): NULL for an oid with no constraint, as PostgreSQL answers.
+    // `pretty` changes nothing: a CHECK prints the expression as it was written either way.
+    core::error_t vector_pg_get_constraintdef(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* state = static_cast<definitions_state_t*>(ctx.state());
+        if (!state->loaded) {
+            load_definitions(*state, inputs.data[2], inputs.data[3], nullptr, nullptr);
+        }
+        const auto* oid_source = inputs.data[0].data<uint32_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) {
+            const auto found = state->definitions.find(oid_source[row]);
+            if (found == state->definitions.end()) {
+                output.set_null(row, true);
+                return;
+            }
+            set_text(output, row, found->second.text);
+        });
+    }
+
+    // pg_get_indexdef(oid, column, pretty, oids, texts, column counts, column names): column 0 is the whole
+    // definition, column k the name of the k-th key column, and a column past the last the empty text. NULL for an oid
+    // with no index.
+    core::error_t vector_pg_get_indexdef(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        auto* state = static_cast<definitions_state_t*>(ctx.state());
+        if (!state->loaded) {
+            load_definitions(*state, inputs.data[3], inputs.data[4], &inputs.data[5], &inputs.data[6]);
+        }
+        const auto* oid_source = inputs.data[0].data<uint32_t>();
+        const auto* column_source = inputs.data[1].data<int64_t>();
+        return for_each_strict(inputs, output, [&](uint64_t row) {
+            const auto found = state->definitions.find(oid_source[row]);
+            if (found == state->definitions.end()) {
+                output.set_null(row, true);
+                return;
+            }
+            const auto column = column_source[row];
+            if (column == 0) {
+                set_text(output, row, found->second.text);
+                return;
+            }
+            if (column < 0 || static_cast<uint64_t>(column) > found->second.column_count) {
+                set_text(output, row, std::string_view{});
+                return;
+            }
+            set_text(output, row, state->columns[found->second.first_column + static_cast<uint64_t>(column) - 1]);
+        });
+    }
+
+    core::pmr::polymorphic_unique_ptr<vector_function>
+    make_definition_func(std::pmr::memory_resource* resource,
+                         std::string_view name,
+                         std::string_view description,
+                         std::initializer_list<parameter_type> written,
+                         std::initializer_list<parameter_type> bound,
+                         vector_exec_fn kernel) {
+        function_doc doc{resource, "The SQL text that defines a catalog object", std::string{description}, {}, false};
+        std::pmr::vector<parameter_type> inputs(written, resource);
+        inputs.insert(inputs.end(), bound.begin(), bound.end());
+        auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                      std::string{name},
+                                                                      arity::fixed_num(inputs.size()),
+                                                                      doc,
+                                                                      /*available_kernel_slots=*/size_t{1},
+                                                                      volatility_t::stable);
+        kernel_signature_t sig(function_type_t::vector, std::move(inputs), {output_type::fixed(logical_type::TEXT)});
+        vector_kernel k(std::move(sig), kernel, init_definitions);
+        [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+        assert(!added.contains_error() && "definition kernel must fit the declared slots and arity");
+        fn->set_bound_arguments(bound.size());
+        return fn;
+    }
+
+} // namespace
+
+namespace components::compute {
+
+    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries pg_get_constraintdef (235) .. pg_get_indexdef (236);
+    // this stage runs last, after register_reg_type_functions.
+    void register_definition_functions(function_registry_t& r) {
+        const complex_logical_type oid_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::OID});
+        const complex_logical_type text_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::TEXT});
+        const complex_logical_type count_list =
+            complex_logical_type::create_list(complex_logical_type{logical_type::INTEGER});
+        r.add_builtin(make_definition_func(
+            r.resource(),
+            pg_get_constraintdef_name,
+            "pg_get_constraintdef(constraint_oid, pretty) -> text: the constraint as ALTER TABLE ADD CONSTRAINT "
+            "writes it; NULL for an oid with no constraint",
+            {parameter_type::exact(logical_type::OID), parameter_type::exact(logical_type::BOOLEAN)},
+            {parameter_type::exact(oid_list), parameter_type::exact(text_list)},
+            vector_pg_get_constraintdef));
+        r.add_builtin(make_definition_func(
+            r.resource(),
+            pg_get_indexdef_name,
+            "pg_get_indexdef(index_oid, column, pretty) -> text: the CREATE INDEX command of the index (column 0), "
+            "or the name of its key column number column; NULL for an oid with no index",
+            {parameter_type::exact(logical_type::OID),
+             parameter_type::exact(logical_type::BIGINT),
+             parameter_type::exact(logical_type::BOOLEAN)},
+            {parameter_type::exact(oid_list),
+             parameter_type::exact(text_list),
+             parameter_type::exact(count_list),
+             parameter_type::exact(text_list)},
+            vector_pg_get_indexdef));
     }
 
 } // namespace components::compute

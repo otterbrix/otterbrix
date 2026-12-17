@@ -281,6 +281,16 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_get_constraintdef") {
+                // The oid and pretty, then the oids and texts the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 4);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_get_indexdef") {
+                // The oid, column and pretty, then the oids, texts, column counts and column names the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 7);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pg_client_encoding") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

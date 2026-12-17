@@ -2433,6 +2433,14 @@ namespace services::collection::executor {
             return !names_a_user_schema(name) && name.function.t == components::compute::pg_typeof_name;
         }
 
+        bool is_constraintdef_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_constraintdef_name;
+        }
+
+        bool is_indexdef_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_indexdef_name;
+        }
+
         // a call reaches functions as a relation name reaches relations. The schemas the calls name
         // (the place's, for a bare call of a name a user function has) are resolved with the statement.
         void register_call_schemas(std::pmr::memory_resource* resource,
@@ -2465,6 +2473,10 @@ namespace services::collection::executor {
                 // answers a regtype, printed by its name.
                 if (reg_type_of_call(name) != components::types::logical_type::INVALID || is_pg_typeof_call(name)) {
                     resolves.ensure_type_names(resource, true);
+                }
+                // pg_get_constraintdef / pg_get_indexdef print the constraints and indexes the place sees.
+                if (is_constraintdef_call(name) || is_indexdef_call(name)) {
+                    resolves.ensure_definitions(resource);
                 }
             };
             auto visit = [&](const auto& call, const auto&, bool) { register_schema(call.full_name()); };
@@ -2696,6 +2708,141 @@ namespace services::collection::executor {
                         built = true;
                     }
                     for (const auto id : bound) {
+                        call.args().emplace_back(id);
+                    }
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
+        }
+
+        // One bound list of `count` values of `column`.
+        core::parameter_id_t bind_list(std::pmr::memory_resource* resource,
+                                       const components::vector::vector_t& column,
+                                       uint64_t count,
+                                       components::logical_plan::parameter_node_t& parameters) {
+            auto list = components::vector::make_list(resource, column.type(), {});
+            auto* buffer = static_cast<components::vector::list_vector_buffer_t*>(list.auxiliary().get());
+            buffer->reserve(count);
+            buffer->append(column, count);
+            list.data<components::types::list_entry_t>()[0] = components::types::list_entry_t{0, count};
+            return parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
+        }
+
+        // pg_get_constraintdef(oid [, pretty]) and pg_get_indexdef(oid [, column, pretty]): the arguments left out are
+        // given (pretty false, column 0), then the definitions the place sees, the type_names resolve's, are bound as
+        // more arguments: their oids and texts, and for an index its key column count and the key columns' names.
+        core::error_t bind_definition_calls(std::pmr::memory_resource* resource,
+                                            components::logical_plan::node_t* root,
+                                            const components::logical_plan::catalog_resolves_t& resolves,
+                                            components::logical_plan::parameter_node_t& parameters) {
+            using components::types::complex_logical_type;
+            using components::types::logical_type;
+            const auto* seen = resolves.type_names_entry();
+            core::error_t refused = core::error_t::no_error();
+            core::parameter_id_t constraint_lists[2]{};
+            core::parameter_id_t index_lists[4]{};
+            bool constraints_bound = false;
+            bool indexes_bound = false;
+            const auto bind_definitions = [&](const std::vector<components::logical_plan::resolved_definition_t>& found,
+                                              core::parameter_id_t* ids,
+                                              bool with_columns) {
+                const uint64_t count = found.size();
+                uint64_t column_total = 0;
+                for (const auto& definition : found) {
+                    column_total += definition.columns.size();
+                }
+                components::vector::vector_t oids(resource,
+                                                  complex_logical_type{logical_type::OID},
+                                                  std::max<uint64_t>(count, 1));
+                components::vector::vector_t texts(resource,
+                                                   complex_logical_type{logical_type::TEXT},
+                                                   std::max<uint64_t>(count, 1));
+                components::vector::vector_t counts(resource,
+                                                    complex_logical_type{logical_type::INTEGER},
+                                                    std::max<uint64_t>(count, 1));
+                components::vector::vector_t names(resource,
+                                                   complex_logical_type{logical_type::TEXT},
+                                                   std::max<uint64_t>(column_total, 1));
+                uint64_t at_column = 0;
+                for (uint64_t at = 0; at < count; ++at) {
+                    oids.set_value(at, found[at].oid);
+                    texts.set_value(at, std::string_view{found[at].text});
+                    counts.set_value(at, static_cast<int32_t>(found[at].columns.size()));
+                    for (const auto& name : found[at].columns) {
+                        names.set_value(at_column++, std::string_view{name});
+                    }
+                }
+                ids[0] = bind_list(resource, oids, count, parameters);
+                ids[1] = bind_list(resource, texts, count, parameters);
+                if (with_columns) {
+                    ids[2] = bind_list(resource, counts, count, parameters);
+                    ids[3] = bind_list(resource, names, column_total, parameters);
+                }
+            };
+            const auto refuse = [&](std::string message) {
+                if (!refused.contains_error()) {
+                    refused = core::error_t{core::error_code_t::unrecognized_function,
+                                            std::pmr::string{std::move(message), resource}};
+                }
+            };
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto& name = call.full_name();
+                    const bool constraint = is_constraintdef_call(name);
+                    const bool index = is_indexdef_call(name);
+                    if (!constraint && !index) {
+                        return;
+                    }
+                    if (seen == nullptr || !seen->definitions_wanted) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{core::error_code_t::internal_error,
+                                                    std::pmr::string{"function " + name.to_string() +
+                                                                         " ran without the definitions the place sees",
+                                                                     resource}};
+                        }
+                        return;
+                    }
+                    const auto pretty = [&]() {
+                        call.args().emplace_back(parameters.add_parameter(
+                            components::vector::make_scalar(resource,
+                                                            complex_logical_type{logical_type::BOOLEAN},
+                                                            false),
+                            components::vector::parameter_kind::literal));
+                    };
+                    if (constraint) {
+                        if (call.args().size() == 1) {
+                            pretty();
+                        } else if (call.args().size() != 2) {
+                            refuse("function " + name.to_string() + " takes one or two arguments");
+                            return;
+                        }
+                        if (!constraints_bound) {
+                            bind_definitions(seen->constraint_definitions, constraint_lists, false);
+                            constraints_bound = true;
+                        }
+                        for (const auto id : constraint_lists) {
+                            call.args().emplace_back(id);
+                        }
+                        return;
+                    }
+                    if (call.args().size() == 1) {
+                        call.args().emplace_back(parameters.add_parameter(
+                            components::vector::make_scalar(resource,
+                                                            complex_logical_type{logical_type::BIGINT},
+                                                            int64_t{0}),
+                            components::vector::parameter_kind::literal));
+                        pretty();
+                    } else if (call.args().size() != 3) {
+                        refuse("function " + name.to_string() + " takes one or three arguments");
+                        return;
+                    }
+                    if (!indexes_bound) {
+                        bind_definitions(seen->index_definitions, index_lists, true);
+                        indexes_bound = true;
+                    }
+                    for (const auto id : index_lists) {
                         call.args().emplace_back(id);
                     }
                 }
@@ -3929,6 +4076,13 @@ namespace services::collection::executor {
                                                 plan.sub_queries.back().get(),
                                                 plan.catalog_resolves,
                                                 *plan.parameters);
+            refused.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+        }
+        if (auto refused = bind_definition_calls(resource(),
+                                                 plan.sub_queries.back().get(),
+                                                 plan.catalog_resolves,
+                                                 *plan.parameters);
             refused.contains_error()) {
             co_return execute_result_t{make_cursor(resource(), std::move(refused))};
         }

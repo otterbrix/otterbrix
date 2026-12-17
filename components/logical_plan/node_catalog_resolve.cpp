@@ -155,6 +155,11 @@ namespace components::logical_plan {
         type_names->entries().front().role_names_wanted = true;
     }
 
+    void catalog_resolves_t::ensure_definitions(std::pmr::memory_resource* resource) {
+        ensure_type_names(resource, true);
+        type_names->entries().front().definitions_wanted = true;
+    }
+
     const resolve_entry_t* catalog_resolves_t::type_names_entry() const noexcept {
         if (!type_names || type_names->entries().empty()) {
             return nullptr;

@@ -143,6 +143,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_pg_attrdef.cpp
         test_pg_key_columns.cpp
         test_constraint_names.cpp
+        test_constraint_views.cpp
         test_reg_types.cpp
         test_roles.cpp
         test_current_place.cpp

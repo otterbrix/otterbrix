@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 namespace components::operators {
@@ -85,6 +84,42 @@ namespace components::operators {
                 }
             }
         };
+        struct candidate_pair_t {
+            uint32_t probe_row;
+            uint32_t build_chunk;
+            uint32_t build_row;
+        };
+
+        // Reused scratch buffers for semi/anti probe filtering and dense residual evaluation.
+        struct semi_anti_scratch_t {
+            vector::indexing_vector_t kept_idx;
+            std::pmr::vector<candidate_pair_t> pairs;
+            std::pmr::vector<uint8_t> matched;
+            std::optional<vector::indexing_vector_t> gather_idx;
+            std::optional<vector::data_chunk_t> merged;
+
+            explicit semi_anti_scratch_t(std::pmr::memory_resource* resource)
+                : kept_idx(resource, uint64_t{vector::DEFAULT_VECTOR_CAPACITY})
+                , pairs(resource)
+                , matched(resource) {}
+
+            void init_residual(std::pmr::memory_resource* resource,
+                               const std::pmr::vector<types::complex_logical_type>& merged_types) {
+                gather_idx.emplace(resource, uint64_t{vector::DEFAULT_VECTOR_CAPACITY});
+                merged.emplace(resource, merged_types, vector::DEFAULT_VECTOR_CAPACITY);
+            }
+
+            [[nodiscard]] bool residual_ready() const noexcept {
+                return gather_idx.has_value() && merged.has_value();
+            }
+
+            void reset_residual() noexcept {
+                pairs.clear();
+                matched.clear();
+                gather_idx.reset();
+                merged.reset();
+            }
+        };
     } // namespace hash_join_detail
 
     // Equi-join fast path: substituted for operator_join_t only when the ON
@@ -152,6 +187,9 @@ namespace components::operators {
             build_graph_.reset();
             residual_graph_.reset();
             residual_chunks_.clear();
+            if (semi_anti_) {
+                semi_anti_->reset_residual();
+            }
             build_keys_.clear();
             probe_keys_.clear();
             index_.clear();
@@ -187,6 +225,7 @@ namespace components::operators {
         expressions::condition_kind residual_condition_{expressions::condition_kind::always};
         std::unique_ptr<execution_dag::execution_dag_t> residual_graph_;
         std::pmr::vector<vector::data_chunk_t> residual_chunks_{resource_};
+        std::optional<hash_join_detail::semi_anti_scratch_t> semi_anti_;
         // One key chunk per build chunk, taken out of the build graph; the probe's is referenced, never copied.
         std::pmr::vector<vector::data_chunk_t> build_keys_{resource_};
         std::pmr::vector<vector::data_chunk_t> probe_keys_{resource_};
@@ -212,6 +251,10 @@ namespace components::operators {
         join_detail::join_builder builder_{resource_, res_types_, indices_left_, indices_right_};
         vector::vector_t hashes_{resource_, types::logical_type::UBIGINT, vector::DEFAULT_VECTOR_CAPACITY};
 
+        [[nodiscard]] bool is_semi_or_anti_() const noexcept {
+            return join_type_ == type::semi || join_type_ == type::anti;
+        }
+
         [[nodiscard]] core::error_t key_graph_(pipeline::context_t* ctx,
                                                const std::pmr::vector<expressions::expression_ptr>& keys,
                                                const vector::data_chunk_t& sample,
@@ -224,7 +267,7 @@ namespace components::operators {
         // Probe one left batch against the index and emit per join_type_ via the
         // shared join_builder. Marks matched build rows for right/full.
         [[nodiscard]] core::error_t
-        probe_batch_(pipeline::context_t* ctx, const vector::data_chunk_t& probe, chunks_vector_t& out);
+        probe_batch_(pipeline::context_t* ctx, vector::data_chunk_t&& probe, chunks_vector_t& out);
         // Evaluate semi/anti residual over dense batches of verified key-equal pairs.
         [[nodiscard]] core::error_t probe_batch_residual_dense_(pipeline::context_t* ctx,
                                                                 const vector::data_chunk_t& probe,

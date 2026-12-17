@@ -5,6 +5,7 @@
 
 #include <core/date/date_parse.hpp>
 #include <core/date/date_to_string.hpp>
+#include <core/result_wrapper.hpp>
 
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
@@ -225,26 +226,31 @@ namespace components::casts::kernels {
         }
 
         template<typename To>
-        [[nodiscard]] std::optional<To> parse_datetime(const graph_execution_context& context,
-                                                       std::pmr::memory_resource* resource,
-                                                       std::string_view text) noexcept {
-            if constexpr (std::is_same_v<To, core::date::date_t>) {
-                return core::date::parse_date(text);
-            } else if constexpr (std::is_same_v<To, core::date::time_t>) {
-                return core::date::parse_time(text);
-            } else if constexpr (std::is_same_v<To, core::date::timetz_t>) {
-                return core::date::parse_timetz(text, context.timezone_offset);
-            } else if constexpr (std::is_same_v<To, core::date::timestamp_t>) {
-                return core::date::parse_timestamp(text);
-            } else if constexpr (std::is_same_v<To, core::date::timestamptz_t>) {
-                return core::date::parse_timestamptz(text, context.timezone_offset);
+        [[nodiscard]] core::result_wrapper_t<To> parse_datetime(const graph_execution_context& context,
+                                                                std::pmr::memory_resource* resource,
+                                                                std::string_view text) {
+            if constexpr (std::is_same_v<To, core::date::interval_t>) {
+                return core::date::parse_interval(resource, text);
             } else {
-                static_assert(std::is_same_v<To, core::date::interval_t>, "unsupported string -> date/time target");
-                const auto parsed = core::date::parse_interval(resource, text);
-                if (parsed.has_error()) {
-                    return std::nullopt;
+                std::optional<To> parsed;
+                if constexpr (std::is_same_v<To, core::date::date_t>) {
+                    parsed = core::date::parse_date(text);
+                } else if constexpr (std::is_same_v<To, core::date::time_t>) {
+                    parsed = core::date::parse_time(text);
+                } else if constexpr (std::is_same_v<To, core::date::timetz_t>) {
+                    parsed = core::date::parse_timetz(text, context.timezone_offset);
+                } else if constexpr (std::is_same_v<To, core::date::timestamp_t>) {
+                    parsed = core::date::parse_timestamp(text);
+                } else if constexpr (std::is_same_v<To, core::date::timestamptz_t>) {
+                    parsed = core::date::parse_timestamptz(text, context.timezone_offset);
+                } else {
+                    static_assert(!sizeof(To*), "unsupported string -> date/time target");
                 }
-                return parsed.value();
+                if (!parsed.has_value()) {
+                    return core::error_t{core::error_code_t::invalid_datetime_format,
+                                         std::pmr::string{"parse error", resource}};
+                }
+                return *parsed;
             }
         }
 
@@ -524,13 +530,12 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            const std::optional<To> parsed =
+            const auto parsed =
                 detail::parse_datetime<To>(context, result->resource(), source.get_value<std::string_view>(row));
-            if (!parsed.has_value()) {
-                return core::error_t{core::error_code_t::invalid_datetime_format,
-                                     std::pmr::string{"parse error", result->resource()}};
+            if (parsed.has_error()) {
+                return parsed.error();
             }
-            result->set_value(row, *parsed);
+            result->set_value(row, parsed.value());
         }
         return core::error_t::no_error();
     }
@@ -545,13 +550,13 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            const std::optional<To> parsed =
+            const auto parsed =
                 detail::parse_datetime<To>(context, result->resource(), source.get_value<std::string_view>(row));
-            if (!parsed.has_value()) {
+            if (parsed.has_error()) {
                 result->set_null(row, true);
                 continue;
             }
-            result->set_value(row, *parsed);
+            result->set_value(row, parsed.value());
         }
     }
 

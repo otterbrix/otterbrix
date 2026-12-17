@@ -341,33 +341,62 @@ namespace components::catalog {
             return views;
         }
 
+        // The relations with a pg_index row, as `ix` (id): a relation without one has no row here.
+        constexpr const char* indexed_relations =
+            " LEFT JOIN (SELECT indrelid AS id FROM pg_catalog.pg_index_store GROUP BY indrelid) ix ON ix.id = c.oid";
+
         std::string pg_tables_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS tablename, "
                    "CAST('" +
                    std::string{well_known_oid::default_role_name} +
-                   "' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(false AS boolean) "
+                   "' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(ix.id IS NOT NULL AS boolean) "
                    "AS hasindexes, CAST(false AS boolean) AS hasrules, CAST(false AS boolean) AS hastriggers, "
                    "CAST(false AS boolean) AS rowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
-                   "ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname NOT LIKE 'pg_%' AND "
-                   "n.nspname <> 'information_schema'";
+                   "ON n.oid = c.relnamespace" +
+                   std::string{indexed_relations} +
+                   " WHERE c.relkind IN ('r','p') AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
         }
 
         std::string pg_views_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS viewname, "
                    "CAST('" +
                    std::string{well_known_oid::default_role_name} +
-                   "' AS text) AS viewowner, CAST(NULL AS text) AS definition FROM "
+                   "' AS text) AS viewowner, CAST(pg_get_viewdef(c.oid) AS text) AS definition FROM "
                    "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
                    "c.relkind = 'v' AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
         }
 
+        // ispopulated is NULL: the catalog does not record whether REFRESH has filled a materialized view.
         std::string pg_matviews_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS matviewname, "
                    "CAST('" +
                    std::string{well_known_oid::default_role_name} +
-                   "' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(false AS "
-                   "boolean) AS hasindexes, CAST(false AS boolean) AS ispopulated, CAST(NULL AS text) AS definition "
-                   "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE false";
+                   "' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(ix.id IS NOT NULL AS "
+                   "boolean) AS hasindexes, CAST(NULL AS boolean) AS ispopulated, CAST(pg_get_viewdef(c.oid) AS text) "
+                   "AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace" +
+                   std::string{indexed_relations} + " WHERE c.relkind = 'm'";
+        }
+
+        // PostgreSQL 18 system_views.sql pg_indexes.
+        std::string pg_indexes_body(const shown_t&) {
+            return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS tablename, CAST(i.relname "
+                   "AS text) AS indexname, CAST(NULL AS text) AS tablespace, CAST(pg_get_indexdef(x.indexrelid) AS "
+                   "text) AS indexdef FROM pg_catalog.pg_index_store x JOIN pg_catalog.pg_class c ON c.oid = "
+                   "x.indrelid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_namespace n ON "
+                   "n.oid = c.relnamespace WHERE c.relkind IN ('r', 'm', 'p', 'g')";
+        }
+
+        // PostgreSQL 18 system_views.sql pg_sequences: every sequence is bigint with a cache of 1, and none has been
+        // read from (no nextval), so last_value is NULL as PostgreSQL shows it then. data_type is text (PostgreSQL
+        // regtype).
+        std::string pg_sequences_body(const shown_t&) {
+            return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS sequencename, CAST('" +
+                   std::string{well_known_oid::default_role_name} +
+                   "' AS text) AS sequenceowner, CAST('bigint' AS text) AS data_type, s.seqstart AS start_value, "
+                   "s.seqmin AS min_value, s.seqmax AS max_value, s.seqincrement AS increment_by, s.seqcycle AS "
+                   "cycle, CAST(1 AS bigint) AS cache_size, CAST(NULL AS bigint) AS last_value FROM "
+                   "pg_catalog.pg_sequence s JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid JOIN "
+                   "pg_catalog.pg_namespace n ON n.oid = c.relnamespace";
         }
 
         // PostgreSQL 18 system_views.sql pg_roles, without rolconfig (no per-role settings are kept).
@@ -414,7 +443,7 @@ namespace components::catalog {
                   {"hasrules", logical_type::BOOLEAN},
                   {"hastriggers", logical_type::BOOLEAN},
                   {"rowsecurity", logical_type::BOOLEAN}},
-                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table, well_known_oid::pg_index_table},
                  &pg_tables_body},
                 {"pg_views",
                  {{"schemaname", logical_type::TEXT},
@@ -431,7 +460,7 @@ namespace components::catalog {
                   {"hasindexes", logical_type::BOOLEAN},
                   {"ispopulated", logical_type::BOOLEAN},
                   {"definition", logical_type::TEXT}},
-                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
+                 {well_known_oid::pg_class_table, well_known_oid::pg_namespace_table, well_known_oid::pg_index_table},
                  &pg_matviews_body},
                 {"pg_roles",
                  {{"rolname", logical_type::TEXT},
@@ -470,6 +499,30 @@ namespace components::catalog {
                   {"indtype", logical_type::TEXT}},
                  {well_known_oid::pg_index_table, well_known_oid::pg_attribute_table},
                  &pg_index_body},
+                {"pg_indexes",
+                 {{"schemaname", logical_type::TEXT},
+                  {"tablename", logical_type::TEXT},
+                  {"indexname", logical_type::TEXT},
+                  {"tablespace", logical_type::TEXT},
+                  {"indexdef", logical_type::TEXT}},
+                 {well_known_oid::pg_index_table, well_known_oid::pg_class_table, well_known_oid::pg_namespace_table},
+                 &pg_indexes_body},
+                {"pg_sequences",
+                 {{"schemaname", logical_type::TEXT},
+                  {"sequencename", logical_type::TEXT},
+                  {"sequenceowner", logical_type::TEXT},
+                  {"data_type", logical_type::TEXT},
+                  {"start_value", logical_type::BIGINT},
+                  {"min_value", logical_type::BIGINT},
+                  {"max_value", logical_type::BIGINT},
+                  {"increment_by", logical_type::BIGINT},
+                  {"cycle", logical_type::BOOLEAN},
+                  {"cache_size", logical_type::BIGINT},
+                  {"last_value", logical_type::BIGINT}},
+                 {well_known_oid::pg_sequence_table,
+                  well_known_oid::pg_class_table,
+                  well_known_oid::pg_namespace_table},
+                 &pg_sequences_body},
             };
             return views;
         }

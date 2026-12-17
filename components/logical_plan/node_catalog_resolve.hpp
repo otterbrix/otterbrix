@@ -87,8 +87,8 @@ namespace components::logical_plan {
         std::string name;
     };
 
-    // A constraint or index of a relation the session's place sees, as pg_get_constraintdef / pg_get_indexdef print
-    // it; an index's key column names too, which pg_get_indexdef prints one at a time.
+    // A constraint, index or view of a relation the session's place sees, as pg_get_constraintdef / pg_get_indexdef /
+    // pg_get_viewdef print it; an index's key column names too, which pg_get_indexdef prints one at a time.
     struct resolved_definition_t {
         components::catalog::oid_t oid{components::catalog::INVALID_OID};
         std::string text;
@@ -188,11 +188,17 @@ namespace components::logical_plan {
         std::vector<resolved_object_name_t> role_names;
         // With object_names, for regproc and regprocedure: every pg_proc row, one per argument list.
         std::vector<resolved_proc_name_t> proc_names;
-        // With object_names, for pg_get_constraintdef and pg_get_indexdef: every constraint and index of a relation the
-        // place sees.
+        // With object_names, for pg_get_constraintdef, pg_get_indexdef and pg_get_viewdef: every constraint, index and
+        // view (materialized too) of a relation the place sees.
         bool definitions_wanted{false};
         std::vector<resolved_definition_t> constraint_definitions;
         std::vector<resolved_definition_t> index_definitions;
+        std::vector<resolved_definition_t> view_definitions;
+        // What the stamped names were read for: a later pass (a view's body) that wants more reads them all again.
+        bool names_read{false};
+        bool object_names_read{false};
+        bool role_names_read{false};
+        bool definitions_read{false};
 
         bool operator==(const resolve_entry_t& other) const noexcept;
     };

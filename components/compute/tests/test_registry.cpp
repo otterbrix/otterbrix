@@ -281,7 +281,7 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 1);
-            } else if (name == "pg_get_constraintdef") {
+            } else if (name == "pg_get_constraintdef" || name == "pg_get_viewdef") {
                 // The oid and pretty, then the oids and texts the executor binds.
                 REQUIRE(fn->fn_arity().num_args == 4);
                 REQUIRE(fn->fn_arity().varargs == false);

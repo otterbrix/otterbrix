@@ -411,7 +411,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 237> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 238> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -648,7 +648,8 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"regprocedureout", 233},
         std::pair<std::string, function_uid>{"to_regprocedure", 234},
         std::pair<std::string, function_uid>{"pg_get_constraintdef", 235},
-        std::pair<std::string, function_uid>{"pg_get_indexdef", 236}};
+        std::pair<std::string, function_uid>{"pg_get_indexdef", 236},
+        std::pair<std::string, function_uid>{"pg_get_viewdef", 237}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -746,10 +747,11 @@ namespace components::compute {
     inline constexpr std::string_view to_regprocedure_name = "to_regprocedure";
     inline constexpr std::string_view pg_typeof_name = "pg_typeof";
 
-    // pg_get_constraintdef(oid, pretty) and pg_get_indexdef(oid, column, pretty): the executor binds the definitions
-    // of the constraints and indexes the place sees (the type_names resolve) as more arguments, and the function
-    // answers the oid's.
+    // pg_get_constraintdef(oid, pretty), pg_get_indexdef(oid, column, pretty) and pg_get_viewdef(oid, pretty): the
+    // executor binds the definitions of the constraints, indexes and views the place sees (the type_names resolve) as
+    // more arguments, and the function answers the oid's.
     inline constexpr std::string_view pg_get_constraintdef_name = "pg_get_constraintdef";
     inline constexpr std::string_view pg_get_indexdef_name = "pg_get_indexdef";
+    inline constexpr std::string_view pg_get_viewdef_name = "pg_get_viewdef";
 
 } // namespace components::compute

@@ -1312,9 +1312,10 @@ namespace {
         output.set_null(row, false);
     }
 
-    // pg_get_constraintdef(oid, pretty, oids, texts): NULL for an oid with no constraint, as PostgreSQL answers.
-    // `pretty` changes nothing: a CHECK prints the expression as it was written either way.
-    core::error_t vector_pg_get_constraintdef(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+    // pg_get_constraintdef(oid, pretty, oids, texts) and pg_get_viewdef(oid, pretty, oids, texts): NULL for an oid
+    // with no such object, as PostgreSQL answers. `pretty` changes nothing: a CHECK and a view's query print as
+    // written either way.
+    core::error_t vector_definition_of_oid(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         auto* state = static_cast<definitions_state_t*>(ctx.state());
         if (!state->loaded) {
             load_definitions(*state, inputs.data[2], inputs.data[3], nullptr, nullptr);
@@ -1387,7 +1388,7 @@ namespace {
 
 namespace components::compute {
 
-    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries pg_get_constraintdef (235) .. pg_get_indexdef (236);
+    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries pg_get_constraintdef (235) .. pg_get_viewdef (237);
     // this stage runs last, after register_reg_type_functions.
     void register_definition_functions(function_registry_t& r) {
         const complex_logical_type oid_list =
@@ -1403,7 +1404,7 @@ namespace components::compute {
             "writes it; NULL for an oid with no constraint",
             {parameter_type::exact(logical_type::OID), parameter_type::exact(logical_type::BOOLEAN)},
             {parameter_type::exact(oid_list), parameter_type::exact(text_list)},
-            vector_pg_get_constraintdef));
+            vector_definition_of_oid));
         r.add_builtin(make_definition_func(
             r.resource(),
             pg_get_indexdef_name,
@@ -1417,6 +1418,14 @@ namespace components::compute {
              parameter_type::exact(count_list),
              parameter_type::exact(text_list)},
             vector_pg_get_indexdef));
+        r.add_builtin(make_definition_func(
+            r.resource(),
+            pg_get_viewdef_name,
+            "pg_get_viewdef(view_oid, pretty) -> text: the query of the view or materialized view as it was written; "
+            "NULL for an oid with no view",
+            {parameter_type::exact(logical_type::OID), parameter_type::exact(logical_type::BOOLEAN)},
+            {parameter_type::exact(oid_list), parameter_type::exact(text_list)},
+            vector_definition_of_oid));
     }
 
 } // namespace components::compute

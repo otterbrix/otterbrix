@@ -250,10 +250,24 @@ namespace components::operators {
         if (ctx->disk_address != actor_zeta::address_t::empty_address()) {
             const components::execution_context_t exec_ctx{ctx->session, ctx->txn, {}};
             for (auto& entry : node_->entries()) {
-                // An earlier pass resolved it: pg_catalog's types are there whatever the place.
-                if (!entry.type_names.empty()) {
+                // An earlier pass read what is wanted; one that read less reads it all again.
+                if (entry.names_read && entry.object_names_read == entry.object_names &&
+                    entry.role_names_read == entry.role_names_wanted &&
+                    entry.definitions_read == entry.definitions_wanted) {
                     continue;
                 }
+                entry.type_names.clear();
+                entry.class_names.clear();
+                entry.namespace_names.clear();
+                entry.role_names.clear();
+                entry.proc_names.clear();
+                entry.constraint_definitions.clear();
+                entry.index_definitions.clear();
+                entry.view_definitions.clear();
+                entry.names_read = true;
+                entry.object_names_read = entry.object_names;
+                entry.role_names_read = entry.role_names_wanted;
+                entry.definitions_read = entry.definitions_wanted;
                 // The place: the database whose schemas are seen, and the one schema seen without a qualifier.
                 auto place = co_await lookup_schema(resource_, ctx, catalog::complete_name(ctx->place, {}, {}, {}));
                 if (place.has_error()) {
@@ -420,8 +434,8 @@ namespace components::operators {
                 if (!entry.definitions_wanted) {
                     continue;
                 }
-                // pg_get_constraintdef and pg_get_indexdef: the constraints and indexes of the relations the place
-                // sees, their columns named.
+                // pg_get_constraintdef, pg_get_indexdef and pg_get_viewdef: the constraints, indexes and views of the
+                // relations the place sees, their columns named.
                 relation_names_t relations;
                 for (const auto& relation : entry.class_names) {
                     relations.emplace(relation.oid, &relation);
@@ -460,6 +474,32 @@ namespace components::operators {
                 if (index_chunks.has_error()) {
                     set_error(index_chunks.error());
                     co_return;
+                }
+                auto [_r, rf] =
+                    actor_zeta::otterbrix::send(ctx->disk_address,
+                                                &services::disk::manager_disk_t::read_catalog_table,
+                                                exec_ctx,
+                                                catalog::well_known_oid::pg_rewrite_table,
+                                                std::vector<std::size_t>{catalog::pg_rewrite_col::ev_class,
+                                                                         catalog::pg_rewrite_col::ev_type,
+                                                                         catalog::pg_rewrite_col::ev_action});
+                auto rules = co_await std::move(rf);
+                if (rules.has_error()) {
+                    set_error(rules.error());
+                    co_return;
+                }
+                // A view's body is kept as written; a macro's rule is no view.
+                for (const auto& chunk : rules.value()) {
+                    for (uint64_t row = 0; row < chunk.size(); ++row) {
+                        const auto view = chunk.get_value<catalog::oid_t>(0, row);
+                        const char kind = code_of(chunk, 1, row);
+                        if (!relations.contains(view) ||
+                            (kind != catalog::relkind::view && kind != catalog::relkind::materialized_view)) {
+                            continue;
+                        }
+                        entry.view_definitions.push_back(
+                            components::logical_plan::resolved_definition_t{view, text_of(chunk, 2, row), {}});
+                    }
                 }
                 std::vector<constraint_row_t> constraint_rows;
                 std::vector<index_row_t> index_rows;

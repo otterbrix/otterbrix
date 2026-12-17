@@ -2441,6 +2441,10 @@ namespace services::collection::executor {
             return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_indexdef_name;
         }
 
+        bool is_viewdef_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_viewdef_name;
+        }
+
         // a call reaches functions as a relation name reaches relations. The schemas the calls name
         // (the place's, for a bare call of a name a user function has) are resolved with the statement.
         void register_call_schemas(std::pmr::memory_resource* resource,
@@ -2474,8 +2478,9 @@ namespace services::collection::executor {
                 if (reg_type_of_call(name) != components::types::logical_type::INVALID || is_pg_typeof_call(name)) {
                     resolves.ensure_type_names(resource, true);
                 }
-                // pg_get_constraintdef / pg_get_indexdef print the constraints and indexes the place sees.
-                if (is_constraintdef_call(name) || is_indexdef_call(name)) {
+                // pg_get_constraintdef / pg_get_indexdef / pg_get_viewdef print the constraints, indexes and views the
+                // place sees.
+                if (is_constraintdef_call(name) || is_indexdef_call(name) || is_viewdef_call(name)) {
                     resolves.ensure_definitions(resource);
                 }
             };
@@ -2729,9 +2734,10 @@ namespace services::collection::executor {
             return parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
         }
 
-        // pg_get_constraintdef(oid [, pretty]) and pg_get_indexdef(oid [, column, pretty]): the arguments left out are
-        // given (pretty false, column 0), then the definitions the place sees, the type_names resolve's, are bound as
-        // more arguments: their oids and texts, and for an index its key column count and the key columns' names.
+        // pg_get_constraintdef(oid [, pretty]), pg_get_viewdef(oid [, pretty]) and pg_get_indexdef(oid [, column,
+        // pretty]): the arguments left out are given (pretty false, column 0), then the definitions the place sees, the
+        // type_names resolve's, are bound as more arguments: their oids and texts, and for an index its key column
+        // count and the key columns' names.
         core::error_t bind_definition_calls(std::pmr::memory_resource* resource,
                                             components::logical_plan::node_t* root,
                                             const components::logical_plan::catalog_resolves_t& resolves,
@@ -2742,8 +2748,10 @@ namespace services::collection::executor {
             core::error_t refused = core::error_t::no_error();
             core::parameter_id_t constraint_lists[2]{};
             core::parameter_id_t index_lists[4]{};
+            core::parameter_id_t view_lists[2]{};
             bool constraints_bound = false;
             bool indexes_bound = false;
+            bool views_bound = false;
             const auto bind_definitions = [&](const std::vector<components::logical_plan::resolved_definition_t>& found,
                                               core::parameter_id_t* ids,
                                               bool with_columns) {
@@ -2792,7 +2800,8 @@ namespace services::collection::executor {
                     const auto& name = call.full_name();
                     const bool constraint = is_constraintdef_call(name);
                     const bool index = is_indexdef_call(name);
-                    if (!constraint && !index) {
+                    const bool view = is_viewdef_call(name);
+                    if (!constraint && !index && !view) {
                         return;
                     }
                     if (seen == nullptr || !seen->definitions_wanted) {
@@ -2811,20 +2820,23 @@ namespace services::collection::executor {
                                                             false),
                             components::vector::parameter_kind::literal));
                     };
-                    if (constraint) {
+                    if (constraint || view) {
                         if (call.args().size() == 1) {
                             pretty();
                         } else if (call.args().size() != 2) {
                             refuse("function " + name.to_string() + " takes one or two arguments");
                             return;
                         }
-                        if (!constraints_bound) {
-                            bind_definitions(seen->constraint_definitions, constraint_lists, false);
-                            constraints_bound = true;
+                        bool& bound = constraint ? constraints_bound : views_bound;
+                        core::parameter_id_t* lists = constraint ? constraint_lists : view_lists;
+                        if (!bound) {
+                            bind_definitions(constraint ? seen->constraint_definitions : seen->view_definitions,
+                                             lists,
+                                             false);
+                            bound = true;
                         }
-                        for (const auto id : constraint_lists) {
-                            call.args().emplace_back(id);
-                        }
+                        call.args().emplace_back(lists[0]);
+                        call.args().emplace_back(lists[1]);
                         return;
                     }
                     if (call.args().size() == 1) {

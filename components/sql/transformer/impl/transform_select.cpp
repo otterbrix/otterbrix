@@ -104,6 +104,83 @@ namespace components::sql::transform {
         }
     } // namespace
 
+    core::error_t
+    transformer::record_aggregate_order(const FuncCall& call,
+                                        const std::function<core::result_wrapper_t<param_storage>(Node*)>& transform) {
+        if (call.agg_order == nullptr || call.agg_order->lst.empty()) {
+            return core::error_t::no_error();
+        }
+        if (call.agg_distinct) {
+            return core::error_t(
+                core::error_code_t::unimplemented_yet,
+                std::pmr::string{"DISTINCT with ORDER BY inside an aggregate is not supported yet", resource_});
+        }
+        std::vector<expression_ptr> sort_keys;
+        sort_keys.reserve(call.agg_order->lst.size());
+        for (const auto& item : call.agg_order->lst) {
+            auto* sortby = pg_ptr_cast<SortBy>(item.data);
+            if (sortby->sortby_dir == SORTBY_USING) {
+                return core::error_t(
+                    core::error_code_t::unimplemented_yet,
+                    std::pmr::string{"ORDER BY ... USING inside an aggregate is not supported yet", resource_});
+            }
+            VALUE_OR_RETURN(auto key, transform(pg_ptr_cast<Node>(sortby->node)));
+            if (!std::holds_alternative<expressions::key_t>(key)) {
+                key = param_storage{as_expression(std::move(key))};
+            }
+            sort_keys.emplace_back(
+                make_sort_expression(resource_,
+                                     key,
+                                     sortby->sortby_dir == SORTBY_DESC ? sort_order::desc : sort_order::asc,
+                                     map_sortby_nulls(sortby->sortby_nulls)));
+        }
+        if (aggregate_input_order_.empty()) {
+            aggregate_input_order_ = std::move(sort_keys);
+            return core::error_t::no_error();
+        }
+        const bool same_order =
+            std::equal(aggregate_input_order_.begin(),
+                       aggregate_input_order_.end(),
+                       sort_keys.begin(),
+                       sort_keys.end(),
+                       [](const expression_ptr& left, const expression_ptr& right) { return *left == *right; });
+        if (!same_order) {
+            return core::error_t(
+                core::error_code_t::unimplemented_yet,
+                std::pmr::string{"aggregates with different ORDER BY in one SELECT are not supported yet", resource_});
+        }
+        return core::error_t::no_error();
+    }
+
+    transformer::aggregate_order_scope_t::aggregate_order_scope_t(transformer* owner)
+        : owner_(owner)
+        , saved_(std::move(owner->aggregate_input_order_)) {
+        owner_->aggregate_input_order_.clear();
+    }
+
+    transformer::aggregate_order_scope_t::~aggregate_order_scope_t() {
+        owner_->aggregate_input_order_ = std::move(saved_);
+    }
+
+    void transformer::sort_aggregate_input(logical_plan::node_aggregate_t& agg) {
+        if (aggregate_input_order_.empty()) {
+            return;
+        }
+        auto& children = agg.children();
+        const auto source_end = std::find_if(children.begin(), children.end(), [](const logical_plan::node_ptr& child) {
+            return child->type() == logical_plan::node_type::group_t;
+        });
+        auto input = logical_plan::make_node_aggregate(resource_, agg.target());
+        input->set_result_alias(agg.result_alias());
+        for (auto child = children.begin(); child != source_end; ++child) {
+            input->append_child(std::move(*child));
+        }
+        children.erase(children.begin(), source_end);
+        input->append_child(logical_plan::make_node_sort(resource_, aggregate_input_order_));
+        agg.clear_source_identity();
+        children.insert(children.begin(), std::move(input));
+    }
+
     core::result_wrapper_t<logical_plan::node_aggregate_ptr>
     transformer::build_recursive_cte_ref(const std::string& cte_name,
                                          const std::string& effective_alias,
@@ -709,6 +786,7 @@ namespace components::sql::transform {
                     resource_});
         }
         with_scope_t with_scope{this};
+        aggregate_order_scope_t aggregate_order_scope{this};
         RETURN_IF_ERROR(register_with_ctes(node.withClause, &with_scope));
         RETURN_IF_ERROR(pull_up_sublinks(node));
         logical_plan::node_aggregate_ptr agg = nullptr;
@@ -918,6 +996,10 @@ namespace components::sql::transform {
                         }
 
                         VALUE_OR_RETURN(args, apply_aggregate_filter(func->agg_filter, std::move(args), names, plan));
+                        RETURN_IF_ERROR(
+                            record_aggregate_order(*func, [&](Node* key) -> core::result_wrapper_t<param_storage> {
+                                return transform_expression(key, expression_context_t{names, plan});
+                            }));
 
                         std::string expr_name;
                         if (res->name) {
@@ -1364,11 +1446,11 @@ namespace components::sql::transform {
                 }
             }
             if ((node.groupClause && !node.groupClause->lst.empty()) || node.havingClause ||
-                (node.distinctClause && !node.distinctClause->lst.empty())) {
-                return core::error_t(
-                    core::error_code_t::unimplemented_yet,
-                    std::pmr::string{"window functions with GROUP BY, HAVING or DISTINCT are not supported yet",
-                                     resource_});
+                (node.distinctClause && !node.distinctClause->lst.empty()) || !aggregate_input_order_.empty()) {
+                return core::error_t(core::error_code_t::unimplemented_yet,
+                                     std::pmr::string{"window functions with GROUP BY, HAVING, DISTINCT or an "
+                                                      "aggregate ORDER BY are not supported yet",
+                                                      resource_});
             }
             auto outer = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
             window_node->append_child(agg);
@@ -1647,6 +1729,7 @@ namespace components::sql::transform {
                 output_ordinal++;
             }
         }
+        sort_aggregate_input(*agg);
         // TODO: do we even need it anymore?
         if (has_non_star || hidden_group_count > 0) {
             agg->append_child(select_node);

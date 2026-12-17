@@ -78,6 +78,9 @@ namespace components::expressions {
         //   jsonb_delete — '-'  / '#-' : all columns EXCEPT those under the prefix
         jsonb_expand,
         jsonb_delete,
+        // An aggregate's FILTER (WHERE p): the last argument of the call, its one param the predicate. The
+        // aggregate folds only the rows where p is true; the function never sees it as an argument.
+        aggregate_filter,
 
         // used only by old python integration, but are not processed, because all of them are functions
         round,

@@ -17,7 +17,7 @@ namespace components::catalog {
 
         struct view_column_t {
             const char* name;
-            logical_type type;
+            types::complex_logical_type type;
         };
 
         // What the views of a database show, as PostgreSQL 18's information_schema shows its database's: `catalog`,
@@ -262,6 +262,32 @@ namespace components::catalog {
                    "a.rolbypassrls, a.oid FROM pg_catalog.pg_authid a";
         }
 
+        // A derived table (id, keys): per `table` row, the attnums of its attoid list `list`, in the list's order; the
+        // attoids are columns of the relation in `relation`. A row with an empty list has no row here.
+        std::string attnums_of(const char* table, const char* id, const char* list, const char* relation) {
+            const std::string attoids = "string_to_array(s." + std::string{list} + ", ',')";
+            return "(SELECT s." + std::string{id} + " AS id, array_agg(a.attnum ORDER BY array_position(" + attoids +
+                   ", CAST(a.attoid AS text))) AS keys FROM pg_catalog." + table +
+                   " s JOIN pg_catalog.pg_attribute a ON a.attrelid = s." + relation +
+                   " AND CAST(a.attoid AS text) = ANY(" + attoids + ") GROUP BY s." + id + ")";
+        }
+
+        // PostgreSQL's conkey/confkey: the attnums of the key columns, int4[] (PostgreSQL int2[]).
+        std::string pg_constraint_body(const shown_t&) {
+            return "SELECT c.oid, c.conname, c.conrelid, c.contype, c.confrelid, k.keys AS conkey, f.keys AS confkey, "
+                   "c.confmatchtype, c.confdeltype, c.confupdtype, c.conexpr FROM pg_catalog.pg_constraint_store c "
+                   "LEFT JOIN " +
+                   attnums_of("pg_constraint_store", "oid", "conkey", "conrelid") + " k ON k.id = c.oid LEFT JOIN " +
+                   attnums_of("pg_constraint_store", "oid", "confkey", "confrelid") + " f ON f.id = c.oid";
+        }
+
+        // PostgreSQL's indkey: the attnums of the key columns, int4[] (PostgreSQL int2vector).
+        std::string pg_index_body(const shown_t&) {
+            return "SELECT i.indexrelid, i.indrelid, k.keys AS indkey, i.indisvalid, i.indtype FROM "
+                   "pg_catalog.pg_index_store i LEFT JOIN " +
+                   attnums_of("pg_index_store", "indexrelid", "indkey", "indrelid") + " k ON k.id = i.indexrelid";
+        }
+
         const std::vector<system_view_t>& pg_catalog_system_views() {
             static const std::vector<system_view_t> views{
                 {"pg_tables",
@@ -307,6 +333,28 @@ namespace components::catalog {
                   {"oid", logical_type::OID}},
                  {well_known_oid::pg_authid_table},
                  &pg_roles_body},
+                {"pg_constraint",
+                 {{"oid", logical_type::OID},
+                  {"conname", logical_type::TEXT},
+                  {"conrelid", logical_type::OID},
+                  {"contype", logical_type::TEXT},
+                  {"confrelid", logical_type::OID},
+                  {"conkey", types::complex_logical_type::create_list(logical_type::INTEGER)},
+                  {"confkey", types::complex_logical_type::create_list(logical_type::INTEGER)},
+                  {"confmatchtype", logical_type::TEXT},
+                  {"confdeltype", logical_type::TEXT},
+                  {"confupdtype", logical_type::TEXT},
+                  {"conexpr", logical_type::TEXT}},
+                 {well_known_oid::pg_constraint_table, well_known_oid::pg_attribute_table},
+                 &pg_constraint_body},
+                {"pg_index",
+                 {{"indexrelid", logical_type::OID},
+                  {"indrelid", logical_type::OID},
+                  {"indkey", types::complex_logical_type::create_list(logical_type::INTEGER)},
+                  {"indisvalid", logical_type::BOOLEAN},
+                  {"indtype", logical_type::TEXT}},
+                 {well_known_oid::pg_index_table, well_known_oid::pg_attribute_table},
+                 &pg_index_body},
             };
             return views;
         }
@@ -402,7 +450,7 @@ namespace components::catalog {
             std::vector<table::column_definition_t> columns;
             columns.reserve(view.columns.size());
             for (const auto& column : view.columns) {
-                columns.emplace_back(column.name, types::complex_logical_type{column.type});
+                columns.emplace_back(column.name, column.type);
             }
             // Its names are pg_catalog's, which is pinned: bound, but no pg_depend edge, as PostgreSQL records none.
             std::vector<view_binding_t> bindings;
@@ -483,7 +531,7 @@ namespace components::catalog {
             std::vector<table::column_definition_t> columns;
             columns.reserve(view.columns.size());
             for (const auto& column : view.columns) {
-                columns.emplace_back(column.name, types::complex_logical_type{column.type});
+                columns.emplace_back(column.name, column.type);
             }
             std::vector<view_binding_t> bindings;
             for (const auto read : view.reads) {

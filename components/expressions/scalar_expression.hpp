@@ -38,6 +38,11 @@ namespace components::expressions {
     scalar_expression_ptr
     make_scalar_expression(std::pmr::memory_resource* resource, scalar_type type, const key_t& name, const key_t& key);
 
+    // The FILTER of an aggregate call's arguments (its trailing aggregate_filter), or nullptr when it has none.
+    const scalar_expression_t* aggregate_filter_of(const std::pmr::vector<param_storage>& args);
+    // The arguments the function itself takes: all but the FILTER.
+    size_t function_argument_count(const std::pmr::vector<param_storage>& args);
+
     scalar_type get_scalar_type(const std::string& key);
     bool is_scalar_type(const std::string& key);
 

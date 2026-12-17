@@ -190,6 +190,32 @@ TEST_CASE("integration::cpp::array_functions::columns") {
           std::vector<std::string>{"1", "2,2", "3,3,3"});
 }
 
+// An argument computed per row (a cast of a column, a CASE) wherever a call stands, not only in the select list.
+TEST_CASE("integration::cpp::array_functions::computed_arguments") {
+    auto instance = test_make_otterbrix(fresh_config("computed_arguments"));
+    connection_t session(instance);
+
+    require_ok(session, "CREATE SCHEMA db;");
+    require_ok(session, "CREATE TABLE db.t (id BIGINT, names TEXT);");
+    require_ok(session, "INSERT INTO db.t (id, names) VALUES (1, '3,1,2'), (2, '2'), (3, '5,4');");
+    require_ok(session, "CREATE TABLE db.u (n INT);");
+    require_ok(session, "INSERT INTO db.u (n) VALUES (1), (2), (3), (4);");
+
+    CHECK(texts_of(session,
+                   "SELECT CAST(id AS TEXT) FROM db.t WHERE array_position(string_to_array(names, ','), CAST(id AS "
+                   "TEXT)) IS NOT NULL ORDER BY id;") == std::vector<std::string>{"1", "2"});
+    CHECK(texts_of(session,
+                   "SELECT CAST(n AS TEXT) FROM db.u ORDER BY array_position(ARRAY['4', '2', '3', '1'], CAST(n AS "
+                   "TEXT));") == std::vector<std::string>{"4", "2", "3", "1"});
+    CHECK(texts_of(session,
+                   "SELECT CAST(t.id AS TEXT) || ':' || CAST(u.n AS TEXT) FROM db.t t JOIN db.u u ON "
+                   "array_position(string_to_array(t.names, ','), CAST(u.n AS TEXT)) IS NOT NULL ORDER BY t.id, "
+                   "u.n;") == std::vector<std::string>{"1:1", "1:2", "1:3", "2:2", "3:4"});
+    CHECK(texts_of(session,
+                   "SELECT CAST(n AS TEXT) FROM db.u WHERE coalesce(CASE WHEN n > 2 THEN n END, 0) = 0 ORDER BY "
+                   "n;") == std::vector<std::string>{"1", "2"});
+}
+
 // ARRAY[...] with elements computed per row.
 TEST_CASE("integration::cpp::array_functions::constructor") {
     auto instance = test_make_otterbrix(fresh_config("constructor"));

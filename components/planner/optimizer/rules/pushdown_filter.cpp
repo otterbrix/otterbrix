@@ -11,6 +11,7 @@
 #include <components/expressions/cast_expression.hpp>
 #include <components/expressions/clone_expression.hpp>
 #include <components/expressions/compare_expression.hpp>
+#include <components/expressions/expression_keys.hpp>
 #include <components/expressions/function_expression.hpp>
 #include <components/expressions/scalar_expression.hpp>
 #include <components/expressions/sort_expression.hpp>
@@ -61,70 +62,6 @@ namespace components::planner::optimizer {
         }
 
         // Single traversal ridden by every collector below, so their key sets stay identical by construction.
-        template<typename Fn>
-        void for_each_referenced_key(const expression_ptr& expr, Fn&& fn);
-
-        template<typename Fn>
-        void for_each_key_in_param(param_storage& param, Fn&& fn) {
-            if (is_key(param)) {
-                fn(as_key(param));
-            } else if (is_expr(param)) {
-                for_each_referenced_key(as_expr(param), fn);
-            }
-        }
-
-        template<typename Fn>
-        void for_each_referenced_key(const expression_ptr& expr, Fn&& fn) {
-            if (!expr) {
-                return;
-            }
-            switch (expr->group()) {
-                case expression_group::compare: {
-                    auto* cmp = static_cast<compare_expression_t*>(expr.get());
-                    if (is_union_compare_condition(cmp->type())) {
-                        for (auto& child : cmp->children()) {
-                            for_each_referenced_key(child, fn);
-                        }
-                    } else {
-                        for_each_key_in_param(cmp->left(), fn);
-                        for_each_key_in_param(cmp->right(), fn);
-                    }
-                    break;
-                }
-                case expression_group::scalar: {
-                    auto* sc = static_cast<scalar_expression_t*>(expr.get());
-                    for (auto& param : sc->params()) {
-                        for_each_key_in_param(param, fn);
-                    }
-                    break;
-                }
-                case expression_group::aggregate: {
-                    auto* agg = static_cast<aggregate_expression_t*>(expr.get());
-                    for (auto& param : agg->params()) {
-                        for_each_key_in_param(param, fn);
-                    }
-                    break;
-                }
-                case expression_group::sort: {
-                    for_each_key_in_param(static_cast<sort_expression_t*>(expr.get())->operand(), fn);
-                    break;
-                }
-                case expression_group::function: {
-                    auto* func = static_cast<function_expression_t*>(expr.get());
-                    for (auto& arg : func->args()) {
-                        for_each_key_in_param(arg, fn);
-                    }
-                    break;
-                }
-                case expression_group::cast: {
-                    for_each_key_in_param(static_cast<cast_expression_t*>(expr.get())->child(), fn);
-                    break;
-                }
-                default:
-                    break;
-            }
-        }
-
         std::set<std::string> collect_referenced_columns(const expression_ptr& expr) {
             std::set<std::string> result;
             for_each_referenced_key(expr, [&](const key_t& k) { result.insert(k.as_string()); });
@@ -725,6 +662,17 @@ namespace components::planner::optimizer {
 
             if (source->type() == node_type::aggregate_t && !group_child && !sort_child) {
                 auto* source_agg = static_cast<node_aggregate_t*>(source.get());
+                // The whole WHERE now runs in the derived table: the outer node keeps the rest of its pipeline (select
+                // list, DISTINCT, LIMIT), and only with nothing else left is it the derived table itself.
+                const auto pushed_into_source = [&]() -> node_ptr {
+                    auto& children = agg->children();
+                    children.erase(std::find(children.begin(), children.end(), match_child));
+                    if (children.size() == 1) {
+                        return pushdown_filter_impl(resource, source);
+                    }
+                    children[0] = pushdown_filter_impl(resource, source);
+                    return node;
+                };
                 bool source_has_sort = false;
                 bool source_has_group = false;
                 bool source_has_match = false;
@@ -742,7 +690,7 @@ namespace components::planner::optimizer {
 
                 if (source_has_sort && !source_has_group && !source_has_match) {
                     source_agg->append_child(match_child);
-                    return pushdown_filter_impl(resource, source);
+                    return pushed_into_source();
                 }
 
                 if (source_has_select && !source_has_sort && !source_has_group && !source_has_match) {
@@ -765,7 +713,7 @@ namespace components::planner::optimizer {
                             bool cost_ok = !width_full || !width_proj || *width_full <= *width_proj;
                             if (cost_ok) {
                                 source_agg->append_child(match_child);
-                                return pushdown_filter_impl(resource, source);
+                                return pushed_into_source();
                             }
                         }
                     }
@@ -800,7 +748,7 @@ namespace components::planner::optimizer {
                                                     filter_cols.end());
                         if (subset) {
                             source_agg->append_child(match_child);
-                            return pushdown_filter_impl(resource, source);
+                            return pushed_into_source();
                         }
                     }
                 }
@@ -840,7 +788,7 @@ namespace components::planner::optimizer {
                                 make_node_match(resource, m_name, rebuild_conjunction(resource, pushable)));
                             auto residual_expr = rebuild_conjunction(resource, residual);
                             if (!residual_expr) {
-                                return pushdown_filter_impl(resource, source);
+                                return pushed_into_source();
                             }
                             match_child->expressions()[0] = residual_expr;
                             node->children()[0] = pushdown_filter_impl(resource, source);

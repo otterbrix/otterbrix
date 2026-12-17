@@ -13,6 +13,7 @@
 #include <components/expressions/aggregate_expression.hpp>
 #include <components/expressions/cast_expression.hpp>
 #include <components/expressions/compare_expression.hpp>
+#include <components/expressions/expression_keys.hpp>
 #include <components/expressions/function_expression.hpp>
 #include <components/expressions/scalar_expression.hpp>
 #include <components/logical_plan/node_aggregate.hpp>
@@ -54,6 +55,7 @@
 #include <optional>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace services::dispatcher { namespace {
@@ -807,6 +809,144 @@ namespace services::catalog_resolve {
 
 namespace services::dispatcher { namespace {
 
+    // PostgreSQL's identifier limit (NAMEDATALEN - 1).
+    constexpr std::size_t max_identifier_bytes = 63;
+
+    // `text` cut to at most `bytes` bytes without splitting a UTF-8 character (PostgreSQL's pg_mbcliplen).
+    std::string_view clip_utf8(std::string_view text, std::size_t bytes) {
+        if (text.size() <= bytes) {
+            return text;
+        }
+        while (bytes > 0 && (static_cast<unsigned char>(text[bytes]) & 0xC0U) == 0x80U) {
+            --bytes;
+        }
+        return text.substr(0, bytes);
+    }
+
+    // PostgreSQL's makeObjectName: name1[_name2]_label within the identifier limit, the longer of name1 and
+    // name2 shortened first. An empty name2 is left out.
+    std::string object_name(std::string_view name1, std::string_view name2, std::string_view label) {
+        const std::size_t overhead = label.size() + 1 + (name2.empty() ? 0 : 1);
+        const std::size_t available = max_identifier_bytes > overhead ? max_identifier_bytes - overhead : 0;
+        std::size_t name1_bytes = name1.size();
+        std::size_t name2_bytes = name2.size();
+        while (name1_bytes + name2_bytes > available) {
+            if (name1_bytes > name2_bytes) {
+                --name1_bytes;
+            } else {
+                --name2_bytes;
+            }
+        }
+        std::string name{clip_utf8(name1, name1_bytes)};
+        if (!name2.empty()) {
+            name += '_';
+            name += clip_utf8(name2, name2_bytes);
+        }
+        name += '_';
+        name += label;
+        return name;
+    }
+
+    // PostgreSQL's ChooseIndexNameAddition: the column names joined by '_', within the identifier limit.
+    std::string column_addition(const std::vector<std::string>& columns) {
+        std::string addition;
+        for (const auto& column : columns) {
+            if (!addition.empty()) {
+                addition += '_';
+            }
+            addition += column;
+            if (addition.size() >= max_identifier_bytes) {
+                return std::string{clip_utf8(addition, max_identifier_bytes)};
+            }
+        }
+        return addition;
+    }
+
+    // PostgreSQL's ChooseConstraintName: the label, then label1, label2, ... until the name is not taken.
+    std::string choose_constraint_name(std::string_view table,
+                                       std::string_view columns,
+                                       std::string_view label,
+                                       const std::vector<std::string>& taken) {
+        std::string suffixed{label};
+        for (uint64_t pass = 1;; ++pass) {
+            auto name = object_name(table, columns, suffixed);
+            if (std::find(taken.begin(), taken.end(), name) == taken.end()) {
+                return name;
+            }
+            suffixed = std::string{label} + std::to_string(pass);
+        }
+    }
+
+    // The name PostgreSQL gives a constraint declared without one, none of `taken`. A CHECK carries its column
+    // when it reads exactly one.
+    std::string default_constraint_name(const components::logical_plan::node_create_constraint_t& node,
+                                        const std::vector<std::string>& taken) {
+        using components::logical_plan::constraint_kind;
+        std::string columns;
+        std::string_view label;
+        switch (node.kind()) {
+            case constraint_kind::primary_key:
+                label = "pkey";
+                break;
+            case constraint_kind::unique:
+                columns = column_addition(node.local_col_names());
+                label = "key";
+                break;
+            case constraint_kind::foreign_key:
+                columns = column_addition(node.local_col_names());
+                label = "fkey";
+                break;
+            case constraint_kind::not_null:
+                columns = column_addition(node.local_col_names());
+                label = "not_null";
+                break;
+            case constraint_kind::check: {
+                bool single = true;
+                components::expressions::for_each_referenced_key(node.check_expression(),
+                                                                 [&](const components::expressions::key_t& key) {
+                                                                     const auto name = key.as_string();
+                                                                     if (columns.empty()) {
+                                                                         columns = name;
+                                                                     } else if (name != columns) {
+                                                                         single = false;
+                                                                     }
+                                                                 });
+                if (!single) {
+                    columns.clear();
+                }
+                label = "check";
+                break;
+            }
+        }
+        return choose_constraint_name(node.target().collection.t, columns, label, taken);
+    }
+
+    // Names every constraint child of a CREATE TABLE declared without a name, apart from the named ones and from
+    // each other, in declaration order.
+    void name_inline_constraints(const components::logical_plan::node_t& table) {
+        using components::logical_plan::node_create_constraint_t;
+        using components::logical_plan::node_type;
+        std::vector<std::string> taken;
+        for (const auto& child : table.children()) {
+            if (child && child->type() == node_type::create_constraint_t) {
+                const auto& name = static_cast<const node_create_constraint_t*>(child.get())->name().t;
+                if (!name.empty()) {
+                    taken.push_back(name);
+                }
+            }
+        }
+        for (const auto& child : table.children()) {
+            if (!child || child->type() != node_type::create_constraint_t) {
+                continue;
+            }
+            auto* constraint = static_cast<node_create_constraint_t*>(child.get());
+            if (constraint->name().t.empty()) {
+                taken.push_back(default_constraint_name(*constraint, taken));
+                constraint->set_name(core::constraint_name_t{taken.back()});
+            }
+        }
+    }
+
     struct constraint_column_view_t {
         std::string_view name;
         components::catalog::oid_t attoid{components::catalog::INVALID_OID};
@@ -1059,6 +1199,7 @@ namespace services::dispatcher { namespace {
                                          "enforcement requires stable column attoids.",
                                          resource});
                 }
+                name_inline_constraints(*root);
                 constraint_table_view_t local;
                 local.name = node->target().collection.t;
                 local.attoids_minted = false;
@@ -1159,6 +1300,17 @@ namespace services::dispatcher { namespace {
                 constraint_table_view_t local;
                 if (tbl) {
                     local = table_view_of(*tbl);
+                }
+                if (node->name().t.empty() && tbl && resolves) {
+                    // The transformer asked for the table's constraint names when it saw no name.
+                    std::vector<std::string> taken;
+                    if (const auto* held = resolves->constraint_names_for(tbl->table_oid); held != nullptr) {
+                        taken.reserve(held->constraint_oids.size());
+                        for (const auto& constraint : held->constraint_oids) {
+                            taken.push_back(constraint.first);
+                        }
+                    }
+                    node->set_name(core::constraint_name_t{default_constraint_name(*node, taken)});
                 }
                 constraint_table_view_t referenced;
                 const constraint_table_view_t* referenced_ptr = nullptr;

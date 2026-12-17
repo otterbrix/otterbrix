@@ -28,6 +28,8 @@ namespace components::logical_plan {
                                  qualified_name_t ref = {});
 
         const core::constraint_name_t& name() const noexcept { return name_; }
+        // Enrich names a constraint declared without a name; only it calls this.
+        void set_name(core::constraint_name_t name) { name_ = std::move(name); }
         constraint_kind kind() const noexcept { return kind_; }
         // The FK's referenced table, as written: enrich binds ref_table_oid() by it, a lookup of its own beside the
         // constrained table's.

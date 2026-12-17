@@ -126,7 +126,7 @@ namespace components::sql::transform {
                 break;
             case T_CreateStmt:
                 // Wrap is inside transform_create_table (mirrors DML pattern).
-                log_node = transform_create_table(pg_cast<CreateStmt>(node));
+                log_node = transform_create_table(pg_cast<CreateStmt>(node), plan);
                 break;
             case T_DropStmt:
                 log_node = transform_drop(pg_cast<DropStmt>(node));

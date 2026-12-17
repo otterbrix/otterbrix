@@ -262,5 +262,7 @@ namespace components::logical_plan {
         // table has none of that name: DROP CONSTRAINT's lookup.
         [[nodiscard]] components::catalog::oid_t constraint_oid(components::catalog::oid_t table_oid,
                                                                 std::string_view name) const noexcept;
+        // The outgoing entry, full or names_only, holding every constraint name of `table_oid`, or nullptr.
+        [[nodiscard]] const resolve_entry_t* constraint_names_for(components::catalog::oid_t table_oid) const noexcept;
     };
 } // namespace components::logical_plan

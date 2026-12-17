@@ -210,6 +210,91 @@ TEST_CASE("integration::cpp::aggregate_functions::collecting") {
     }
 }
 
+TEST_CASE("integration::cpp::aggregate_functions::ordered") {
+    auto instance = test_make_otterbrix(fresh_config("ordered"));
+    connection_t session(instance);
+    seed(session);
+
+    SECTION("directions and NULL placement") {
+        auto ascending = run(session,
+                             "SELECT array_agg(s ORDER BY n), string_agg(s, ',' ORDER BY n) FILTER (WHERE id < 3), "
+                             "upper(string_agg(s, '-' ORDER BY n)) FROM d.t;");
+        REQUIRE(ascending->size() == 1);
+        CHECK(list_cell(ascending, 0, 0) == list_t{"z", "y", "x", "<null>"});
+        CHECK(cell<std::string_view>(ascending, 1, 0) == "y,x");
+        CHECK(cell<std::string_view>(ascending, 2, 0) == "Z-Y-X");
+        CHECK(list_cell(run(session, "SELECT array_agg(s ORDER BY n DESC) FROM d.t;"), 0, 0) ==
+              list_t{"<null>", "x", "y", "z"});
+        CHECK(list_cell(run(session, "SELECT array_agg(s ORDER BY n NULLS FIRST) FROM d.t;"), 0, 0) ==
+              list_t{"<null>", "z", "y", "x"});
+        CHECK(list_cell(run(session, "SELECT array_agg(s ORDER BY g DESC, n DESC) FROM d.t;"), 0, 0) ==
+              list_t{"<null>", "z", "x", "y"});
+    }
+    SECTION("over an alias, a WHERE and a join") {
+        auto filtered = run(session, "SELECT string_agg(x.s, ',' ORDER BY x.n) FROM d.t AS x WHERE x.id > 1;");
+        CHECK(cell<std::string_view>(filtered, 0, 0) == "z,y");
+        run(session, "CREATE TABLE d.u (id BIGINT, w INTEGER);");
+        run(session, "INSERT INTO d.u (id, w) VALUES (1, 3), (2, 1), (3, 2);");
+        auto joined = run(session, "SELECT string_agg(t.s, ',' ORDER BY u.w) FROM d.t JOIN d.u ON t.id = u.id;");
+        CHECK(cell<std::string_view>(joined, 0, 0) == "y,z,x");
+    }
+    SECTION("two orders in one SELECT") {
+        CHECK(session.execute("SELECT array_agg(s ORDER BY n), array_agg(s ORDER BY n DESC) FROM d.t;")->is_error());
+    }
+    SECTION("grouped, and in HAVING") {
+        auto grouped = run(session, "SELECT g, string_agg(s, ',' ORDER BY n) FROM d.t GROUP BY g ORDER BY g;");
+        REQUIRE(grouped->size() == 3);
+        CHECK(cell<std::string_view>(grouped, 1, 0) == "y,x");
+        CHECK(cell<std::string_view>(grouped, 1, 1) == "z");
+        auto having = run(session, "SELECT g FROM d.t GROUP BY g HAVING string_agg(s, ',' ORDER BY n) = 'y,x';");
+        REQUIRE(having->size() == 1);
+        CHECK(cell<std::string_view>(having, 0, 0) == "a");
+    }
+    SECTION("more rows than a chunk holds") {
+        run(session, "CREATE TABLE d.wide (k BIGINT, o BIGINT, v TEXT);");
+        constexpr uint64_t rows = 2500;
+        constexpr uint64_t keys = 7;
+        // o is a permutation of 0..rows-1 unrelated to insertion order: 7919 and 2500 share no factor.
+        struct ordered_value_t {
+            uint64_t order;
+            std::string value;
+        };
+        std::vector<std::vector<ordered_value_t>> by_key(keys);
+        std::vector<ordered_value_t> all;
+        std::string insert = "INSERT INTO d.wide (k, o, v) VALUES ";
+        for (uint64_t row = 0; row < rows; ++row) {
+            const uint64_t order = (row * 7919) % rows;
+            const auto value = "v" + std::to_string(row);
+            insert += (row > 0 ? ", (" : "(") + std::to_string(row % keys) + ", " + std::to_string(order) + ", '" +
+                      value + "')";
+            by_key[row % keys].push_back({order, value});
+            all.push_back({order, value});
+        }
+        run(session, insert + ";");
+        const auto joined = [](std::vector<ordered_value_t> entries, bool descending) {
+            std::sort(entries.begin(), entries.end(), [](const ordered_value_t& left, const ordered_value_t& right) {
+                return left.order < right.order;
+            });
+            if (descending) {
+                std::reverse(entries.begin(), entries.end());
+            }
+            std::string text;
+            for (const auto& entry : entries) {
+                text += (text.empty() ? "" : ",") + entry.value;
+            }
+            return text;
+        };
+        auto grouped = run(session, "SELECT k, string_agg(v, ',' ORDER BY o DESC) FROM d.wide GROUP BY k ORDER BY k;");
+        REQUIRE(grouped->size() == keys);
+        for (uint64_t key = 0; key < keys; ++key) {
+            INFO("key " << key);
+            CHECK(cell<std::string_view>(grouped, 1, key) == joined(by_key[key], true));
+        }
+        auto whole = run(session, "SELECT string_agg(v, ',' ORDER BY o) FROM d.wide;");
+        CHECK(cell<std::string_view>(whole, 0, 0) == joined(all, false));
+    }
+}
+
 TEST_CASE("integration::cpp::aggregate_functions::statistics") {
     auto instance = test_make_otterbrix(fresh_config("statistics"));
     connection_t session(instance);

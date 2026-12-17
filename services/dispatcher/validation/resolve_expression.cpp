@@ -763,6 +763,8 @@ namespace services::dispatcher::validation {
                         return;
                     }
                 }
+                // The FILTER is the node's, not the function's.
+                argument_types.resize(function_argument_count(aggregate->params()));
                 last_cardinality_ = cardinality_t::group;
                 // Resolved unconditionally: a stamped result_type does NOT mean the marker is
                 // finished. make_aggregate_over stamps the result type alone, so short-circuiting
@@ -821,6 +823,8 @@ namespace services::dispatcher::validation {
                     }
                     argument_types.front() = boolean_type;
                 }
+                // The FILTER is the aggregate node's, not the function's.
+                argument_types.resize(function_argument_count(call->args()));
                 bind_call(expression, argument_types, combined, inside_aggregate);
             }
 
@@ -924,7 +928,15 @@ namespace services::dispatcher::validation {
                     return;
                 }
                 const bool reduces = resolved.value().function_type == components::compute::function_type_t::aggregate;
-                if (call->args().empty() && !call->has_star_argument() && reduces) {
+                if (!reduces && aggregate_filter_of(call->args()) != nullptr) {
+                    fail(core::error_code_t::wrong_object_type,
+                         message(context_.resource,
+                                 "FILTER specified, but ",
+                                 call->name(),
+                                 " is not an aggregate function"));
+                    return;
+                }
+                if (function_argument_count(call->args()) == 0 && !call->has_star_argument() && reduces) {
                     fail(core::error_code_t::wrong_object_type,
                          message(context_.resource,
                                  "(*) must be used to call the parameterless aggregate '",
@@ -1007,6 +1019,20 @@ namespace services::dispatcher::validation {
                     case scalar_type::coalesce:
                         resolve_blend(scalar, inside_aggregate);
                         return;
+                    case scalar_type::aggregate_filter: {
+                        if (scalar->params().size() != 1) {
+                            fail(core::error_code_t::protocol_violation, "FILTER without exactly one condition");
+                            return;
+                        }
+                        // Read per row by the aggregate it belongs to, so no aggregate may sit inside it.
+                        const auto condition_type = slot(scalar->params()[0], true);
+                        if (error_.contains_error() ||
+                            !require_type(scalar->params()[0], condition_type, boolean_type, "FILTER condition")) {
+                            return;
+                        }
+                        scalar->set_result_type(boolean_type);
+                        return;
+                    }
                     case scalar_type::unary_minus:
                     case scalar_type::bit_not:
                         resolve_unary_operator(scalar, inside_aggregate);

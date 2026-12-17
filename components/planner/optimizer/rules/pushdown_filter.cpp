@@ -27,7 +27,6 @@
 #include <core/tracy/tracy.hpp>
 
 namespace components::planner::optimizer {
-
     namespace {
         bool contains_window(const logical_plan::node_t& node) {
             if (node.type() == logical_plan::node_type::window_t) {
@@ -43,7 +42,6 @@ namespace components::planner::optimizer {
     } // namespace
 
     namespace {
-
         using namespace components::expressions;
         using namespace components::logical_plan;
 
@@ -740,7 +738,11 @@ namespace components::planner::optimizer {
                         source_has_select = true;
                 }
 
-                if (source_has_sort && !source_has_group && !source_has_match) {
+                // Clause-less aggregate directly over a JOIN is transparent; CTE/table wrappers keep their boundary.
+                const bool source_bare = !source_has_sort && !source_has_group && !source_has_match &&
+                                         !source_has_select && !source_agg->children().empty() &&
+                                         source_agg->children()[0]->type() == node_type::join_t;
+                if ((source_has_sort || source_bare) && !source_has_group && !source_has_match) {
                     source_agg->append_child(match_child);
                     return pushdown_filter_impl(resource, source);
                 }
@@ -861,10 +863,11 @@ namespace components::planner::optimizer {
                     const bool left_width_known = join->children()[0]->has_output_types();
                     const size_t left_width = left_width_known ? join->children()[0]->output_types().size() : 0;
 
-                    // Only push below a row-preserving side (full preserves neither).
+                    // Only push below a row-preserving side; semi/anti preserves left rows unchanged.
                     const auto jt = join->type();
+                    const bool keeps_probe = jt == join_type::semi || jt == join_type::anti;
                     const bool can_push_left =
-                        jt == join_type::inner || jt == join_type::cross || jt == join_type::left;
+                        jt == join_type::inner || jt == join_type::cross || jt == join_type::left || keeps_probe;
                     const bool can_push_right =
                         (jt == join_type::inner || jt == join_type::cross || jt == join_type::right) &&
                         left_width_known;
@@ -1190,5 +1193,4 @@ namespace components::planner::optimizer {
         OTB_ZONE_N("optimizer::pushdown_cte_filter");
         return pushdown_cte_filter_impl(resource, std::move(node));
     }
-
 } // namespace components::planner::optimizer

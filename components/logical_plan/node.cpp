@@ -5,7 +5,6 @@
 #include <boost/container_hash/hash.hpp>
 
 namespace components::logical_plan {
-
     node_t::node_t(std::pmr::memory_resource* resource, node_type type)
         : type_(type)
         , children_(resource)
@@ -21,7 +20,7 @@ namespace components::logical_plan {
 
     node_type node_t::type() const { return type_; }
 
-    const std::string& node_t::result_alias() const { return result_alias_; }
+    const std::string& node_t::result_alias() const { return result_alias_.name; }
 
     const std::pmr::vector<node_ptr>& node_t::children() const { return children_; }
     std::pmr::vector<node_ptr>& node_t::children() { return children_; }
@@ -29,7 +28,12 @@ namespace components::logical_plan {
     const std::pmr::vector<expression_ptr>& node_t::expressions() const { return expressions_; }
     std::pmr::vector<expression_ptr>& node_t::expressions() { return expressions_; }
 
-    void node_t::set_result_alias(const std::string& alias) { result_alias_ = alias; }
+    void node_t::set_result_alias(const std::string& alias) { result_alias_.name = alias; }
+
+    void node_t::set_result_alias(std::string alias, std::vector<std::string> column_aliases) {
+        result_alias_.name = std::move(alias);
+        result_alias_.column_aliases = std::move(column_aliases);
+    }
 
     void node_t::reserve_child(std::size_t count) { children_.reserve(count); }
 
@@ -114,5 +118,4 @@ namespace components::logical_plan {
     }
 
     bool node_t::operator!=(const node_t& rhs) const { return !operator==(rhs); }
-
 } // namespace components::logical_plan

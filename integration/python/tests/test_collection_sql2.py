@@ -37,7 +37,7 @@ def col(request):
         count_str = str(num)
         count_float = num + 0.1
         count_bool = 'TRUE' if num % 2 != 0 else 'FALSE'
-        rows.append("('{}', {}, '{}', {}, {})".format(_id, num, count_str, count_float, count_bool))
+        rows.append("('{}', {}, '{}', {}::DOUBLE, {})".format(_id, num, count_str, count_float, count_bool))
     query += ", ".join(rows) + ";"
     c = client.execute(query)
     assert c.rowcount == 100
@@ -202,7 +202,7 @@ def test_insert_additional_rows(col):
     rows = []
     for num in range(100, 110):
         _id = gen_id(num)
-        rows.append("('{}', {}, '{}', {}, TRUE)".format(_id, num, str(num), num + 0.1))
+        rows.append("('{}', {}, '{}', {}::DOUBLE, TRUE)".format(_id, num, str(num), num + 0.1))
     query += ", ".join(rows) + ";"
     c = col.execute(query)
     assert c.rowcount == 10

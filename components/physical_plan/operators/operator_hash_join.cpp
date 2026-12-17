@@ -11,13 +11,50 @@
 
 #include <cassert>
 #include <cstdint>
+#include <span>
 
 namespace components::operators {
-
-    using hash_join_detail::right_index_t;
+    using hash_join_detail::candidate_pair_t;
+    using hash_join_detail::flat_hash_index_t;
     using hash_join_detail::row_ref;
 
     namespace {
+        void gather_residual_batch(const vector::data_chunk_t& probe,
+                                   const std::pmr::vector<vector::data_chunk_t>& build_chunks,
+                                   std::span<const candidate_pair_t> batch,
+                                   vector::indexing_vector_t& idx,
+                                   vector::data_chunk_t& merged) {
+            const size_t probe_cols = probe.column_count();
+            size_t pos = 0;
+            while (pos < batch.size()) {
+                const size_t run_start = pos;
+                const uint32_t ci = batch[pos].build_chunk;
+                while (pos < batch.size() && batch[pos].build_chunk == ci) {
+                    ++pos;
+                }
+                const uint64_t run = static_cast<uint64_t>(pos - run_start);
+                const uint64_t dst = static_cast<uint64_t>(run_start);
+                for (uint64_t slot = 0; slot < run; ++slot) {
+                    idx.set_index(slot, batch[run_start + slot].probe_row);
+                }
+                for (size_t column = 0; column < probe_cols; ++column) {
+                    vector::vector_ops::copy(probe.data[column], merged.data[column], idx, run, 0, dst, run);
+                }
+                for (uint64_t slot = 0; slot < run; ++slot) {
+                    idx.set_index(slot, batch[run_start + slot].build_row);
+                }
+                for (size_t column = 0; column < build_chunks[ci].column_count(); ++column) {
+                    vector::vector_ops::copy(build_chunks[ci].data[column],
+                                             merged.data[probe_cols + column],
+                                             idx,
+                                             run,
+                                             0,
+                                             dst,
+                                             run);
+                }
+            }
+            merged.set_cardinality(batch.size());
+        }
 
         // Confirm a probe row against a candidate build row by a TYPED cell-by-cell
         // comparison over every key column (uniform for single- and multi-column
@@ -54,17 +91,22 @@ namespace components::operators {
                                                std::pmr::vector<expressions::expression_ptr> probe_keys,
                                                std::pmr::vector<expressions::expression_ptr> build_keys,
                                                bool swapped,
-                                               bool single_match)
+                                               bool single_match,
+                                               expressions::expression_ptr residual)
         : read_only_operator_t(resource, std::move(log), operator_type::hash_join)
         , join_type_(join_type)
         , single_match_(single_match)
         , swapped_(swapped)
         , probe_key_exprs_(std::move(probe_keys), resource_)
-        , build_key_exprs_(std::move(build_keys), resource_) {
+        , build_key_exprs_(std::move(build_keys), resource_)
+        , residual_(std::move(residual)) {
         assert(probe_key_exprs_.size() == build_key_exprs_.size() && "one build key per probe key");
         key_columns_.reserve(probe_key_exprs_.size());
         for (uint64_t key = 0; key < probe_key_exprs_.size(); ++key) {
             key_columns_.push_back(key);
+        }
+        if (is_semi_or_anti_()) {
+            semi_anti_.emplace(resource_);
         }
     }
 
@@ -113,7 +155,7 @@ namespace components::operators {
 
     core::error_t operator_hash_join_t::build_index_(pipeline::context_t* ctx) {
         OTB_ZONE_N("op::hash_join::build_index");
-        right_index_.clear();
+        index_.clear();
         build_matched_.clear();
         build_chunk_offsets_.clear();
         build_keys_.clear();
@@ -144,7 +186,12 @@ namespace components::operators {
             total += B.size();
         }
         build_rows_ = total;
-        right_index_.reserve(total);
+        if (total > size_t{flat_hash_index_t::k_no_entry}) {
+            return core::error_t(
+                core::error_code_t::internal_error,
+                std::pmr::string{"hash join: the build side exceeds the flat index capacity", resource_});
+        }
+        index_.reserve(total);
         if (track_matched) {
             build_matched_.assign(total, 0);
         }
@@ -176,19 +223,94 @@ namespace components::operators {
                 if (!keys_all_valid(keys, rj)) {
                     continue;
                 }
-                right_index_.emplace(h[rj], row_ref{static_cast<uint32_t>(ci), static_cast<uint32_t>(rj)});
+                index_.push(h[rj], row_ref{static_cast<uint32_t>(ci), static_cast<uint32_t>(rj)});
             }
+        }
+        index_.build_buckets();
+        return core::error_t::no_error();
+    }
+
+    core::error_t operator_hash_join_t::probe_batch_residual_dense_(pipeline::context_t* ctx,
+                                                                    const vector::data_chunk_t& probe,
+                                                                    chunks_vector_t& out,
+                                                                    const vector::data_chunk_t& keys,
+                                                                    const uint64_t* h,
+                                                                    uint64_t n) {
+        OTB_ZONE_N("op::hash_join::probe_batch_residual_dense");
+        if (!residual_graph_ || !semi_anti_ || !semi_anti_->residual_ready()) {
+            return core::error_t(
+                core::error_code_t::internal_error,
+                std::pmr::string{"hash join: residual dense scratch is not initialized", resource_});
+        }
+        const auto& build_chunks = right_->output()->chunks();
+        auto& scratch = *semi_anti_;
+        auto& pairs = scratch.pairs;
+        pairs.clear();
+        for (uint64_t li = 0; li < n; ++li) {
+            if (!keys_all_valid(keys, li)) {
+                continue;
+            }
+            index_.for_each_match(h[li], [&](row_ref ref) {
+                if (keys_verify(keys, li, build_keys_[ref.chunk_index], ref.row_index)) {
+                    pairs.push_back(candidate_pair_t{static_cast<uint32_t>(li), ref.chunk_index, ref.row_index});
+                }
+                return true;
+            });
+        }
+        // Group candidates by build chunk so each gather run copies from a single build chunk.
+        std::sort(pairs.begin(), pairs.end(), [](const candidate_pair_t& a, const candidate_pair_t& b) {
+            return a.build_chunk < b.build_chunk;
+        });
+        auto& matched = scratch.matched;
+        matched.assign(n, 0);
+        if (!pairs.empty()) {
+            auto& idx = *scratch.gather_idx;
+            auto& merged = *scratch.merged;
+            for (size_t begin = 0; begin < pairs.size(); begin += vector::DEFAULT_VECTOR_CAPACITY) {
+                const size_t count = std::min(pairs.size() - begin, size_t{vector::DEFAULT_VECTOR_CAPACITY});
+                merged.reset();
+                gather_residual_batch(probe,
+                                      build_chunks,
+                                      std::span<const candidate_pair_t>{pairs.data() + begin, count},
+                                      idx,
+                                      merged);
+                if (auto error = residual_graph_->process(merged, ctx->execution_context); error.contains_error()) {
+                    set_error(error);
+                    return error;
+                }
+                auto produced = residual_graph_->finalize(ctx->execution_context, count);
+                if (produced.has_error()) {
+                    set_error(produced.error());
+                    return produced.error();
+                }
+                const auto& decisions = produced.value().data.front();
+                for (uint64_t slot = 0; slot < count; ++slot) {
+                    if (!decisions.is_null(slot) && decisions.get_value<bool>(slot)) {
+                        matched[pairs[begin + slot].probe_row] = 1;
+                    }
+                }
+            }
+        }
+        auto& kept = scratch.kept_idx;
+        uint64_t kept_count = 0;
+        for (uint64_t li = 0; li < n; ++li) {
+            if (matched[li] == (join_type_ == type::semi)) {
+                kept.set_index(kept_count++, li);
+            }
+        }
+        join_detail::emit_probe_rows(resource_, probe, kept, kept_count, out);
+        if (kept_count != 0) {
+            note_emitted();
         }
         return core::error_t::no_error();
     }
 
     core::error_t operator_hash_join_t::probe_batch_(pipeline::context_t* ctx,
-                                                     const vector::data_chunk_t& probe,
+                                                     vector::data_chunk_t&& probe,
                                                      chunks_vector_t& out) {
         OTB_ZONE_N("op::hash_join::probe_batch");
         const bool left_outer = (join_type_ == type::left || join_type_ == type::full);
         const bool mark_matched = (join_type_ == type::right || join_type_ == type::full);
-        const bool keeps_probe = (join_type_ == type::semi || join_type_ == type::anti);
 
         builder_.set_output(&out);
 
@@ -198,14 +320,12 @@ namespace components::operators {
         }
         assert(n <= vector::DEFAULT_VECTOR_CAPACITY && "a probe chunk exceeds the vector capacity");
         // PostgreSQL 18 skips the probe when its hash table is empty, and a right join's table keeps NULL keys.
-        if (((join_type_ == type::inner || join_type_ == type::semi) && right_index_.empty()) ||
+        if (((join_type_ == type::inner || join_type_ == type::semi) && index_.empty()) ||
             (join_type_ == type::right && build_rows_ == 0)) {
             return core::error_t::no_error();
         }
-        if (join_type_ == type::anti && right_index_.empty()) {
-            vector::data_chunk_t every_row(resource_, probe.types(), n);
-            probe.copy(every_row, 0);
-            out.push_back(std::move(every_row));
+        if (join_type_ == type::anti && index_.empty()) {
+            out.push_back(std::move(probe));
             note_emitted();
             return core::error_t::no_error();
         }
@@ -246,36 +366,102 @@ namespace components::operators {
         const auto* h = hashes_.data<uint64_t>();
 
         const auto& build_chunks = right_->output()->chunks();
-        vector::indexing_vector_t kept(resource_, keeps_probe ? n : uint64_t{0});
+        // Residual is evaluated over merged [probe, build]; FALSE and UNKNOWN keep searching.
+        if (residual_ && !residual_graph_) {
+            residual_condition_ = expressions::classify_condition(residual_);
+            if (residual_condition_ == expressions::condition_kind::computed) {
+                auto merged_types = probe.types();
+                const auto build_types = build_chunks.front().types();
+                merged_types.insert(merged_types.end(), build_types.begin(), build_types.end());
+                auto built =
+                    expressions::build_condition_graph(resource_, ctx->parameters, residual_.get(), merged_types);
+                if (built.has_error()) {
+                    return built.error();
+                }
+                residual_graph_ = std::move(built.value());
+                if (semi_anti_) {
+                    semi_anti_->init_residual(resource_, merged_types);
+                }
+            }
+            if (!semi_anti_) {
+                residual_chunks_.reserve(build_chunks.size());
+                for (const auto& B : build_chunks) {
+                    residual_chunks_.emplace_back(join_detail::merged_chunk(resource_, probe.types(), B));
+                }
+            }
+        }
+        if (residual_graph_) {
+            residual_graph_->set_parameters(&ctx->parameters);
+        }
+        if (semi_anti_ && residual_graph_) {
+            return probe_batch_residual_dense_(ctx, probe, out, keys, h, n);
+        }
+        // The decision mask is valid for one probe row of THIS batch: the row index restarts in every
+        // input chunk, so it must not outlive the call.
+        std::optional<vector::data_chunk_t> residual_decided;
+        uint64_t residual_decided_row = 0;
+        size_t residual_decided_chunk = 0;
         uint64_t kept_count = 0;
         for (uint64_t li = 0; li < n; ++li) {
             bool matched = false;
             // A NULL probe key matches nothing (left-outer still emits the row).
             if (keys_all_valid(keys, li)) {
-                auto range = right_index_.equal_range(h[li]);
-                for (auto it = range.first; it != range.second; ++it) {
-                    const row_ref& ref = it->second;
-                    // Collision-safe: confirm by a typed key comparison.
+                core::error_t probe_error = core::error_t::no_error();
+                index_.for_each_match(h[li], [&](row_ref ref) {
                     if (!keys_verify(keys, li, build_keys_[ref.chunk_index], ref.row_index)) {
-                        continue;
+                        return true;
                     }
-                    if (keeps_probe) {
+                    if (residual_condition_ == expressions::condition_kind::never) {
+                        return true;
+                    }
+                    if (residual_graph_) {
+                        if (!residual_decided || residual_decided_row != li ||
+                            residual_decided_chunk != ref.chunk_index) {
+                            auto& merged = residual_chunks_[ref.chunk_index];
+                            join_detail::point_at_probe_row(resource_, merged, probe, li);
+                            if (auto error = residual_graph_->process(merged, ctx->execution_context);
+                                error.contains_error()) {
+                                set_error(error);
+                                probe_error = error;
+                                return false;
+                            }
+                            auto produced = residual_graph_->finalize(ctx->execution_context, merged.size());
+                            if (produced.has_error()) {
+                                set_error(produced.error());
+                                probe_error = produced.error();
+                                return false;
+                            }
+                            residual_decided = std::move(produced.value());
+                            residual_decided_row = li;
+                            residual_decided_chunk = ref.chunk_index;
+                        }
+                        const auto& decisions = residual_decided->data.front();
+                        if (decisions.is_null(ref.row_index) || !decisions.get_value<bool>(ref.row_index)) {
+                            return true;
+                        }
+                    }
+                    if (semi_anti_) {
                         matched = true;
-                        break;
+                        return false;
                     }
                     if (matched && single_match_) {
-                        return vector::more_than_one_row(resource_);
+                        probe_error = vector::more_than_one_row(resource_);
+                        return false;
                     }
                     builder_.emit_matched(probe, li, build_chunks[ref.chunk_index], ref.row_index);
                     matched = true;
                     if (mark_matched) {
                         build_matched_[build_chunk_offsets_[ref.chunk_index] + ref.row_index] = 1;
                     }
+                    return true;
+                });
+                if (probe_error.contains_error()) {
+                    return probe_error;
                 }
             }
-            if (keeps_probe) {
+            if (semi_anti_) {
                 if (matched == (join_type_ == type::semi)) {
-                    kept.set_index(kept_count++, li);
+                    semi_anti_->kept_idx.set_index(kept_count++, li);
                 }
                 continue;
             }
@@ -283,8 +469,8 @@ namespace components::operators {
                 builder_.emit_left_only(probe, li);
             }
         }
-        if (keeps_probe) {
-            join_detail::emit_probe_rows(resource_, probe, kept, kept_count, out);
+        if (semi_anti_) {
+            join_detail::emit_probe_rows(resource_, probe, semi_anti_->kept_idx, kept_count, out);
             if (kept_count != 0) {
                 note_emitted();
             }
@@ -319,32 +505,39 @@ namespace components::operators {
     core::error_t
     operator_hash_join_t::push(pipeline::context_t* ctx, vector::data_chunk_t&& input, chunks_vector_t& out) {
         OTB_ZONE_N("op::hash_join::push");
-        // Degenerate build side → emit nothing. This covers a truly absent right_
-        // AND a build side that materialized ZERO chunks: a single-table filter
-        // pushed BELOW the join can empty the build scan, and a disk scan
-        // over no rows yields an operator_data_t whose chunks() is empty (not one
-        // empty chunk). Either way there is no build schema to lay out and, for an
-        // inner/right-probe join, no build rows to match — so compute_join_layout
-        // must never be handed a missing front chunk (dereferencing
-        // build_chunks.front() on an empty vector is UB: a null data_chunk_t whose
-        // types() faulted under -O2). Left NULL-padding is not preserved for this
-        // degenerate shape, matching the long-standing absent-right behavior;
-        // pushdown never pushes a filter onto an outer join's optional side, so an
-        // emptied build here is always an inner join with genuinely zero matches.
+        // Empty build side: LEFT still NULL-extends when plan build types are known.
         if (!right_ || !right_->output() || right_->output()->chunks().empty()) {
             index_built_ = true;
-            if (join_type_ == type::anti || join_type_ == type::semi) {
+            if (is_semi_or_anti_()) {
                 res_types_ = input.types();
                 layout_ready_ = true;
                 if (join_type_ == type::anti && input.size() != 0) {
                     out.push_back(std::move(input));
                     note_emitted();
                 }
+            } else if (join_type_ == type::left && !build_types_.empty() && input.size() != 0) {
+                if (!layout_ready_) {
+                    res_types_ = std::pmr::vector<types::complex_logical_type>{resource_};
+                    const vector::data_chunk_t empty_build(resource_, build_types_, 0);
+                    join_detail::compute_join_layout(input,
+                                                     empty_build,
+                                                     swapped_,
+                                                     res_types_,
+                                                     indices_left_,
+                                                     indices_right_);
+                    layout_ready_ = true;
+                }
+                builder_.set_output(&out);
+                for (uint64_t li = 0; li < input.size(); ++li) {
+                    builder_.emit_left_only(input, li);
+                }
+                builder_.gather();
+                note_emitted();
             }
             return core::error_t::no_error();
         }
 
-        if (!layout_ready_ && (join_type_ == type::semi || join_type_ == type::anti)) {
+        if (!layout_ready_ && is_semi_or_anti_()) {
             res_types_ = input.types();
             layout_ready_ = true;
         }
@@ -362,9 +555,7 @@ namespace components::operators {
         }
         // As PostgreSQL 18's ExecHashJoin: inner and left joins build only once a probe row exists.
         if (!index_built_) {
-            if ((join_type_ == type::inner || join_type_ == type::left || join_type_ == type::semi ||
-                 join_type_ == type::anti) &&
-                input.size() == 0) {
+            if ((join_type_ == type::inner || join_type_ == type::left || is_semi_or_anti_()) && input.size() == 0) {
                 return core::error_t::no_error();
             }
             if (auto error = build_index_(ctx); error.contains_error()) {
@@ -373,7 +564,7 @@ namespace components::operators {
             index_built_ = true;
         }
 
-        return probe_batch_(ctx, input, out);
+        return probe_batch_(ctx, std::move(input), out);
     }
 
     core::error_t operator_hash_join_t::finalize(pipeline::context_t* ctx, chunks_vector_t& out) {
@@ -396,7 +587,7 @@ namespace components::operators {
         if (res_types_.empty()) {
             return core::error_t::no_error();
         }
-        if (join_type_ != type::semi && join_type_ != type::anti) {
+        if (!is_semi_or_anti_()) {
             emit_unmatched_build_(out);
             builder_.set_output(&out);
             builder_.flush();
@@ -411,5 +602,4 @@ namespace components::operators {
         }
         return core::error_t::no_error();
     }
-
 } // namespace components::operators

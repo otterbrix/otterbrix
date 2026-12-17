@@ -20,6 +20,12 @@
 static const core::schema_t database_name{"testdatabase"};
 static const core::relname_t collection_name{"testcollection"};
 
+static core::date::interval_t parsed_interval(const char* text) {
+    const auto parsed = core::date::parse_interval(std::pmr::get_default_resource(), text);
+    REQUIRE(parsed());
+    return parsed.value();
+}
+
 TEST_CASE("integration::cpp::test_sql_features::is_null") {
     auto config = test_create_config(integration_fixture_path("test_sql_features/is_null"));
     test_clear_directory(config);
@@ -2379,9 +2385,9 @@ TEST_CASE("integration::cpp::test_sql_features::datetime") {
         auto cell55 = cur->get<core::date::interval_t>(5, 2);
         REQUIRE_FALSE(cell55.has_error());
         auto i2 = cell55.value();
-        REQUIRE(i0 == *core::date::parse_interval("1 day"));
-        REQUIRE(i1 == *core::date::parse_interval("7 day"));
-        REQUIRE(i2 == *core::date::parse_interval("30 day"));
+        REQUIRE(i0 == parsed_interval("1 day"));
+        REQUIRE(i1 == parsed_interval("7 day"));
+        REQUIRE(i2 == parsed_interval("30 day"));
     }
 
     INFO("DATE column equals TIMESTAMP literal (DATE implicit widening to TIMESTAMP)");
@@ -6091,5 +6097,382 @@ TEST_CASE("integration::cpp::test_sql_features::col_vs_col_disk_promotes_like_in
         auto cell73 = disk_cur->get<core::date::timestamp_t>(0, 0);
         REQUIRE_FALSE(cell73.has_error());
         REQUIRE(cell73.value() == *core::date::parse_timestamp("2024-03-01 08:00:00"));
+    }
+}
+
+// Standard SQL INTERVAL literal form: INTERVAL 'N' unit.
+TEST_CASE("integration::cpp::test_sql_features::interval_literal") {
+    auto config = test_create_config(integration_fixture_path("test_sql_features/interval_literal"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+
+    const auto interval_of = [&](const std::string& sql) -> std::optional<core::date::interval_t> {
+        auto session = otterbrix::session_id_t();
+        auto cur = dispatcher->execute_sql(session, sql);
+        if (!cur->is_success()) {
+            return std::nullopt;
+        }
+        auto cell = cur->get<core::date::interval_t>(0, 0);
+        if (cell.has_error()) {
+            return std::nullopt;
+        }
+        return cell.value();
+    };
+    const auto date_of = [&](const std::string& sql) -> std::optional<core::date::date_t> {
+        auto session = otterbrix::session_id_t();
+        auto cur = dispatcher->execute_sql(session, sql);
+        if (!cur->is_success()) {
+            return std::nullopt;
+        }
+        auto cell = cur->get<core::date::date_t>(0, 0);
+        if (cell.has_error()) {
+            return std::nullopt;
+        }
+        return cell.value();
+    };
+    const auto to_days = [](int y, unsigned m, unsigned d) {
+        return core::date::from_sys_days(std::chrono::sys_days{
+            std::chrono::year_month_day{std::chrono::year{y}, std::chrono::month{m}, std::chrono::day{d}}});
+    };
+
+    INFO("interval: number in quotes, unit after");
+    {
+        struct case_t {
+            const char* sql;
+            core::date::interval_t expect;
+        };
+        const case_t cases[] = {
+            {"SELECT INTERVAL '3' month;", parsed_interval("3 month")},
+            {"SELECT INTERVAL '90' day;", parsed_interval("90 day")},
+            {"SELECT INTERVAL '1' year;", parsed_interval("1 year")},
+            {"SELECT INTERVAL '-2' day;",
+             core::date::interval_t{std::chrono::microseconds{0}, std::chrono::days{-2}, core::date::months{0}}},
+            {"SELECT INTERVAL '3 month';", parsed_interval("3 month")},
+            {"SELECT INTERVAL '1 year 2 months' year;", parsed_interval("1 year")},
+        };
+        for (const auto& c : cases) {
+            CAPTURE(c.sql);
+            const auto got = interval_of(c.sql);
+            REQUIRE(got.has_value());
+            REQUIRE(*got == c.expect);
+        }
+    }
+
+    INFO("date arithmetic with standard interval literal form");
+    {
+        struct case_t {
+            const char* sql;
+            core::date::date_t expect;
+        };
+        const case_t cases[] = {
+            {"SELECT DATE '1998-12-01' - INTERVAL '90' day;", to_days(1998, 9, 2)},
+            {"SELECT DATE '1995-01-01' + INTERVAL '3' month;", to_days(1995, 4, 1)},
+        };
+        for (const auto& c : cases) {
+            CAPTURE(c.sql);
+            const auto got = date_of(c.sql);
+            REQUIRE(got.has_value());
+            REQUIRE(*got == c.expect);
+        }
+    }
+
+    INFO("refusals: field range is rejected explicitly, invalid input keeps parse error");
+    {
+        auto session = otterbrix::session_id_t();
+        auto cur = dispatcher->execute_sql(session, "SELECT INTERVAL '1-2' year to month;");
+        REQUIRE(cur->is_error());
+        REQUIRE(cur->get_error().type == core::error_code_t::sql_parse_error);
+        REQUIRE(std::string_view(cur->get_error().what).find("interval field range is not supported yet") !=
+                std::string_view::npos);
+    }
+    {
+        auto session = otterbrix::session_id_t();
+        auto cur = dispatcher->execute_sql(session, "SELECT INTERVAL 'x' month;");
+        REQUIRE(cur->is_error());
+        REQUIRE(cur->get_error().type == core::error_code_t::sql_parse_error);
+        REQUIRE(std::string_view(cur->get_error().what).find("invalid INTERVAL literal") != std::string_view::npos);
+    }
+}
+
+// Field bounds of standard INTERVAL literals: exact value or numeric_value_out_of_range.
+TEST_CASE("integration::cpp::test_sql_features::interval_literal_bounds") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("test_sql_features/interval_literal_bounds"));
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    using core::date::days;
+    using core::date::interval_t;
+    using core::date::months;
+    using std::chrono::microseconds;
+
+    const auto exact_interval = [&](const std::string& sql) {
+        auto cur = test_helpers::exec(dispatcher, sql);
+        REQUIRE(cur->is_success());
+        auto cell = cur->get<interval_t>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        return cell.value();
+    };
+    const auto refusal = [&](const std::string& sql, std::string_view text, core::error_code_t type) {
+        INFO(sql);
+        auto cur = test_helpers::exec(dispatcher, sql);
+        REQUIRE(cur->is_error());
+        CHECK(cur->get_error().type == type);
+        CHECK(std::string_view(cur->get_error().what).find(text) == 0);
+    };
+    const auto out_of_range = [&](const std::string& sql) {
+        refusal(sql, "interval out of range: ", core::error_code_t::numeric_value_out_of_range);
+    };
+
+    SECTION("bare integer with unit: max fitting value succeeds, int64 min/max and beyond fail") {
+        struct case_t {
+            const char* sql;
+            interval_t expect;
+        };
+        const case_t exact[] = {
+            {"SELECT INTERVAL '178956970' year;", {microseconds{0}, days{0}, months{2147483640}}},
+            {"SELECT INTERVAL '-178956970' year;", {microseconds{0}, days{0}, months{-2147483640}}},
+            {"SELECT INTERVAL '+178956970' year;", {microseconds{0}, days{0}, months{2147483640}}},
+            {"SELECT INTERVAL '2147483647' month;", {microseconds{0}, days{0}, months{2147483647}}},
+            {"SELECT INTERVAL '-2147483647' day;", {microseconds{0}, days{-2147483647}, months{0}}},
+            {"SELECT INTERVAL '2562047788' hour;", {microseconds{9223372036800000000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '153722867280' minute;", {microseconds{9223372036800000000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '9223372036854' second;", {microseconds{9223372036854000000}, days{0}, months{0}}},
+        };
+        for (const auto& c : exact) {
+            // Compare fields individually: operator== equates 1 month with 30 days.
+            INFO(c.sql);
+            const auto got = exact_interval(c.sql);
+            CHECK(got.time.count() == c.expect.time.count());
+            CHECK(got.day.count() == c.expect.day.count());
+            CHECK(got.month.count() == c.expect.month.count());
+        }
+        const char* const refused[] = {
+            "SELECT INTERVAL '-9223372036854775808' year;",
+            "SELECT INTERVAL '-9223372036854775808' month;",
+            "SELECT INTERVAL '-9223372036854775808' day;",
+            "SELECT INTERVAL '-9223372036854775808' hour;",
+            "SELECT INTERVAL '-9223372036854775808' minute;",
+            "SELECT INTERVAL '-9223372036854775808' second;",
+            "SELECT INTERVAL '9223372036854775807' year;",
+            "SELECT INTERVAL '9223372036854775807' month;",
+            "SELECT INTERVAL '9223372036854775807' day;",
+            "SELECT INTERVAL '9223372036854775807' hour;",
+            "SELECT INTERVAL '9223372036854775807' minute;",
+            "SELECT INTERVAL '9223372036854775807' second;",
+            "SELECT INTERVAL '178956971' year;",
+            "SELECT INTERVAL '-178956971' year;",
+            "SELECT INTERVAL '2147483648' month;",
+            "SELECT INTERVAL '2147483648' day;",
+            "SELECT INTERVAL '2562047789' hour;",
+            "SELECT INTERVAL '153722867281' minute;",
+            "SELECT INTERVAL '9223372036855' second;",
+        };
+        for (const char* sql : refused) {
+            out_of_range(sql);
+        }
+        // Integer outside int64 is out of range, not a syntax error.
+        for (const char* unit : {"year", "month", "day", "hour", "minute", "second"}) {
+            for (const char* beyond : {"9223372036854775808", "-9223372036854775809"}) {
+                refusal("SELECT INTERVAL '" + std::string{beyond} + "' " + unit + ";",
+                        std::string{"interval out of range: "} + beyond,
+                        core::error_code_t::numeric_value_out_of_range);
+            }
+        }
+        refusal("SELECT INTERVAL '+9223372036854775808' month;",
+                "interval out of range: +9223372036854775808",
+                core::error_code_t::numeric_value_out_of_range);
+        // Only a single sign is valid; a second sign is rejected as invalid syntax.
+        for (const char* number : {"+-1", "-+1", "--1", "++1"}) {
+            refusal(std::string{"SELECT INTERVAL '"} + number + "' month;",
+                    std::string{"invalid INTERVAL literal: "} + number,
+                    core::error_code_t::sql_parse_error);
+        }
+    }
+
+    SECTION("precision truncation: days and time sum in 128-bit, overflow beyond int64 fails") {
+        struct case_t {
+            const char* sql;
+            interval_t expect;
+        };
+        const case_t exact[] = {
+            {"SELECT INTERVAL '106751991 days' hour;", {microseconds{9223372022400000000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '106751991 days 4 hours' hour;", {microseconds{9223372036800000000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '106751991 days 4 hours 1 minute' hour;",
+             {microseconds{9223372036800000000}, days{0}, months{0}}},
+            // Fractional seconds are preserved under the second mask.
+            {"SELECT INTERVAL '00:00:01.5' second;", {microseconds{1500000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '1 day 02:03:04.567891' second;", {microseconds{93784567891}, days{0}, months{0}}},
+            {"SELECT INTERVAL '106751991 days 04:00:54.775807' second;",
+             {microseconds{9223372036854775807}, days{0}, months{0}}},
+            {"SELECT INTERVAL '1 day 02:03:04.5' minute;", {microseconds{93780000000}, days{0}, months{0}}},
+        };
+        for (const auto& c : exact) {
+            INFO(c.sql);
+            const auto got = exact_interval(c.sql);
+            CHECK(got.time.count() == c.expect.time.count());
+            CHECK(got.day.count() == c.expect.day.count());
+            CHECK(got.month.count() == c.expect.month.count());
+        }
+        const char* const refused[] = {
+            "SELECT INTERVAL '106751992 days' hour;",
+            "SELECT INTERVAL '106751992 days' minute;",
+            "SELECT INTERVAL '106751992 days' second;",
+            "SELECT INTERVAL '2147483647 days' hour;",
+            "SELECT INTERVAL '106751991 days 5 hours' hour;",
+            "SELECT INTERVAL '106751991 days 04:00:54.775808' second;",
+            "SELECT INTERVAL '1000000000 hours 100000000 days' hour;",
+        };
+        for (const char* sql : refused) {
+            out_of_range(sql);
+        }
+    }
+
+    SECTION("multi-field sum and unit multipliers: overflow beyond interval_t fields fails") {
+        struct case_t {
+            const char* sql;
+            interval_t expect;
+        };
+        const case_t exact[] = {
+            {"SELECT INTERVAL '2147483647 months';", {microseconds{0}, days{0}, months{2147483647}}},
+            {"SELECT INTERVAL '178956970 years';", {microseconds{0}, days{0}, months{2147483640}}},
+            {"SELECT INTERVAL '2147483647 days';", {microseconds{0}, days{2147483647}, months{0}}},
+            {"SELECT INTERVAL '306783378 weeks';", {microseconds{0}, days{2147483646}, months{0}}},
+            {"SELECT INTERVAL '2147483647 minutes 2147483647 minutes' minute;",
+             {microseconds{257698037640000000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '2147483647 hours 414564141 hours 54 seconds';",
+             {microseconds{9223372036854000000}, days{0}, months{0}}},
+            {"SELECT INTERVAL '106751991 days 23 hours 59 minutes 59 seconds';",
+             {microseconds{86399000000}, days{106751991}, months{0}}},
+        };
+        for (const auto& c : exact) {
+            INFO(c.sql);
+            const auto got = exact_interval(c.sql);
+            CHECK(got.time.count() == c.expect.time.count());
+            CHECK(got.day.count() == c.expect.day.count());
+            CHECK(got.month.count() == c.expect.month.count());
+        }
+        const char* const refused[] = {
+            "SELECT INTERVAL '2147483647 months 1 month';",
+            "SELECT INTERVAL '178956971 years';",
+            "SELECT INTERVAL '200000000 years';",
+            "SELECT INTERVAL '2147483647 days 1 day';",
+            "SELECT INTERVAL '306783379 weeks';",
+            "SELECT INTERVAL '2000000000 days 2000000000 days';",
+            "SELECT INTERVAL '2147483647 days 2147483647 days';",
+            "SELECT INTERVAL '2147483647 days 2147483647 days' hour;",
+            "SELECT INTERVAL '2147483647 hours 2147483647 hours';",
+            "SELECT INTERVAL '2147483647 hours 2147483647 hours' hour;",
+            "SELECT INTERVAL '2147483647 hours 2147483647 hours' second;",
+            "SELECT INTERVAL '2147483647 years 2147483647 years' year;",
+            "SELECT INTERVAL '2147483647 months 2147483647 months' month;",
+            "SELECT INTERVAL '2147483647 weeks 2147483647 weeks' day;",
+            "SELECT INTERVAL '2147483647 hours 414564141 hours 55 seconds';",
+            "SELECT INTERVAL '2147483647 hours 414564141 hours 55 seconds' second;",
+        };
+        for (const char* sql : refused) {
+            out_of_range(sql);
+        }
+        // Sum of many fields: 71 terms fit, 72nd overflows int64 microseconds.
+        std::string sql = "SELECT INTERVAL '";
+        for (int i = 0; i < 71; ++i) {
+            sql += "2147483647 minutes ";
+        }
+        const auto got = exact_interval(sql + "';");
+        CHECK(got.time.count() == 9148280336220000000);
+        out_of_range(sql + "2147483647 minutes';");
+    }
+
+    SECTION("leading field precision: second(p) fails explicitly; interval(p) keeps existing path") {
+        // General precision is not implemented yet: INTERVAL(p) and CAST(... AS INTERVAL(p)) stay accepted.
+        for (const char* sql : {"SELECT CAST(INTERVAL(2) '1 year 2 months' AS TEXT);",
+                                "SELECT CAST(CAST('1 year 2 months' AS INTERVAL(2)) AS TEXT);"}) {
+            INFO(sql);
+            auto cur = test_helpers::exec(dispatcher, sql);
+            const bool accepted = cur->is_success();
+            INFO("error: " << (accepted ? std::string{"none"} : std::string{cur->get_error().what}));
+            CHECK(accepted);
+            if (!accepted) {
+                continue;
+            }
+            auto cell = cur->get<std::string_view>(0, 0);
+            CHECK_FALSE(cell.has_error());
+            if (!cell.has_error()) {
+                CHECK(std::string{cell.value()} == "1 year 2 mons");
+            }
+        }
+        for (const char* sql : {"SELECT INTERVAL '00:00:01.5' second(3);", "SELECT INTERVAL(3) '1 day' second;"}) {
+            refusal(sql, "interval precision is not supported yet: ", core::error_code_t::sql_parse_error);
+        }
+        // Field range with precision still reports unsupported field range.
+        refusal("SELECT INTERVAL '1-2' day to second(3);",
+                "interval field range is not supported yet: ",
+                core::error_code_t::sql_parse_error);
+    }
+}
+
+// Fractional seconds longer than 6 digits truncate to microseconds across INTERVAL, TIME, and TIMESTAMP.
+TEST_CASE("integration::cpp::test_sql_features::datetime_fraction_digits") {
+    auto config =
+        test_helpers::make_test_config(integration_fixture_path("test_sql_features/datetime_fraction_digits"));
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+
+    const auto scalar = [&]<typename T>(const char* sql) {
+        INFO(sql);
+        auto cur = test_helpers::exec(dispatcher, sql);
+        REQUIRE(cur->is_success());
+        auto cell = cur->get<T>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        return cell.value();
+    };
+
+    SECTION("INTERVAL: with second mask, without mask, and string cast") {
+        using core::date::days;
+        using core::date::interval_t;
+        using core::date::months;
+        using std::chrono::microseconds;
+        struct case_t {
+            const char* sql;
+            interval_t expect;
+        };
+        const case_t cases[] = {
+            {"SELECT INTERVAL '00:00:01.123456789012345678901' second;", {microseconds{1123456}, days{0}, months{0}}},
+            {"SELECT INTERVAL '00:00:01.123456789012345678901';", {microseconds{1123456}, days{0}, months{0}}},
+            {"SELECT CAST('00:00:01.123456789012345678901' AS INTERVAL);", {microseconds{1123456}, days{0}, months{0}}},
+            {"SELECT INTERVAL '00:00:00.0000009999999999999999999' second;", {microseconds{0}, days{0}, months{0}}},
+            {"SELECT INTERVAL '1 day 02:03:04.567891234567890123456789' second;",
+             {microseconds{93784567891}, days{0}, months{0}}},
+            {"SELECT INTERVAL '1 day 02:03:04.567891234567890123456789';",
+             {microseconds{7384567891}, days{1}, months{0}}},
+            // Up to 18 digits: trailing digits are truncated without rounding.
+            {"SELECT INTERVAL '00:00:01.1234567' second;", {microseconds{1123456}, days{0}, months{0}}},
+            {"SELECT INTERVAL '00:00:01.999999999999999999' second;", {microseconds{1999999}, days{0}, months{0}}},
+        };
+        for (const auto& c : cases) {
+            const auto got = scalar.operator()<interval_t>(c.sql);
+            CHECK(got.time.count() == c.expect.time.count());
+            CHECK(got.day.count() == c.expect.day.count());
+            CHECK(got.month.count() == c.expect.month.count());
+        }
+    }
+
+    SECTION("TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ") {
+        using core::date::seconds_i32;
+        using core::date::time_t;
+        using core::date::timestamp_t;
+        using core::date::timestamptz_t;
+        using core::date::timetz_t;
+        using std::chrono::microseconds;
+        CHECK(scalar.operator()<time_t>("SELECT TIME '00:00:01.123456789012345678901';") ==
+              time_t{microseconds{1123456}});
+        CHECK(scalar.operator()<timetz_t>("SELECT TIMETZ '00:00:01.123456789012345678901+03';") ==
+              timetz_t{microseconds{1123456}, seconds_i32{10800}});
+        CHECK(scalar.operator()<timestamp_t>("SELECT TIMESTAMP '2000-01-01 00:00:01.123456789012345678901';") ==
+              timestamp_t{microseconds{1123456}});
+        CHECK(
+            scalar.operator()<timestamp_t>("SELECT CAST('2000-01-01 00:00:01.123456789012345678901' AS TIMESTAMP);") ==
+            timestamp_t{microseconds{1123456}});
+        CHECK(scalar.operator()<timestamptz_t>("SELECT TIMESTAMPTZ '2000-01-01 00:00:01.123456789012345678901+00';") ==
+              timestamptz_t{microseconds{1123456}});
     }
 }

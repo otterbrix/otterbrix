@@ -339,4 +339,40 @@ namespace components::vector {
         vector_t data_;
     };
 
+    // Read/write the unscaled int128 representation of a DECIMAL cell across its physical storage widths.
+    [[nodiscard]] inline types::int128_t get_decimal_raw(const vector_t& vec, uint64_t row) noexcept {
+        switch (vec.type().to_physical_type()) {
+            case types::physical_type::INT16:
+                return static_cast<types::int128_t>(vec.get_value<int16_t>(row));
+            case types::physical_type::INT32:
+                return static_cast<types::int128_t>(vec.get_value<int32_t>(row));
+            case types::physical_type::INT64:
+                return static_cast<types::int128_t>(vec.get_value<int64_t>(row));
+            case types::physical_type::INT128:
+                return vec.get_value<types::int128_t>(row);
+            default:
+                assert(false && "get_decimal_raw: not a decimal storage");
+                return 0;
+        }
+    }
+
+    inline void set_decimal_raw(vector_t* vec, uint64_t row, types::int128_t raw) noexcept {
+        switch (vec->type().to_physical_type()) {
+            case types::physical_type::INT16:
+                vec->set_value(row, static_cast<int16_t>(raw));
+                break;
+            case types::physical_type::INT32:
+                vec->set_value(row, static_cast<int32_t>(raw));
+                break;
+            case types::physical_type::INT64:
+                vec->set_value(row, static_cast<int64_t>(raw));
+                break;
+            case types::physical_type::INT128:
+                vec->set_value(row, raw);
+                break;
+            default:
+                assert(false && "set_decimal_raw: not a decimal storage");
+                break;
+        }
+    }
 } // namespace components::vector

@@ -18,7 +18,6 @@ using rows_t = std::vector<std::vector<std::string>>;
 using strings = std::vector<std::string>;
 
 namespace {
-
     otterbrix::session_id_t any() { return otterbrix::session_id_t(); }
 
     // d(id, name): departments 1..3 and one without an id; e(id, dept, sal): staff, one without a department.
@@ -75,7 +74,6 @@ namespace {
             return line.find(part) != std::string::npos;
         });
     }
-
 } // namespace
 
 TEST_CASE("integration::cpp::decorrelation::exists_and_not_exists") {
@@ -204,7 +202,6 @@ TEST_CASE("integration::cpp::decorrelation::a_lateral_count_is_read_per_row") {
 }
 
 namespace {
-
     // A host's aggregate the pass does not know: the sum of squares of a BIGINT.
     struct my_agg_state_t {
         double value = 0.0;
@@ -259,7 +256,6 @@ namespace {
         REQUIRE_FALSE(added.contains_error());
         return fn;
     }
-
 } // namespace
 
 // A sub-query of a function the pass does not know keeps its path: an aggregate without GROUP BY always gives a row,
@@ -272,4 +268,37 @@ TEST_CASE("integration::cpp::decorrelation::a_sub_query_of_an_unknown_function_k
         rows_of(db, "SELECT d.id FROM d WHERE NOT EXISTS (SELECT my_agg(e.sal) FROM e WHERE e.dept = d.id);").empty());
     CHECK(rows_of(db, "SELECT d.id FROM d WHERE EXISTS (SELECT my_agg(e.sal) FROM e WHERE e.dept = d.id);") ==
           rows_t{{"1"}, {"2"}, {"3"}, {"null"}});
+}
+
+TEST_CASE("integration::cpp::decorrelation::bare_outer_column_in_exists_and_scalar") {
+    session_sql::fixture_t db("test_decorrelation/bare_outer_column");
+    db.ok(any(), "CREATE TABLE orders (o_orderkey BIGINT, o_priority TEXT);");
+    db.ok(any(), "INSERT INTO orders VALUES (1, 'HIGH'), (2, 'HIGH'), (3, 'LOW'), (4, 'LOW');");
+    db.ok(any(), "CREATE TABLE items (l_orderkey BIGINT, l_partkey BIGINT, l_qty BIGINT, l_price BIGINT);");
+    db.ok(any(),
+          "INSERT INTO items VALUES (1, 10, 1, 100), (1, 10, 100, 900), (2, 20, 10, 50), "
+          "(2, 20, 12, 60), (4, 10, 5, 200);");
+    db.ok(any(), "CREATE TABLE parts (p_partkey BIGINT, p_brand TEXT);");
+    db.ok(any(), "INSERT INTO parts VALUES (10, 'B1'), (20, 'B2'), (30, 'B1');");
+
+    // EXISTS correlated by a bare outer column name (l_orderkey = o_orderkey).
+    CHECK(rows_of(db,
+                  "SELECT o_priority, COUNT(*) FROM orders WHERE EXISTS "
+                  "(SELECT * FROM items WHERE l_orderkey = o_orderkey AND l_qty > 5) GROUP BY o_priority;") ==
+          rows_t{{"HIGH", "2"}});
+
+    // Scalar subquery in WHERE under an ungrouped outer SUM: both qualified and bare outer key match.
+    const char* const qualified_sum =
+        "SELECT SUM(l_price) FROM items, parts WHERE p_partkey = l_partkey AND p_brand = 'B1' "
+        "AND l_qty < (SELECT 0.2 * AVG(l_qty) FROM items i2 WHERE i2.l_partkey = parts.p_partkey);";
+    const char* const bare_sum = "SELECT SUM(l_price) FROM items, parts WHERE p_partkey = l_partkey AND p_brand = 'B1' "
+                                 "AND l_qty < (SELECT 0.2 * AVG(l_qty) FROM items WHERE l_partkey = p_partkey);";
+    CHECK(rows_of(db, qualified_sum) == rows_t{{"300"}});
+    CHECK(rows_of(db, bare_sum) == rows_t{{"300"}});
+
+    // Bare outer column in scalar MIN(): ties pass together, empty group drops its row.
+    CHECK(rows_of(db,
+                  "SELECT p_partkey, l_price FROM parts, items WHERE p_partkey = l_partkey "
+                  "AND l_price = (SELECT MIN(l_price) FROM items WHERE l_partkey = p_partkey);") ==
+          rows_t{{"10", "100"}, {"20", "50"}});
 }

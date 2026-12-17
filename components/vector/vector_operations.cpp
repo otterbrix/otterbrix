@@ -1231,6 +1231,31 @@ namespace components::vector::vector_ops {
         const auto source_physical = source.type().to_physical_type();
         const auto target_physical = target_type.to_physical_type();
 
+        if (source.type().type() == types::logical_type::DECIMAL &&
+            target_type.type() == types::logical_type::DECIMAL) {
+            const uint8_t src_scale = source.type().extension_as<types::decimal_logical_type_extension>()->scale();
+            const auto* dst_dec = target_type.extension_as<types::decimal_logical_type_extension>();
+            vector_t target(resource, target_type, count);
+            const auto& smask = source.validity();
+            auto& tmask = target.validity();
+            for (uint64_t i = 0; i < count; ++i) {
+                if (!smask.row_is_valid(i)) {
+                    tmask.set(i, false);
+                    continue;
+                }
+                auto scaled =
+                    types::rescale_decimal(get_decimal_raw(source, i), src_scale, dst_dec->scale(), dst_dec->width());
+                if (!scaled.has_value()) {
+                    std::pmr::string message{resource};
+                    message.append("cast_vector: value at row ");
+                    message.append(std::to_string(i).c_str());
+                    message.append(" does not fit target DECIMAL");
+                    return core::error_t{core::error_code_t::numeric_value_out_of_range, std::move(message)};
+                }
+                set_decimal_raw(&target, i, scaled.value());
+            }
+            return target;
+        }
         // String pairs are separated out BEFORE the switch — its string leg is `assert(false)` with no else,
         // so under NDEBUG it would answer with an UNINITIALISED vector as if it were valid.
         if (source_physical == types::physical_type::TEXT && target_physical == types::physical_type::TEXT) {

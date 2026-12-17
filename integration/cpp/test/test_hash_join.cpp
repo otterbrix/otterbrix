@@ -33,7 +33,6 @@ using operators::operator_type;
 // join (nested otherwise); nodes are hand-built already carrying path() and output_types(), the real post-validate
 // state. A key's path counts the right input's columns after the left's.
 namespace {
-
     vector::data_chunk_t build_two_int_chunk(std::pmr::memory_resource* res) {
         std::pmr::vector<types::complex_logical_type> types(res);
         types.emplace_back(types::logical_type::BIGINT, "key");
@@ -74,7 +73,6 @@ namespace {
         }
         return chunk;
     }
-
 } // namespace
 
 TEST_CASE("integration::cpp::hash_join::substitution") {
@@ -96,7 +94,7 @@ TEST_CASE("integration::cpp::hash_join::substitution") {
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_expression(cond);
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -146,7 +144,7 @@ TEST_CASE("integration::cpp::hash_join::substitution") {
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_expression(cond);
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -180,7 +178,7 @@ TEST_CASE("integration::cpp::hash_join::substitution") {
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_expression(cond);
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -388,7 +386,7 @@ TEST_CASE("integration::cpp::hash_join::build_side_selection") {
         join->append_child(right_child);
         join->append_expression(cond);
 
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -801,4 +799,119 @@ TEST_CASE("integration::cpp::hash_join::filtered_left_count_fetched_through_wrap
         REQUIRE_FALSE(cell39.has_error());
         CHECK(cell39.value() == 20); // tiny.y
     }
+}
+
+TEST_CASE("integration::cpp::test_hash_join::flat_index_composite_and_empty_build_left") {
+    auto config = test_create_config(integration_fixture_path("test_hash_join/flat_composite_empty"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    auto session = otterbrix::session_id_t();
+    auto run = [&](const std::string& sql) {
+        auto c = dispatcher->execute_sql(session, sql);
+        REQUIRE(c->is_success());
+        return c;
+    };
+    auto scalar_i64 = [&](const std::string& sql) {
+        auto c = run(sql);
+        REQUIRE(c->size() == 1);
+        auto v = c->get<int64_t>(0, 0);
+        REQUIRE_FALSE(v.has_error());
+        return v.value();
+    };
+    auto plan_text = [&](const std::string& sql) {
+        auto c = run("EXPLAIN " + sql);
+        std::string out;
+        for (size_t r = 0; r < c->size(); ++r) {
+            auto cell = c->get<std::string_view>(0, r);
+            REQUIRE_FALSE(cell.has_error());
+            out += std::string(cell.value()) + "\n";
+        }
+        return out;
+    };
+
+    run("CREATE SCHEMA hj;");
+    // Flat index: 4096 duplicates of key 7 across multiple build chunks plus distinct keys 8, 9.
+    run("CREATE TABLE hj.dup_build (k BIGINT, v BIGINT);");
+    run("INSERT INTO hj.dup_build VALUES (7, 1), (7, 2), (7, 3), (7, 4);");
+    for (const char* step : {"4", "8", "16", "32", "64", "128", "256", "512", "1024", "2048"}) {
+        run(std::string{"INSERT INTO hj.dup_build SELECT k, v + "} + step + " FROM hj.dup_build;");
+    }
+    run("INSERT INTO hj.dup_build VALUES (8, 100), (9, 200);");
+    run("CREATE TABLE hj.dup_probe (k BIGINT);");
+    run("INSERT INTO hj.dup_probe VALUES (7), (8), (10), (NULL);");
+    CHECK(scalar_i64("SELECT COUNT(*) FROM hj.dup_probe p JOIN hj.dup_build b ON p.k = b.k;") == 4097);
+    CHECK(scalar_i64("SELECT SUM(b.v) FROM hj.dup_probe p JOIN hj.dup_build b ON p.k = b.k;") == 8390756);
+
+    // Composite 2-key INNER / LEFT hash join and empty-build LEFT NULL-extension.
+    run("CREATE TABLE hj.l (a BIGINT, b BIGINT, x BIGINT);");
+    run("CREATE TABLE hj.r (a BIGINT, b BIGINT, y BIGINT);");
+    run("CREATE TABLE hj.empty_r (a BIGINT, b BIGINT, y BIGINT);");
+    run("INSERT INTO hj.l VALUES (1, 10, 100), (1, 20, 200), (2, NULL, 300);");
+    run("INSERT INTO hj.r VALUES (1, 10, 5), (1, 10, 6), (2, NULL, 7);");
+
+    const std::string comp_inner = "SELECT COUNT(*) FROM hj.l, hj.r WHERE l.a = r.a AND l.b = r.b;";
+    CHECK(plan_text(comp_inner).find("Hash Join") != std::string::npos);
+    CHECK(scalar_i64(comp_inner) == 2);
+
+    const std::string comp_left = "SELECT COUNT(*) FROM hj.l LEFT JOIN hj.r ON l.a = r.a AND l.b = r.b;";
+    CHECK(plan_text(comp_left).find("Hash Join") != std::string::npos);
+    CHECK(scalar_i64(comp_left) == 4);
+
+    // Empty build side keeps LEFT NULL-extension for every probe row.
+    CHECK(scalar_i64("SELECT COUNT(*) FROM hj.l LEFT JOIN hj.empty_r e ON l.a = e.a AND l.b = e.b;") == 3);
+    CHECK(scalar_i64("SELECT COUNT(e.y) FROM hj.l LEFT JOIN hj.empty_r e ON l.a = e.a AND l.b = e.b;") == 0);
+}
+
+TEST_CASE("integration::cpp::test_hash_join::semi_anti_residual_dense_and_multibatch") {
+    auto config = test_create_config(integration_fixture_path("test_hash_join/semi_anti_residual"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    auto session = otterbrix::session_id_t();
+    auto run = [&](const std::string& sql) {
+        auto c = dispatcher->execute_sql(session, sql);
+        REQUIRE(c->is_success());
+        return c;
+    };
+    auto scalar_i64 = [&](const std::string& sql) {
+        auto c = run(sql);
+        REQUIRE(c->size() == 1);
+        auto v = c->get<int64_t>(0, 0);
+        REQUIRE_FALSE(v.has_error());
+        return v.value();
+    };
+
+    run("CREATE SCHEMA sa;");
+    // 2048 rows (> 1 batch): key 10 matches in batch 1 (flag=1) and batch 2 (flag=0);
+    // key 5000 has two opposite-suppkey build rows (dense batching > capacity); key 6000 has NULL residual.
+    run("CREATE TABLE sa.big (orderkey BIGINT, suppkey BIGINT);");
+    run("INSERT INTO sa.big VALUES (0, 10), (1, 11), (2, 10), (3, 11);");
+    for (const char* step : {"4", "8", "16", "32", "64", "128", "256", "512", "1024"}) {
+        run(std::string{"INSERT INTO sa.big SELECT orderkey + "} + step + ", suppkey FROM sa.big;");
+    }
+    run("INSERT INTO sa.big VALUES (5000, 10), (5000, 11), (6000, NULL), (1, 10);");
+
+    run("CREATE TABLE sa.probe (orderkey BIGINT, suppkey BIGINT);");
+    run("INSERT INTO sa.probe VALUES (5000, 10);");
+    for (int i = 0; i < 10; ++i) {
+        run("INSERT INTO sa.probe SELECT orderkey, suppkey FROM sa.probe;");
+    }
+    run("INSERT INTO sa.probe VALUES (5000, 10), (NULL, 10), (6000, 10);");
+
+    // 1025 probe rows x 2 build rows = 2050 key-equal pairs (> vector capacity); all 1025 qualify.
+    CHECK(scalar_i64("SELECT COUNT(*) FROM sa.probe p WHERE p.orderkey = 5000 AND EXISTS "
+                     "(SELECT 1 FROM sa.big b WHERE b.orderkey = p.orderkey AND b.suppkey <> p.suppkey);") == 1025);
+    // NULL key matches nothing; NULL residual evaluates UNKNOWN -> EXISTS drops, NOT EXISTS keeps.
+    CHECK(scalar_i64("SELECT COUNT(*) FROM sa.probe p WHERE p.orderkey IS NULL AND EXISTS "
+                     "(SELECT 1 FROM sa.big b WHERE b.orderkey = p.orderkey AND b.suppkey <> p.suppkey);") == 0);
+    CHECK(scalar_i64("SELECT COUNT(*) FROM sa.probe p WHERE p.orderkey IS NULL AND NOT EXISTS "
+                     "(SELECT 1 FROM sa.big b WHERE b.orderkey = p.orderkey AND b.suppkey <> p.suppkey);") == 1);
+    CHECK(scalar_i64("SELECT COUNT(*) FROM sa.probe p WHERE p.orderkey = 6000 AND EXISTS "
+                     "(SELECT 1 FROM sa.big b WHERE b.orderkey = p.orderkey AND b.suppkey <> p.suppkey);") == 0);
+    CHECK(scalar_i64("SELECT COUNT(*) FROM sa.probe p WHERE p.orderkey = 6000 AND NOT EXISTS "
+                     "(SELECT 1 FROM sa.big b WHERE b.orderkey = p.orderkey AND b.suppkey <> p.suppkey);") == 1);
+    // Empty build after filter: NOT EXISTS keeps every probe row.
+    CHECK(scalar_i64("SELECT COUNT(*) FROM sa.big l1 WHERE l1.orderkey < 3 AND NOT EXISTS "
+                     "(SELECT 1 FROM sa.big l2 WHERE l2.orderkey = l1.orderkey AND l2.suppkey = 999);") == 4);
 }

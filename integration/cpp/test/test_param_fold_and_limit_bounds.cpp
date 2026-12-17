@@ -420,6 +420,21 @@ TEST_CASE("integration::cpp::param_fold::index_scan_on_decimal_column_equal_inte
     expect_index_scan(d, "SELECT id FROM m.t WHERE dec = 5;", 2);
 }
 
+// A fractional literal never takes the whole-number shortcut onto the column's type: it meets the
+// DECIMAL key through the exact common type (1.4 vs DECIMAL(4,0) rows 1 and 2 matches neither).
+TEST_CASE("integration::cpp::param_fold::decimal_column_vs_fractional_literal") {
+    auto config = make_test_config(integration_fixture_path("param_fold/dec_fractional"));
+    config.log.level = log_t::level::off;
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+    REQUIRE(ok(d, "CREATE SCHEMA m;"));
+    REQUIRE(ok(d, "CREATE TABLE m.f (x DECIMAL(4,0));"));
+    REQUIRE(ok(d, "INSERT INTO m.f (x) VALUES (1), (2);"));
+    expect_rows(d, "SELECT x FROM m.f WHERE x = 1.4;", 0);
+    expect_rows(d, "SELECT x FROM m.f WHERE x < 1.4;", 1);
+    expect_rows(d, "SELECT x FROM m.f WHERE 1.4 > x;", 1);
+}
+
 // The cast reads the session time zone, so the folded value must be the one the runtime would produce.
 TEST_CASE("integration::cpp::param_fold::timezone_pin_cast_folded_with_the_session_zone") {
     auto config = make_test_config(integration_fixture_path("param_fold/timezone_pin"));

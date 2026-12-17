@@ -586,7 +586,7 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
         auto self = test_probe::probe_table(fd,
                                             fd.ctx(),
                                             components::catalog::well_known_oid::pg_catalog_namespace,
-                                            std::string("pg_class"));
+                                            std::string("pg_class_store"));
         REQUIRE_FALSE(self.found);
         fd.checkpoint(services::wal::id_t{100});
     }
@@ -610,7 +610,7 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
         auto self = test_probe::probe_table(fd2,
                                             fd2.ctx(),
                                             components::catalog::well_known_oid::pg_catalog_namespace,
-                                            std::string("pg_class"));
+                                            std::string("pg_class_store"));
         INFO("an old database must be caught up: pg_class needs its own self-description row");
         REQUIRE(self.found);
         CHECK(self.oid == pg_class);
@@ -647,7 +647,7 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
         auto self = test_probe::probe_table(fd3,
                                             fd3.ctx(),
                                             components::catalog::well_known_oid::pg_catalog_namespace,
-                                            std::string("pg_class"));
+                                            std::string("pg_class_store"));
         CHECK(self.found);
     }
 
@@ -731,7 +731,7 @@ TEST_CASE("services::disk::sysboot::an older catalog gets the pg_catalog views i
     std::filesystem::create_directories(base);
 
     const auto views = components::catalog::pg_catalog_views();
-    REQUIRE(views.size() == 8);
+    REQUIRE(views.size() == 17);
     std::uint64_t pg_class_before = 0;
 
     {

@@ -5,6 +5,7 @@
 #include <components/catalog/catalog_codes.hpp>
 #include <components/catalog/catalog_oids.hpp>
 #include <components/catalog/helpers.hpp>
+#include <components/catalog/information_schema.hpp>
 #include <components/catalog/place.hpp>
 #include <components/compute/kernel_utils.hpp>
 #include <components/context/context.hpp>
@@ -323,25 +324,55 @@ namespace components::operators {
                     co_return;
                 }
                 const auto place_schema = place.value().namespace_oid;
+                // A store's row type is known by its stand-in's name; the stand-in's own row type names nothing
+                // (catalog_stand_ins). An array type follows its element.
+                std::unordered_map<catalog::oid_t, std::string> stand_in_row_types;
+                std::unordered_set<catalog::oid_t> unnamed_row_types;
+                for (const auto& batches : found.value()) {
+                    for (const auto& chunk : batches) {
+                        for (uint64_t row = 0; row < chunk.size(); ++row) {
+                            const auto relation = chunk.get_value<catalog::oid_t>(catalog::pg_type_col::typrelid, row);
+                            const auto type = chunk.get_value<catalog::oid_t>(catalog::pg_type_col::oid, row);
+                            for (const auto& stand_in : catalog::catalog_stand_ins()) {
+                                if (relation == stand_in.view_oid) {
+                                    unnamed_row_types.insert(type);
+                                } else if (relation == stand_in.store_oid) {
+                                    stand_in_row_types.emplace(type, stand_in.name);
+                                }
+                            }
+                        }
+                    }
+                }
                 for (const auto& batches : found.value()) {
                     for (const auto& chunk : batches) {
                         for (uint64_t row = 0; row < chunk.size(); ++row) {
                             namespace col = catalog::pg_type_col;
+                            const auto type_oid = chunk.get_value<catalog::oid_t>(col::oid, row);
+                            const auto type_element = chunk.get_value<catalog::oid_t>(col::typelem, row);
+                            if (unnamed_row_types.contains(type_oid) || unnamed_row_types.contains(type_element)) {
+                                continue;
+                            }
+                            std::string stored_name{chunk.get_value<std::string_view>(col::typname, row)};
+                            if (const auto row_type = stand_in_row_types.find(type_oid);
+                                row_type != stand_in_row_types.end()) {
+                                stored_name = row_type->second;
+                            } else if (const auto element = stand_in_row_types.find(type_element);
+                                       element != stand_in_row_types.end()) {
+                                stored_name = "_" + element->second;
+                            }
                             const auto type_namespace = chunk.get_value<catalog::oid_t>(col::typnamespace, row);
-                            const std::string type_name =
-                                quoted_identifier(chunk.get_value<std::string_view>(col::typname, row));
+                            const std::string type_name = quoted_identifier(stored_name);
                             const bool visible = type_namespace == catalog::well_known_oid::pg_catalog_namespace ||
                                                  type_namespace == place_schema;
                             components::logical_plan::resolved_type_name_t named;
-                            named.oid = chunk.get_value<catalog::oid_t>(col::oid, row);
+                            named.oid = type_oid;
                             named.name =
                                 visible ? type_name : quoted_identifier(schemas[type_namespace]) + "." + type_name;
-                            const auto element = chunk.get_value<catalog::oid_t>(col::typelem, row);
-                            if (element != catalog::INVALID_OID &&
+                            if (type_element != catalog::INVALID_OID &&
                                 chunk.get_value<std::string_view>(col::typcategory, row) == "A") {
-                                named.element = element;
+                                named.element = type_element;
                             }
-                            named.typname = std::string{chunk.get_value<std::string_view>(col::typname, row)};
+                            named.typname = std::move(stored_name);
                             named.namespace_oid = type_namespace;
                             entry.type_names.push_back(std::move(named));
                         }
@@ -390,14 +421,28 @@ namespace components::operators {
                     set_error(classes.error());
                     co_return;
                 }
+                // A store is known by its stand-in's name; the stand-in itself names nothing (catalog_stand_ins).
+                const auto& stand_ins = catalog::catalog_stand_ins();
                 for (const auto& batches : classes.value()) {
                     for (const auto& chunk : batches) {
                         for (uint64_t row = 0; row < chunk.size(); ++row) {
                             namespace col = catalog::pg_class_col;
-                            entry.class_names.push_back(components::logical_plan::resolved_object_name_t{
-                                chunk.get_value<catalog::oid_t>(col::oid, row),
-                                chunk.get_value<catalog::oid_t>(col::relnamespace, row),
-                                std::string{chunk.get_value<std::string_view>(col::relname, row)}});
+                            const auto oid = chunk.get_value<catalog::oid_t>(col::oid, row);
+                            std::string name{chunk.get_value<std::string_view>(col::relname, row)};
+                            bool stand_in_view = false;
+                            for (const auto& stand_in : stand_ins) {
+                                if (stand_in.view_oid == oid) {
+                                    stand_in_view = true;
+                                } else if (stand_in.store_oid == oid) {
+                                    name = stand_in.name;
+                                }
+                            }
+                            if (!stand_in_view) {
+                                entry.class_names.push_back(components::logical_plan::resolved_object_name_t{
+                                    oid,
+                                    chunk.get_value<catalog::oid_t>(col::relnamespace, row),
+                                    std::move(name)});
+                            }
                         }
                     }
                 }

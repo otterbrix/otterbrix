@@ -3,6 +3,7 @@
 #include "catalog_codes.hpp"
 #include "ddl_metadata_builder.hpp"
 #include "system_table_schemas.hpp"
+#include "type_display.hpp"
 
 #include <components/table/column_definition.hpp>
 
@@ -27,13 +28,68 @@ namespace components::catalog {
             std::string objects;
         };
 
-        // A view: its output columns, the pg_catalog relations its body reads, and its body.
+        // A view: its output columns, the pg_catalog relations its body reads, and its body; a view without a body
+        // shows a catalog otterbrix has no rows for, and has none (empty_body).
         struct system_view_t {
             const char* name;
             std::vector<view_column_t> columns;
             std::vector<oid_t> reads;
             std::string (*body)(const shown_t& shown);
         };
+
+        // No rows, of the declared columns.
+        std::string empty_body(const std::vector<view_column_t>& columns) {
+            std::string body{"SELECT "};
+            for (std::size_t at = 0; at < columns.size(); ++at) {
+                if (at > 0) {
+                    body += ", ";
+                }
+                body += "CAST(NULL AS " + format_type_be(columns[at].type) + ") AS " + columns[at].name;
+            }
+            return body + " FROM pg_catalog.pg_namespace WHERE false";
+        }
+
+        std::string body_of(const system_view_t& view, const shown_t& shown) {
+            return view.body ? view.body(shown) : empty_body(view.columns);
+        }
+
+        std::string oid_literal(oid_t oid) { return "CAST(" + std::to_string(static_cast<unsigned>(oid)) + " AS oid)"; }
+
+        // pg_class_store's rows as the relations clients know (catalog_stand_ins): a store named as its stand-in, the
+        // stand-in not listed. A body reads relations from this, never from the store.
+        std::string presented_classes() {
+            std::string relname{"CASE oid"};
+            std::string stand_in_views;
+            for (const auto& stand_in : catalog_stand_ins()) {
+                relname += " WHEN " + oid_literal(stand_in.store_oid) + " THEN '" + stand_in.name + "'";
+                stand_in_views += (stand_in_views.empty() ? "" : ", ") + oid_literal(stand_in.view_oid);
+            }
+            relname += " ELSE relname END";
+            std::string columns;
+            for (const auto& column : find_system_table(well_known_oid::pg_class_table)->columns) {
+                columns += columns.empty() ? "" : ", ";
+                columns += column.name() == "relname" ? "CAST(" + relname + " AS text) AS relname" : column.name();
+            }
+            return "(SELECT " + columns + " FROM pg_catalog.pg_class_store WHERE oid NOT IN (" + stand_in_views + "))";
+        }
+
+        // pg_attribute_store's rows as clients know them: a stand-in's columns are its store's, the store's own are not
+        // listed. A body reads columns from this, never from the store.
+        std::string presented_attributes() {
+            std::string attrelid{"CASE attrelid"};
+            std::string stores;
+            for (const auto& stand_in : catalog_stand_ins()) {
+                attrelid += " WHEN " + oid_literal(stand_in.view_oid) + " THEN " + oid_literal(stand_in.store_oid);
+                stores += (stores.empty() ? "" : ", ") + oid_literal(stand_in.store_oid);
+            }
+            attrelid += " ELSE attrelid END";
+            std::string columns;
+            for (const auto& column : find_system_table(well_known_oid::pg_attribute_table)->columns) {
+                columns += columns.empty() ? "" : ", ";
+                columns += column.name() == "attrelid" ? attrelid + " AS attrelid" : column.name();
+            }
+            return "(SELECT " + columns + " FROM pg_catalog.pg_attribute_store WHERE attrelid NOT IN (" + stores + "))";
+        }
 
         // `text` as an SQL string literal.
         std::string quoted_literal(const std::string& text) {
@@ -114,9 +170,11 @@ namespace components::catalog {
                    "text) AS identity_increment, CAST(NULL AS text) AS identity_maximum, CAST(NULL AS text) AS "
                    "identity_minimum, CAST('NO' AS text) AS identity_cycle, CAST('NEVER' AS text) AS is_generated, "
                    "CAST(NULL AS text) AS generation_expression, CAST(CASE WHEN c.relkind = 'r' THEN 'YES' ELSE 'NO' "
-                   "END AS text) AS is_updatable FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid "
-                   "= a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_type t "
-                   "ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace JOIN "
+                   "END AS text) AS is_updatable FROM " +
+                   presented_attributes() + " a JOIN " + presented_classes() +
+                   " c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN "
+                   "pg_catalog.pg_type t ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = "
+                   "t.typnamespace JOIN "
                    "pg_catalog.pg_database d ON d.oid = n.nspdatabase LEFT JOIN pg_catalog.pg_attrdef ad ON "
                    "ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE a.attnum > 0 AND a.attisdropped = false "
                    "AND c.relkind IN ('r', 'g', 'v', 'm', 'f', 'p') AND " +
@@ -135,28 +193,33 @@ namespace components::catalog {
                    "user_defined_type_schema, CAST(NULL AS text) AS user_defined_type_name, CAST(CASE WHEN "
                    "c.relkind IN ('r', 'g') THEN 'YES' ELSE 'NO' END AS text) AS is_insertable_into, CAST('NO' AS "
                    "text) AS "
-                   "is_typed, CAST(NULL AS text) AS commit_action FROM pg_catalog.pg_class c JOIN "
+                   "is_typed, CAST(NULL AS text) AS commit_action FROM " +
+                   presented_classes() +
+                   " c JOIN "
                    "pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_database d ON d.oid = "
                    "n.nspdatabase WHERE c.relkind IN ('r', 'g', 'v') AND " +
                    shown.objects;
         }
 
         // A constraint `c` (pg_constraint_store) on its relation `r`, in schema `n` of database `d`.
-        constexpr const char* constraint_owner =
-            " FROM pg_catalog.pg_constraint_store c JOIN pg_catalog.pg_class r ON r.oid = c.conrelid JOIN "
-            "pg_catalog.pg_namespace n ON n.oid = r.relnamespace JOIN pg_catalog.pg_database d ON d.oid = "
-            "n.nspdatabase";
+        std::string constraint_owner() {
+            return " FROM pg_catalog.pg_constraint_store c JOIN " + presented_classes() +
+                   " r ON r.oid = c.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace JOIN "
+                   "pg_catalog.pg_database d ON d.oid = n.nspdatabase";
+        }
 
         // The unique constraint a foreign key `c` references, as `u`: the PRIMARY KEY or UNIQUE of the referenced
         // table over the referenced columns; of two over the same columns, the older.
-        constexpr const char* referenced_unique =
-            " LEFT JOIN (SELECT k.oid AS id, min(CAST(q.oid AS bigint)) AS unique_oid FROM "
-            "pg_catalog.pg_constraint_store k JOIN pg_catalog.pg_constraint_store q ON q.conrelid = k.confrelid AND "
-            "q.contype IN ('p', 'u') AND array_to_string(array_sort(string_to_array(q.conkey, ',')), ',') = "
-            "array_to_string(array_sort(string_to_array(k.confkey, ',')), ',') WHERE k.contype = 'f' GROUP BY k.oid) "
-            "uk ON uk.id = c.oid LEFT JOIN pg_catalog.pg_constraint_store u ON CAST(u.oid AS bigint) = uk.unique_oid "
-            "LEFT JOIN pg_catalog.pg_class ur ON ur.oid = u.conrelid LEFT JOIN pg_catalog.pg_namespace un ON un.oid = "
-            "ur.relnamespace";
+        std::string referenced_unique() {
+            return " LEFT JOIN (SELECT k.oid AS id, min(CAST(q.oid AS bigint)) AS unique_oid FROM "
+                   "pg_catalog.pg_constraint_store k JOIN pg_catalog.pg_constraint_store q ON q.conrelid = k.confrelid "
+                   "AND q.contype IN ('p', 'u') AND array_to_string(array_sort(string_to_array(q.conkey, ',')), ',') = "
+                   "array_to_string(array_sort(string_to_array(k.confkey, ',')), ',') WHERE k.contype = 'f' GROUP BY "
+                   "k.oid) uk ON uk.id = c.oid LEFT JOIN pg_catalog.pg_constraint_store u ON CAST(u.oid AS bigint) = "
+                   "uk.unique_oid LEFT JOIN " +
+                   presented_classes() +
+                   " ur ON ur.oid = u.conrelid LEFT JOIN pg_catalog.pg_namespace un ON un.oid = ur.relnamespace";
+        }
 
         // PostgreSQL 18's table_constraints: a NOT NULL constraint shows as CHECK; none is deferrable.
         std::string table_constraints_body(const shown_t& shown) {
@@ -169,7 +232,7 @@ namespace components::catalog {
                    "'FOREIGN KEY' ELSE 'CHECK' END AS text) AS constraint_type, CAST('NO' AS text) AS is_deferrable, "
                    "CAST('NO' AS text) AS initially_deferred, CAST('YES' AS text) AS enforced, CAST(CASE WHEN "
                    "c.contype = 'u' THEN 'YES' ELSE NULL END AS text) AS nulls_distinct" +
-                   constraint_owner + " WHERE r.relkind IN ('r', 'g', 'p') AND " + shown.objects;
+                   constraint_owner() + " WHERE r.relkind IN ('r', 'g', 'p') AND " + shown.objects;
         }
 
         // PostgreSQL 18's key_column_usage: a row per column of a PRIMARY KEY, UNIQUE or FOREIGN KEY, at its place in
@@ -185,10 +248,10 @@ namespace components::catalog {
                    "array_position(string_to_array(u.conkey, ','), split_part(c.confkey, ',', array_position("
                    "string_to_array(c.conkey, ','), CAST(a.attoid AS text)))) ELSE NULL END AS integer) AS "
                    "position_in_unique_constraint" +
-                   constraint_owner +
-                   " JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND CAST(a.attoid AS text) = "
+                   constraint_owner() + " JOIN " + presented_attributes() +
+                   " a ON a.attrelid = c.conrelid AND CAST(a.attoid AS text) = "
                    "ANY(string_to_array(c.conkey, ','))" +
-                   referenced_unique + " WHERE c.contype IN ('p', 'u', 'f') AND r.relkind IN ('r', 'g', 'p') AND " +
+                   referenced_unique() + " WHERE c.contype IN ('p', 'u', 'f') AND r.relkind IN ('r', 'g', 'p') AND " +
                    shown.objects;
         }
 
@@ -204,8 +267,8 @@ namespace components::catalog {
                    " END AS text) AS unique_constraint_catalog, CAST(un.nspname AS text) AS unique_constraint_schema, "
                    "CAST(u.conname AS text) AS unique_constraint_name, CAST(CASE c.confmatchtype WHEN 'f' THEN 'FULL' "
                    "WHEN 'p' THEN 'PARTIAL' ELSE 'NONE' END AS text) AS match_option, CAST(CASE c.confupdtype" +
-                   rule + " AS update_rule, CAST(CASE c.confdeltype" + rule + " AS delete_rule" + constraint_owner +
-                   referenced_unique + " WHERE c.contype = 'f' AND r.relkind IN ('r', 'g', 'p') AND " + shown.objects;
+                   rule + " AS update_rule, CAST(CASE c.confdeltype" + rule + " AS delete_rule" + constraint_owner() +
+                   referenced_unique() + " WHERE c.contype = 'f' AND r.relkind IN ('r', 'g', 'p') AND " + shown.objects;
         }
 
         const std::vector<system_view_t>& system_views() {
@@ -351,7 +414,10 @@ namespace components::catalog {
                    std::string{well_known_oid::default_role_name} +
                    "' AS text) AS tableowner, CAST(NULL AS text) AS tablespace, CAST(ix.id IS NOT NULL AS boolean) "
                    "AS hasindexes, CAST(false AS boolean) AS hasrules, CAST(false AS boolean) AS hastriggers, "
-                   "CAST(false AS boolean) AS rowsecurity FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                   "CAST(false AS boolean) AS rowsecurity FROM " +
+                   presented_classes() +
+                   " c JOIN "
+                   "pg_catalog.pg_namespace n "
                    "ON n.oid = c.relnamespace" +
                    std::string{indexed_relations} +
                    " WHERE c.relkind IN ('r','p') AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
@@ -361,8 +427,9 @@ namespace components::catalog {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS viewname, "
                    "CAST('" +
                    std::string{well_known_oid::default_role_name} +
-                   "' AS text) AS viewowner, CAST(pg_get_viewdef(c.oid) AS text) AS definition FROM "
-                   "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
+                   "' AS text) AS viewowner, CAST(pg_get_viewdef(c.oid) AS text) AS definition FROM " +
+                   presented_classes() +
+                   " c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
                    "c.relkind = 'v' AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'";
         }
 
@@ -373,7 +440,10 @@ namespace components::catalog {
                    std::string{well_known_oid::default_role_name} +
                    "' AS text) AS matviewowner, CAST(NULL AS text) AS tablespace, CAST(ix.id IS NOT NULL AS "
                    "boolean) AS hasindexes, CAST(NULL AS boolean) AS ispopulated, CAST(pg_get_viewdef(c.oid) AS text) "
-                   "AS definition FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace" +
+                   "AS definition FROM " +
+                   presented_classes() +
+                   " c JOIN pg_catalog.pg_namespace n ON n.oid = "
+                   "c.relnamespace" +
                    std::string{indexed_relations} + " WHERE c.relkind = 'm'";
         }
 
@@ -381,8 +451,13 @@ namespace components::catalog {
         std::string pg_indexes_body(const shown_t&) {
             return "SELECT CAST(n.nspname AS text) AS schemaname, CAST(c.relname AS text) AS tablename, CAST(i.relname "
                    "AS text) AS indexname, CAST(NULL AS text) AS tablespace, CAST(pg_get_indexdef(x.indexrelid) AS "
-                   "text) AS indexdef FROM pg_catalog.pg_index_store x JOIN pg_catalog.pg_class c ON c.oid = "
-                   "x.indrelid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid JOIN pg_catalog.pg_namespace n ON "
+                   "text) AS indexdef FROM pg_catalog.pg_index_store x JOIN " +
+                   presented_classes() +
+                   " c ON c.oid = "
+                   "x.indrelid JOIN " +
+                   presented_classes() +
+                   " i ON i.oid = x.indexrelid JOIN "
+                   "pg_catalog.pg_namespace n ON "
                    "n.oid = c.relnamespace WHERE c.relkind IN ('r', 'm', 'p', 'g')";
         }
 
@@ -395,7 +470,9 @@ namespace components::catalog {
                    "' AS text) AS sequenceowner, CAST('bigint' AS text) AS data_type, s.seqstart AS start_value, "
                    "s.seqmin AS min_value, s.seqmax AS max_value, s.seqincrement AS increment_by, s.seqcycle AS "
                    "cycle, CAST(1 AS bigint) AS cache_size, CAST(NULL AS bigint) AS last_value FROM "
-                   "pg_catalog.pg_sequence s JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid JOIN "
+                   "pg_catalog.pg_sequence s JOIN " +
+                   presented_classes() +
+                   " c ON c.oid = s.seqrelid JOIN "
                    "pg_catalog.pg_namespace n ON n.oid = c.relnamespace";
         }
 
@@ -411,9 +488,9 @@ namespace components::catalog {
         std::string attnums_of(const char* table, const char* id, const char* list, const char* relation) {
             const std::string attoids = "string_to_array(s." + std::string{list} + ", ',')";
             return "(SELECT s." + std::string{id} + " AS id, array_agg(a.attnum ORDER BY array_position(" + attoids +
-                   ", CAST(a.attoid AS text))) AS keys FROM pg_catalog." + table +
-                   " s JOIN pg_catalog.pg_attribute a ON a.attrelid = s." + relation +
-                   " AND CAST(a.attoid AS text) = ANY(" + attoids + ") GROUP BY s." + id + ")";
+                   ", CAST(a.attoid AS text))) AS keys FROM pg_catalog." + table + " s JOIN " + presented_attributes() +
+                   " a ON a.attrelid = s." + relation + " AND CAST(a.attoid AS text) = ANY(" + attoids +
+                   ") GROUP BY s." + id + ")";
         }
 
         // PostgreSQL's conkey/confkey: the attnums of the key columns, int4[] (PostgreSQL int2[]).
@@ -425,12 +502,66 @@ namespace components::catalog {
                    attnums_of("pg_constraint_store", "oid", "confkey", "confrelid") + " f ON f.id = c.oid";
         }
 
-        // PostgreSQL's indkey: the attnums of the key columns, int4[] (PostgreSQL int2vector).
+        // PostgreSQL's indkey: the attnums of the key columns, int4[] (PostgreSQL int2vector). No index is unique,
+        // primary, an exclusion or on expressions; every key column is a key column (no INCLUDE).
         std::string pg_index_body(const shown_t&) {
-            return "SELECT i.indexrelid, i.indrelid, k.keys AS indkey, i.indisvalid, i.indtype FROM "
-                   "pg_catalog.pg_index_store i LEFT JOIN " +
+            return "SELECT i.indexrelid, i.indrelid, CAST(coalesce(array_length(k.keys, 1), 0) AS smallint) AS "
+                   "indnatts, CAST(coalesce(array_length(k.keys, 1), 0) AS smallint) AS indnkeyatts, CAST(false AS "
+                   "boolean) AS indisunique, CAST(false AS boolean) AS indnullsnotdistinct, CAST(false AS boolean) AS "
+                   "indisprimary, CAST(false AS boolean) AS indisexclusion, CAST(true AS boolean) AS indimmediate, "
+                   "CAST(false AS boolean) AS indisclustered, i.indisvalid, CAST(false AS boolean) AS indcheckxmin, "
+                   "i.indisvalid AS indisready, CAST(true AS boolean) AS indislive, CAST(false AS boolean) AS "
+                   "indisreplident, k.keys AS indkey, CAST(NULL AS oid[]) AS indcollation, CAST(NULL AS oid[]) AS "
+                   "indclass, CAST(NULL AS smallint[]) AS indoption, CAST(NULL AS text) AS indexprs, CAST(NULL AS "
+                   "text) AS indpred, i.indtype FROM pg_catalog.pg_index_store i LEFT JOIN " +
                    attnums_of("pg_index_store", "indexrelid", "indkey", "indrelid") + " k ON k.id = i.indexrelid";
         }
+
+        // PostgreSQL 18's pg_class, then otterbrix's relstoragemode. relnatts counts the columns ever added (a dropped
+        // one keeps its attnum), relhasindex reads pg_index, relchecks the CHECK constraints; a view and a
+        // materialized view have their rule. Nothing records whether REFRESH filled a materialized view
+        // (relispopulated NULL), nor any size (relpages 0, reltuples -1: never counted).
+        std::string pg_class_body(const shown_t&) {
+            return "SELECT c.oid, c.relname, c.relnamespace, c.reltype, CAST(0 AS oid) AS reloftype, CAST(" +
+                   std::to_string(static_cast<unsigned>(well_known_oid::bootstrap_role)) +
+                   " AS oid) AS relowner, CAST(0 AS oid) AS relam, CAST(0 AS oid) AS relfilenode, CAST(0 AS oid) AS "
+                   "reltablespace, CAST(0 AS integer) AS relpages, CAST(-1 AS real) AS reltuples, CAST(0 AS integer) "
+                   "AS relallvisible, CAST(0 AS oid) AS reltoastrelid, CAST(ix.id IS NOT NULL AS boolean) AS "
+                   "relhasindex, CAST(false AS boolean) AS relisshared, CAST('p' AS text) AS relpersistence, "
+                   "c.relkind, CAST(coalesce(na.columns, 0) AS smallint) AS relnatts, CAST(coalesce(ck.checks, 0) AS "
+                   "smallint) AS relchecks, CAST(c.relkind IN ('v', 'm') AS boolean) AS relhasrules, CAST(false AS "
+                   "boolean) AS relhastriggers, CAST(false AS boolean) AS relhassubclass, CAST(false AS boolean) AS "
+                   "relrowsecurity, CAST(false AS boolean) AS relforcerowsecurity, CAST(CASE WHEN c.relkind = 'm' THEN "
+                   "NULL ELSE true END AS boolean) AS relispopulated, CAST('d' AS text) AS relreplident, "
+                   "c.relispartition, CAST(0 AS oid) AS relrewrite, CAST(NULL AS text[]) AS relacl, CAST(NULL AS "
+                   "text[]) AS reloptions, CAST(NULL AS text) AS relpartbound, c.relstoragemode FROM " +
+                   presented_classes() + " c" + std::string{indexed_relations} +
+                   " LEFT JOIN (SELECT attrelid AS id, count(*) AS columns FROM " + presented_attributes() +
+                   " p WHERE attnum > 0 GROUP BY attrelid) na ON na.id = c.oid LEFT JOIN (SELECT conrelid AS id, "
+                   "count(*) AS checks FROM pg_catalog.pg_constraint_store WHERE contype = 'c' GROUP BY conrelid) ck "
+                   "ON ck.id = c.oid";
+        }
+
+        // PostgreSQL 18's pg_attribute, then otterbrix's own columns. attlen and attbyval are the type's (NULL for a
+        // column of no pg_type row); there are no identity, generated or inherited columns, and no collations.
+        std::string pg_attribute_body(const shown_t&) {
+            return "SELECT a.attrelid, a.attname, a.atttypid, t.typlen AS attlen, a.attnum, CAST(NULL AS integer) AS "
+                   "attcacheoff, a.atttypmod, a.attndims, t.typbyval AS attbyval, a.attnotnull, a.atthasdefault, "
+                   "CAST(false AS boolean) AS atthasmissing, CAST('' AS text) AS attidentity, CAST('' AS text) AS "
+                   "attgenerated, a.attisdropped, CAST(true AS boolean) AS attislocal, CAST(0 AS smallint) AS "
+                   "attinhcount, CAST(NULL AS smallint) AS attstattarget, CAST(0 AS oid) AS attcollation, CAST(NULL "
+                   "AS text[]) AS attacl, CAST(NULL AS text[]) AS attoptions, a.attoid, a.atttypspec, "
+                   "a.added_at_commit_id, a.dropped_at_commit_id FROM " +
+                   presented_attributes() +
+                   " a LEFT JOIN "
+                   "pg_catalog.pg_type t ON t.oid = a.atttypid";
+        }
+
+        types::complex_logical_type oid_list() { return types::complex_logical_type::create_list(logical_type::OID); }
+        types::complex_logical_type smallint_list() {
+            return types::complex_logical_type::create_list(logical_type::SMALLINT);
+        }
+        types::complex_logical_type text_list() { return types::complex_logical_type::create_list(logical_type::TEXT); }
 
         const std::vector<system_view_t>& pg_catalog_system_views() {
             static const std::vector<system_view_t> views{
@@ -494,8 +625,25 @@ namespace components::catalog {
                 {"pg_index",
                  {{"indexrelid", logical_type::OID},
                   {"indrelid", logical_type::OID},
-                  {"indkey", types::complex_logical_type::create_list(logical_type::INTEGER)},
+                  {"indnatts", logical_type::SMALLINT},
+                  {"indnkeyatts", logical_type::SMALLINT},
+                  {"indisunique", logical_type::BOOLEAN},
+                  {"indnullsnotdistinct", logical_type::BOOLEAN},
+                  {"indisprimary", logical_type::BOOLEAN},
+                  {"indisexclusion", logical_type::BOOLEAN},
+                  {"indimmediate", logical_type::BOOLEAN},
+                  {"indisclustered", logical_type::BOOLEAN},
                   {"indisvalid", logical_type::BOOLEAN},
+                  {"indcheckxmin", logical_type::BOOLEAN},
+                  {"indisready", logical_type::BOOLEAN},
+                  {"indislive", logical_type::BOOLEAN},
+                  {"indisreplident", logical_type::BOOLEAN},
+                  {"indkey", types::complex_logical_type::create_list(logical_type::INTEGER)},
+                  {"indcollation", oid_list()},
+                  {"indclass", oid_list()},
+                  {"indoption", smallint_list()},
+                  {"indexprs", logical_type::TEXT},
+                  {"indpred", logical_type::TEXT},
                   {"indtype", logical_type::TEXT}},
                  {well_known_oid::pg_index_table, well_known_oid::pg_attribute_table},
                  &pg_index_body},
@@ -523,6 +671,151 @@ namespace components::catalog {
                   well_known_oid::pg_class_table,
                   well_known_oid::pg_namespace_table},
                  &pg_sequences_body},
+                {"pg_class",
+                 {{"oid", logical_type::OID},
+                  {"relname", logical_type::TEXT},
+                  {"relnamespace", logical_type::OID},
+                  {"reltype", logical_type::OID},
+                  {"reloftype", logical_type::OID},
+                  {"relowner", logical_type::OID},
+                  {"relam", logical_type::OID},
+                  {"relfilenode", logical_type::OID},
+                  {"reltablespace", logical_type::OID},
+                  {"relpages", logical_type::INTEGER},
+                  {"reltuples", logical_type::FLOAT},
+                  {"relallvisible", logical_type::INTEGER},
+                  {"reltoastrelid", logical_type::OID},
+                  {"relhasindex", logical_type::BOOLEAN},
+                  {"relisshared", logical_type::BOOLEAN},
+                  {"relpersistence", logical_type::TEXT},
+                  {"relkind", logical_type::TEXT},
+                  {"relnatts", logical_type::SMALLINT},
+                  {"relchecks", logical_type::SMALLINT},
+                  {"relhasrules", logical_type::BOOLEAN},
+                  {"relhastriggers", logical_type::BOOLEAN},
+                  {"relhassubclass", logical_type::BOOLEAN},
+                  {"relrowsecurity", logical_type::BOOLEAN},
+                  {"relforcerowsecurity", logical_type::BOOLEAN},
+                  {"relispopulated", logical_type::BOOLEAN},
+                  {"relreplident", logical_type::TEXT},
+                  {"relispartition", logical_type::BOOLEAN},
+                  {"relrewrite", logical_type::OID},
+                  {"relacl", text_list()},
+                  {"reloptions", text_list()},
+                  {"relpartbound", logical_type::TEXT},
+                  {"relstoragemode", logical_type::TEXT}},
+                 {well_known_oid::pg_class_table,
+                  well_known_oid::pg_index_table,
+                  well_known_oid::pg_attribute_table,
+                  well_known_oid::pg_constraint_table},
+                 &pg_class_body},
+                {"pg_attribute",
+                 {{"attrelid", logical_type::OID},
+                  {"attname", logical_type::TEXT},
+                  {"atttypid", logical_type::OID},
+                  {"attlen", logical_type::SMALLINT},
+                  {"attnum", logical_type::INTEGER},
+                  {"attcacheoff", logical_type::INTEGER},
+                  {"atttypmod", logical_type::INTEGER},
+                  {"attndims", logical_type::SMALLINT},
+                  {"attbyval", logical_type::BOOLEAN},
+                  {"attnotnull", logical_type::BOOLEAN},
+                  {"atthasdefault", logical_type::BOOLEAN},
+                  {"atthasmissing", logical_type::BOOLEAN},
+                  {"attidentity", logical_type::TEXT},
+                  {"attgenerated", logical_type::TEXT},
+                  {"attisdropped", logical_type::BOOLEAN},
+                  {"attislocal", logical_type::BOOLEAN},
+                  {"attinhcount", logical_type::SMALLINT},
+                  {"attstattarget", logical_type::SMALLINT},
+                  {"attcollation", logical_type::OID},
+                  {"attacl", text_list()},
+                  {"attoptions", text_list()},
+                  {"attoid", logical_type::OID},
+                  {"atttypspec", logical_type::TEXT},
+                  {"added_at_commit_id", logical_type::BIGINT},
+                  {"dropped_at_commit_id", logical_type::BIGINT}},
+                 {well_known_oid::pg_attribute_table, well_known_oid::pg_type_table},
+                 &pg_attribute_body},
+                // Catalogs psql reads that otterbrix has no rows for: no inheritance, triggers, row security
+                // policies, publications or extended statistics.
+                {"pg_inherits",
+                 {{"inhrelid", logical_type::OID},
+                  {"inhparent", logical_type::OID},
+                  {"inhseqno", logical_type::INTEGER},
+                  {"inhdetachpending", logical_type::BOOLEAN}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
+                {"pg_trigger",
+                 {{"oid", logical_type::OID},
+                  {"tgrelid", logical_type::OID},
+                  {"tgparentid", logical_type::OID},
+                  {"tgname", logical_type::TEXT},
+                  {"tgfoid", logical_type::OID},
+                  {"tgtype", logical_type::SMALLINT},
+                  {"tgenabled", logical_type::TEXT},
+                  {"tgisinternal", logical_type::BOOLEAN},
+                  {"tgconstrrelid", logical_type::OID},
+                  {"tgconstrindid", logical_type::OID},
+                  {"tgconstraint", logical_type::OID},
+                  {"tgdeferrable", logical_type::BOOLEAN},
+                  {"tginitdeferred", logical_type::BOOLEAN},
+                  {"tgnargs", logical_type::SMALLINT},
+                  {"tgattr", smallint_list()},
+                  {"tgargs", logical_type::TEXT},
+                  {"tgqual", logical_type::TEXT},
+                  {"tgoldtable", logical_type::TEXT},
+                  {"tgnewtable", logical_type::TEXT}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
+                {"pg_policy",
+                 {{"oid", logical_type::OID},
+                  {"polname", logical_type::TEXT},
+                  {"polrelid", logical_type::OID},
+                  {"polcmd", logical_type::TEXT},
+                  {"polpermissive", logical_type::BOOLEAN},
+                  {"polroles", oid_list()},
+                  {"polqual", logical_type::TEXT},
+                  {"polwithcheck", logical_type::TEXT}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
+                {"pg_publication",
+                 {{"oid", logical_type::OID},
+                  {"pubname", logical_type::TEXT},
+                  {"pubowner", logical_type::OID},
+                  {"puballtables", logical_type::BOOLEAN},
+                  {"pubinsert", logical_type::BOOLEAN},
+                  {"pubupdate", logical_type::BOOLEAN},
+                  {"pubdelete", logical_type::BOOLEAN},
+                  {"pubtruncate", logical_type::BOOLEAN},
+                  {"pubviaroot", logical_type::BOOLEAN},
+                  {"pubgencols", logical_type::TEXT}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
+                {"pg_publication_rel",
+                 {{"oid", logical_type::OID},
+                  {"prpubid", logical_type::OID},
+                  {"prrelid", logical_type::OID},
+                  {"prqual", logical_type::TEXT},
+                  {"prattrs", smallint_list()}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
+                {"pg_publication_namespace",
+                 {{"oid", logical_type::OID}, {"pnpubid", logical_type::OID}, {"pnnspid", logical_type::OID}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
+                {"pg_statistic_ext",
+                 {{"oid", logical_type::OID},
+                  {"stxrelid", logical_type::OID},
+                  {"stxname", logical_type::TEXT},
+                  {"stxnamespace", logical_type::OID},
+                  {"stxowner", logical_type::OID},
+                  {"stxkeys", smallint_list()},
+                  {"stxstattarget", logical_type::SMALLINT},
+                  {"stxkind", text_list()},
+                  {"stxexprs", logical_type::TEXT}},
+                 {well_known_oid::pg_namespace_table},
+                 nullptr},
             };
             return views;
         }
@@ -555,7 +848,7 @@ namespace components::catalog {
         const auto shown = shown_by(database, database_oid);
         for (const auto& view : system_views()) {
             if (view.name == view_name) {
-                return view.body(shown);
+                return body_of(view, shown);
             }
         }
         return {};
@@ -638,7 +931,7 @@ namespace components::catalog {
                                                namespace_oid,
                                                rule_oid,
                                                name,
-                                               view.body(shown),
+                                               body_of(view, shown),
                                                relkind::view,
                                                oid_batch);
             writes.insert(writes.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));
@@ -662,6 +955,28 @@ namespace components::catalog {
             offset += oids_per_view + view.columns.size();
         }
         return views;
+    }
+
+    oid_t pg_catalog_view_oid(std::string_view name) {
+        for (const auto& view : pg_catalog_views()) {
+            if (view.name == name) {
+                return oid_t{static_cast<unsigned>(FIRST_PG_CATALOG_VIEW_OID) + static_cast<unsigned>(view.oid_offset)};
+            }
+        }
+        return INVALID_OID;
+    }
+
+    const std::vector<catalog_stand_in_t>& catalog_stand_ins() {
+        static const std::vector<catalog_stand_in_t> stand_ins = [] {
+            std::vector<catalog_stand_in_t> found;
+            for (const auto& view : pg_catalog_views()) {
+                if (const auto* store = find_system_table_by_name(view.name + "_store")) {
+                    found.push_back({view.name, pg_catalog_view_oid(view.name), store->relation_oid});
+                }
+            }
+            return found;
+        }();
+        return stand_ins;
     }
 
     core::result_wrapper_t<std::vector<catalog_write_t>>
@@ -718,7 +1033,7 @@ namespace components::catalog {
                                                namespace_oid,
                                                rule_oid,
                                                name,
-                                               view.body(shown_t{}),
+                                               body_of(view, shown_t{}),
                                                relkind::view,
                                                oid_batch);
             writes.insert(writes.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));

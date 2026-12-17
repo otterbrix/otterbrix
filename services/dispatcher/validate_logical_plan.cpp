@@ -96,13 +96,15 @@ namespace services::dispatcher {
             return out;
         }
 
-        // A node that is no source element leaves its columns' ids as its inputs set them.
+        // A node that is no source element leaves its columns' ids as its inputs set them. One that is (a view, a
+        // subquery in FROM) is a new input: the joins inside it are not the outer query's, and their ids may be.
         void stamp_source_element(named_schema& schema, components::expressions::source_element_id_t source_element) {
             if (source_element == components::expressions::NO_SOURCE_ELEMENT) {
                 return;
             }
             for (auto& column : schema) {
                 column.source_element = source_element;
+                column.joined_inputs.clear();
             }
         }
 

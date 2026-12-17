@@ -6,6 +6,7 @@
 #include <components/catalog/catalog_codes.hpp>
 #include <components/catalog/catalog_oids.hpp>
 #include <components/catalog/helpers.hpp>
+#include <components/catalog/information_schema.hpp>
 #include <components/catalog/system_table_schemas.hpp>
 #include <components/context/context.hpp>
 #include <components/logical_plan/node_catalog_resolve.hpp>
@@ -55,14 +56,17 @@ namespace components::operators {
             return cols;
         }
 
-        // pg_catalog holds exactly the system tables (CREATE in it is refused), so a bare name's first look reads
-        // nothing.
-        const catalog::system_table_def_t* bare_system_table(const components::logical_plan::resolve_entry_t& entry) {
+        // pg_catalog holds exactly the system tables and its views (CREATE in it is refused), so a bare name's first
+        // look reads nothing. INVALID_OID when the name is qualified or pg_catalog has no such relation.
+        catalog::oid_t bare_pg_catalog_relation(const components::logical_plan::resolve_entry_t& entry) {
             if (!entry.written.connection.t.empty() || !entry.written.database.t.empty() ||
                 !entry.written.schema.t.empty()) {
-                return nullptr;
+                return catalog::INVALID_OID;
             }
-            return catalog::find_system_table_by_name(entry.written.collection.t);
+            if (const auto* system = catalog::find_system_table_by_name(entry.written.collection.t)) {
+                return system->relation_oid;
+            }
+            return catalog::pg_catalog_view_oid(entry.written.collection.t);
         }
 
     } // namespace
@@ -118,9 +122,10 @@ namespace components::operators {
                         co_return;
                     }
                     table_oid = found.value();
-                } else if (const auto* system = bare_system_table(entry)) {
+                } else if (const auto pg_catalog_oid = bare_pg_catalog_relation(entry);
+                           pg_catalog_oid != catalog::INVALID_OID) {
                     // PostgreSQL 18 namespace.c: a bare name looks in pg_catalog before the search path.
-                    table_oid = system->relation_oid;
+                    table_oid = pg_catalog_oid;
                     entry.database_oid = catalog::well_known_oid::main_database;
                     where = catalog::place_t{core::connection_name_t{},
                                              core::dbname_t{std::string{catalog::well_known_oid::main_database_name}},

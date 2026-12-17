@@ -2,6 +2,7 @@
 
 #include "conjunct_utils.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <string>
@@ -177,37 +178,106 @@ namespace components::planner::optimizer {
             return {true, in};
         }
 
-        bool filter_supported_through_identity_select(const node_select_t& sel,
-                                                      const std::set<std::string>& filter_cols,
-                                                      const std::set<std::string>& input_cols) {
+        // The input column the select passes unchanged to the output a key addresses, else nullptr. A key of a plan
+        // validate_schema has not stamped addresses its output by name.
+        const key_t* identity_input_of(const node_select_t& sel, const key_t& key) {
             const auto& exprs = sel.expressions();
-            const size_t hidden = sel.hidden_count;
-            if (exprs.size() < hidden) {
-                return false;
+            if (exprs.size() < sel.hidden_count) {
+                return nullptr;
             }
-            const size_t visible = exprs.size() - hidden;
+            const size_t visible = exprs.size() - sel.hidden_count;
+            size_t ordinal = visible;
+            if (!key.path().empty()) {
+                ordinal = key.path()[0];
+            } else {
+                for (size_t index = 0; index < visible && ordinal == visible; ++index) {
+                    if (exprs[index]->group() == expression_group::scalar &&
+                        static_cast<const scalar_expression_t*>(exprs[index].get())->key().as_string() ==
+                            key.as_string()) {
+                        ordinal = index;
+                    }
+                }
+            }
+            if (ordinal >= visible || exprs[ordinal]->group() != expression_group::scalar) {
+                return nullptr;
+            }
+            const auto probe =
+                probe_identity_output(static_cast<const scalar_expression_t*>(exprs[ordinal].get()), key.as_string());
+            if (probe.source == nullptr || (!key.path().empty() && probe.source->path().empty())) {
+                return nullptr;
+            }
+            return probe.source;
+        }
 
-            for (const auto& col : filter_cols) {
-                if (input_cols.find(col) == input_cols.end()) {
-                    return false;
-                }
-                bool ok_for_col = false;
-                for (size_t i = 0; i < visible; ++i) {
-                    const auto& expr = exprs[i];
-                    if (expr->group() != expression_group::scalar) {
-                        return false;
+        // The input column a plain group key (no operand, not an aggregate) passes to the output a key addresses, else
+        // nullptr. Rows of one group share it, so a filter on it holds before the grouping as after.
+        const key_t* group_input_of(const node_group_t& group, const key_t& key) {
+            const auto& exprs = group.expressions();
+            size_t ordinal = exprs.size();
+            if (!key.path().empty()) {
+                ordinal = key.path()[0];
+            } else {
+                for (size_t index = 0; index < exprs.size() && ordinal == exprs.size(); ++index) {
+                    if (exprs[index]->group() == expression_group::scalar &&
+                        static_cast<const scalar_expression_t*>(exprs[index].get())->key().as_string() ==
+                            key.as_string()) {
+                        ordinal = index;
                     }
-                    auto probe = probe_identity_output(static_cast<const scalar_expression_t*>(expr.get()), col);
-                    if (probe.source != nullptr) {
-                        ok_for_col = true;
-                        break;
-                    }
-                }
-                if (!ok_for_col) {
-                    return false;
                 }
             }
-            return true;
+            if (ordinal >= exprs.size() || exprs[ordinal]->group() != expression_group::scalar) {
+                return nullptr;
+            }
+            const auto* field = static_cast<const scalar_expression_t*>(exprs[ordinal].get());
+            if (field->type() != scalar_type::group_field || !field->params().empty() ||
+                (!key.path().empty() && field->key().path().empty())) {
+                return nullptr;
+            }
+            return &field->key();
+        }
+
+        // The stages of a derived table a filter moves below to run on its input: its select, then its group.
+        struct moved_below_t {
+            const node_select_t* select = nullptr;
+            const node_group_t* group = nullptr;
+        };
+
+        const key_t* input_key_of(const moved_below_t& below, const key_t& key) {
+            const key_t* at = &key;
+            if (below.select != nullptr) {
+                at = identity_input_of(*below.select, *at);
+            }
+            if (at != nullptr && below.group != nullptr) {
+                at = group_input_of(*below.group, *at);
+            }
+            return at;
+        }
+
+        // A filter moved below stages reads their input: every key must address a column they pass through unchanged.
+        bool filter_passes(const moved_below_t& below, const expression_ptr& filter) {
+            bool passes = true;
+            for_each_referenced_key(filter, [&](const key_t& key) {
+                if (input_key_of(below, key) == nullptr) {
+                    passes = false;
+                }
+            });
+            return passes;
+        }
+
+        // Re-addresses a filter that passes (filter_passes) to the stages' input; an unstamped key stays addressed by
+        // name.
+        void rebase_below(const moved_below_t& below, const expression_ptr& filter) {
+            for_each_referenced_key(filter, [&](key_t& key) {
+                if (key.path().empty()) {
+                    return;
+                }
+                const auto& input_path = input_key_of(below, key)->path();
+                std::pmr::vector<size_t> path{key.resource()};
+                path.reserve(input_path.size() + key.path().size() - 1);
+                path.insert(path.end(), input_path.begin(), input_path.end());
+                path.insert(path.end(), key.path().begin() + 1, key.path().end());
+                key.set_path(std::move(path));
+            });
         }
 
         // Predicate evaluation reads columns by path index against the base scan chunk, so a push is sound
@@ -677,41 +747,65 @@ namespace components::planner::optimizer {
                 bool source_has_group = false;
                 bool source_has_match = false;
                 bool source_has_select = false;
-                for (size_t i = 1; i < source_agg->children().size(); ++i) {
+                const node_select_t* source_select = nullptr;
+                // Each child by its type: the aggregate of a table has no source child, its stages start at 0.
+                for (size_t i = 0; i < source_agg->children().size(); ++i) {
                     if (source_agg->children()[i]->type() == node_type::sort_t)
                         source_has_sort = true;
                     if (source_agg->children()[i]->type() == node_type::group_t)
                         source_has_group = true;
                     if (source_agg->children()[i]->type() == node_type::match_t)
                         source_has_match = true;
-                    if (source_agg->children()[i]->type() == node_type::select_t)
+                    if (source_agg->children()[i]->type() == node_type::select_t) {
                         source_has_select = true;
+                        source_select = static_cast<const node_select_t*>(source_agg->children()[i].get());
+                    }
+                }
+                // A filter does not commute with LIMIT, HAVING or DISTINCT: it stays above them.
+                if (source_agg->is_distinct() ||
+                    std::any_of(source_agg->children().begin(), source_agg->children().end(), [](const auto& c) {
+                        return c->type() == node_type::limit_t || c->type() == node_type::having_t;
+                    })) {
+                    return node;
                 }
 
                 if (source_has_sort && !source_has_group && !source_has_match) {
-                    source_agg->append_child(match_child);
-                    return pushed_into_source();
+                    // Below the source's select the filter reads the select's input.
+                    const node_select_t* sort_select = nullptr;
+                    for (const auto& child : source_agg->children()) {
+                        if (child->type() == node_type::select_t) {
+                            sort_select = static_cast<const node_select_t*>(child.get());
+                        }
+                    }
+                    if (sort_select == nullptr) {
+                        source_agg->append_child(match_child);
+                        return pushed_into_source();
+                    }
+                    if (!match_child->expressions().empty() &&
+                        filter_passes(moved_below_t{sort_select, nullptr}, match_child->expressions()[0])) {
+                        rebase_below(moved_below_t{sort_select, nullptr}, match_child->expressions()[0]);
+                        source_agg->append_child(match_child);
+                        return pushed_into_source();
+                    }
                 }
 
                 if (source_has_select && !source_has_sort && !source_has_group && !source_has_match) {
                     node_ptr src_select_wrapped = nullptr;
-                    for (size_t i = 1; i < source_agg->children().size(); ++i) {
+                    for (size_t i = 0; i < source_agg->children().size(); ++i) {
                         if (source_agg->children()[i]->type() == node_type::select_t) {
                             src_select_wrapped = source_agg->children()[i];
                             break;
                         }
                     }
                     if (src_select_wrapped && !match_child->expressions().empty()) {
-                        auto filter_cols = collect_referenced_columns(match_child->expressions()[0]);
-                        std::set<std::string> input_cols;
-                        collect_subtree_columns(source_agg->children()[0], input_cols);
                         auto* src_select = static_cast<node_select_t*>(src_select_wrapped.get());
-                        if (filter_supported_through_identity_select(*src_select, filter_cols, input_cols)) {
+                        if (filter_passes(moved_below_t{src_select, nullptr}, match_child->expressions()[0])) {
                             auto width_full = estimate_row_width(source_agg->children()[0]);
                             auto width_proj = estimate_projection_width(*src_select, source_agg->children()[0]);
                             // Veto only if both widths are known and the projection is narrower.
                             bool cost_ok = !width_full || !width_proj || *width_full <= *width_proj;
                             if (cost_ok) {
+                                rebase_below(moved_below_t{src_select, nullptr}, match_child->expressions()[0]);
                                 source_agg->append_child(match_child);
                                 return pushed_into_source();
                             }
@@ -721,68 +815,48 @@ namespace components::planner::optimizer {
 
                 if (source_has_group && !source_has_sort && !source_has_match) {
                     node_ptr src_group = nullptr;
-                    for (size_t i = 1; i < source_agg->children().size(); ++i) {
+                    for (size_t i = 0; i < source_agg->children().size(); ++i) {
                         if (source_agg->children()[i]->type() == node_type::group_t) {
                             src_group = source_agg->children()[i];
                             break;
                         }
                     }
-                    bool is_projection = true;
-                    std::set<std::string> output_cols;
-                    for (const auto& expr : src_group->expressions()) {
-                        if (expr->group() == expression_group::aggregate) {
-                            is_projection = false;
-                            break;
-                        }
-                        if (expr->group() == expression_group::scalar) {
-                            auto* sc = static_cast<scalar_expression_t*>(expr.get());
-                            output_cols.insert(sc->key().as_string());
-                        }
-                    }
-
-                    if (is_projection && !match_child->expressions().empty()) {
-                        auto filter_cols = collect_referenced_columns(match_child->expressions()[0]);
-                        bool subset = std::includes(output_cols.begin(),
-                                                    output_cols.end(),
-                                                    filter_cols.begin(),
-                                                    filter_cols.end());
-                        if (subset) {
-                            source_agg->append_child(match_child);
-                            return pushed_into_source();
-                        }
+                    const bool is_projection =
+                        std::none_of(src_group->expressions().begin(),
+                                     src_group->expressions().end(),
+                                     [](const auto& expr) { return expr->group() == expression_group::aggregate; });
+                    const moved_below_t below{source_select, static_cast<const node_group_t*>(src_group.get())};
+                    if (is_projection && !match_child->expressions().empty() &&
+                        filter_passes(below, match_child->expressions()[0])) {
+                        rebase_below(below, match_child->expressions()[0]);
+                        source_agg->append_child(match_child);
+                        return pushed_into_source();
                     }
                 }
 
                 if (source_has_group && !source_has_sort && !source_has_match) {
                     node_ptr src_group = nullptr;
-                    for (size_t i = 1; i < source_agg->children().size(); ++i) {
+                    for (size_t i = 0; i < source_agg->children().size(); ++i) {
                         if (source_agg->children()[i]->type() == node_type::group_t) {
                             src_group = source_agg->children()[i];
                             break;
                         }
                     }
-                    std::set<std::string> group_keys;
-                    for (const auto& expr : src_group->expressions()) {
-                        if (expr->group() == expression_group::scalar) {
-                            auto* sc = static_cast<scalar_expression_t*>(expr.get());
-                            if (sc->type() == scalar_type::group_field) {
-                                group_keys.insert(sc->key().as_string());
-                            }
-                        }
-                    }
-                    if (!group_keys.empty() && !match_child->expressions().empty()) {
+                    const moved_below_t below{source_select, static_cast<const node_group_t*>(src_group.get())};
+                    if (!match_child->expressions().empty()) {
                         auto conjuncts = split_conjuncts(resource, match_child->expressions()[0]);
                         std::pmr::vector<expression_ptr> pushable{resource}, residual{resource};
                         for (const auto& conj : conjuncts) {
-                            auto cols = collect_referenced_columns(conj);
-                            if (!cols.empty() &&
-                                std::includes(group_keys.begin(), group_keys.end(), cols.begin(), cols.end())) {
+                            if (!collect_referenced_columns(conj).empty() && filter_passes(below, conj)) {
                                 pushable.push_back(conj);
                             } else {
                                 residual.push_back(conj);
                             }
                         }
                         if (!pushable.empty()) {
+                            for (const auto& conj : pushable) {
+                                rebase_below(below, conj);
+                            }
                             auto m_name = node_cfn(match_child);
                             source_agg->append_child(
                                 make_node_match(resource, m_name, rebuild_conjunction(resource, pushable)));
@@ -942,7 +1016,6 @@ namespace components::planner::optimizer {
                     }
 
                     if (!pushable.empty()) {
-                        auto filter_cols = collect_referenced_columns(rebuild_conjunction(resource, pushable));
                         for (auto& branch : source->children()) {
                             auto b_name = node_cfn(branch);
                             // Prefer pushing below an identity projection so it rides the branch's disk scan.
@@ -956,16 +1029,19 @@ namespace components::planner::optimizer {
                                     }
                                 }
                             }
-                            std::set<std::string> branch_out;
-                            collect_subtree_columns(branch, branch_out);
                             const bool push_below_projection =
                                 branch_select != nullptr &&
-                                filter_supported_through_identity_select(*branch_select, filter_cols, branch_out);
+                                std::all_of(pushable.begin(), pushable.end(), [branch_select](const auto& conj) {
+                                    return filter_passes(moved_below_t{branch_select, nullptr}, conj);
+                                });
 
                             std::pmr::vector<expression_ptr> branch_pushed{resource};
                             branch_pushed.reserve(pushable.size());
                             for (const auto& conj : pushable) {
                                 branch_pushed.push_back(clone_expression(resource, conj));
+                                if (push_below_projection) {
+                                    rebase_below(moved_below_t{branch_select, nullptr}, branch_pushed.back());
+                                }
                             }
                             auto pushed_match =
                                 make_node_match(resource, b_name, rebuild_conjunction(resource, branch_pushed));

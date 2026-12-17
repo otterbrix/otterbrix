@@ -295,8 +295,9 @@ namespace components::catalog {
                  pg_catalog,
                  relkind::regular,
                  pg_namespace_columns()},
-                {"pg_class", well_known_oid::pg_class_table, pg_catalog, relkind::regular, pg_class_columns()},
-                {"pg_attribute",
+                // The pg_class and pg_attribute views present these with PostgreSQL's columns, the derived ones computed.
+                {"pg_class_store", well_known_oid::pg_class_table, pg_catalog, relkind::regular, pg_class_columns()},
+                {"pg_attribute_store",
                  well_known_oid::pg_attribute_table,
                  pg_catalog,
                  relkind::regular,

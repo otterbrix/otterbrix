@@ -141,7 +141,8 @@ namespace components::operators {
             // decode_type_spec's depth window in resolve_table; a type it would refuse must not be
             // registered, or the table unresolves permanently on the next read.
             std::string atttypspec;
-            if (atttypid == catalog::INVALID_OID && col.type().type() != types::logical_type::UNKNOWN) {
+            if ((atttypid == catalog::INVALID_OID || col.type().type() == types::logical_type::DECIMAL) &&
+                col.type().type() != types::logical_type::UNKNOWN) {
                 std::pmr::vector<std::byte> persist_probe(resource_);
                 auto persistable = types::encode_type_spec(col.type(), persist_probe);
                 if (persistable.has_error()) {

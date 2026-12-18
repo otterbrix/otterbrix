@@ -14,7 +14,6 @@
 #include <vector>
 
 namespace {
-
     int find_column(const components::cursor::cursor_t& cur, std::string_view name) {
         const auto& chunk = cur.chunks().front();
         for (uint64_t i = 0; i < chunk.column_count(); ++i) {
@@ -112,7 +111,6 @@ namespace {
         }
         return ids;
     }
-
 } // namespace
 
 TEST_CASE("integration::cpp::correctness_bugs::array_int_slot_width") {
@@ -3714,7 +3712,8 @@ TEST_CASE("integration::cpp::correctness_bugs::insert_values_mixed_typed_and_quo
     CHECK_THAT(cell147.value(), Catch::Matchers::WithinULP(2.5, 0));
 }
 
-// PostgreSQL transformValuesClause: a VALUES column takes the common type of all its values.
+// PostgreSQL transformValuesClause: a VALUES column takes the common type of all its values. An ordinary fractional
+// literal is an exact DECIMAL, so the common type preserves its scale and can hold the integer values.
 TEST_CASE("integration::cpp::correctness_bugs::values_column_of_mixed_numbers") {
     auto config = test_helpers::make_test_config(integration_fixture_path("test_correctness_bugs/values_msg"));
     test_spaces space(config);
@@ -3724,13 +3723,16 @@ TEST_CASE("integration::cpp::correctness_bugs::values_column_of_mixed_numbers") 
     INFO("error: " << (cur->is_error() ? cur->get_error().what : "none"));
     REQUIRE(cur->is_success());
     REQUIRE(cur->size() == 2);
-    CHECK(cur->type_data().front().type() == components::types::logical_type::DOUBLE);
-    auto first = cur->get<double>(0, 0);
+    CHECK(cur->type_data().front().type() == components::types::logical_type::DECIMAL);
+    const auto* column = cur->type_data().front().extension_as<components::types::decimal_logical_type_extension>();
+    REQUIRE(column != nullptr);
+    CHECK(column->scale() == 1);
+    auto first = cur->get<components::types::int128_t>(0, 0);
     REQUIRE_FALSE(first.has_error());
-    CHECK_THAT(first.value(), Catch::Matchers::WithinULP(1.0, 0));
-    auto second = cur->get<double>(0, 1);
+    CHECK(first.value() == 10);
+    auto second = cur->get<components::types::int128_t>(0, 1);
     REQUIRE_FALSE(second.has_error());
-    CHECK_THAT(second.value(), Catch::Matchers::WithinULP(2.5, 0));
+    CHECK(second.value() == 25);
 }
 
 TEST_CASE("integration::cpp::correctness_bugs::insert_values_range_error_names_the_column_type") {
@@ -3820,10 +3822,15 @@ TEST_CASE("integration::cpp::correctness_bugs::values_decimal_after_a_full_chunk
     INFO("error: " << (cur->is_error() ? cur->get_error().what : "none"));
     REQUIRE(cur->is_success());
     REQUIRE(cur->size() == 1);
-    CHECK(cur->type_data().front().type() == components::types::logical_type::DOUBLE);
-    auto sum = cur->get<double>(0, 0);
+    // An ordinary fractional literal is an exact DECIMAL: the column keeps its scale across the chunk boundary
+    // and the sum holds 1026.5 exactly, as the scaled integer 10265.
+    CHECK(cur->type_data().front().type() == components::types::logical_type::DECIMAL);
+    const auto* summed = cur->type_data().front().extension_as<components::types::decimal_logical_type_extension>();
+    REQUIRE(summed != nullptr);
+    CHECK(summed->scale() == 1);
+    auto sum = cur->get<components::types::int128_t>(0, 0);
     REQUIRE_FALSE(sum.has_error());
-    CHECK_THAT(sum.value(), Catch::Matchers::WithinULP(1026.5, 0));
+    CHECK(sum.value() == 10265);
 }
 
 TEST_CASE("integration::cpp::correctness_bugs::values_null_chunk_then_value_has_one_type") {

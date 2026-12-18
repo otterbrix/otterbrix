@@ -14,7 +14,6 @@ using namespace test_helpers;
 using components::cursor::cursor_t_ptr;
 
 namespace {
-
     // Threshold 10 lives in the body on purpose: only there can it catch a parameter-id collision with an outer WHERE.
     void seed(otterbrix::wrapper_dispatcher_t* d) {
         REQUIRE(exec(d, "CREATE SCHEMA vx;")->is_success());
@@ -67,7 +66,6 @@ namespace {
         REQUIRE(cur->is_success());
         return cur->chunks().empty() ? 0 : cur->chunks().front().column_count();
     }
-
 } // namespace
 
 // [D2] Also described but never pinned by test_jsonb_support::view_over_navigation.
@@ -208,14 +206,20 @@ TEST_CASE("integration::cpp::test_view_expansion::body_is_what_was_written") {
     CHECK(str_set(par, "col_a") == std::set<std::string>{"c"});
 }
 
-// A column alias list is carried nowhere, so accepting it would promise column names the stored body does not produce.
-TEST_CASE("integration::cpp::test_view_expansion::view_column_alias_list_is_refused") {
+// Since 04 a column alias list renames the stored view's columns (the wrapper in pg_rewrite carries it), so
+// the body's own name is gone and the listed one answers — this used to be the loud refusal.
+TEST_CASE("integration::cpp::test_view_expansion::view_column_alias_list_renames") {
     auto config = make_test_config(integration_fixture_path("test_view_expansion/aliases"));
     test_spaces space(config);
     auto* d = space.dispatcher();
     seed(d);
 
-    CHECK_FALSE(exec(d, "CREATE VIEW vx.v_alias (x) AS SELECT col_a FROM vx.t;")->is_success());
+    REQUIRE(exec(d, "CREATE VIEW vx.v_alias (x) AS SELECT col_a FROM vx.t;")->is_success());
+    auto cur = exec(d, "SELECT * FROM vx.v_alias;");
+    REQUIRE(cur->is_success());
+    CHECK(cur->size() == 4);
+    CHECK(str_set(cur, "x") == std::set<std::string>{"a", "b", "c", "d"});
+    CHECK_FALSE(exec(d, "SELECT col_a FROM vx.v_alias;")->is_success());
 }
 
 TEST_CASE("integration::cpp::test_view_expansion::matview_without_no_data_is_refused") {

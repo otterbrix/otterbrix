@@ -207,7 +207,7 @@ TEST_CASE("integration::cpp::test_arithmetic") {
     {
         auto session = otterbrix::session_id_t();
         auto cur = dispatcher->execute_sql(session,
-                                           R"_(SELECT count, count * 0.13 AS tax, count - count * 0.13 AS net )_"
+                                           R"_(SELECT count, count * 0.13e0 AS tax, count - count * 0.13e0 AS net )_"
                                            R"_(FROM TestDatabase.TestCollection )_"
                                            R"_(ORDER BY count ASC;)_");
         REQUIRE(cur->is_success());
@@ -251,7 +251,7 @@ TEST_CASE("integration::cpp::test_arithmetic") {
     {
         auto session = otterbrix::session_id_t();
         auto cur = dispatcher->execute_sql(session,
-                                           R"_(SELECT count * 1.5 AS promoted )_"
+                                           R"_(SELECT count * 1.5e0 AS promoted )_"
                                            R"_(FROM TestDatabase.TestCollection )_"
                                            R"_(ORDER BY count ASC LIMIT 5;)_");
         REQUIRE(cur->is_success());
@@ -873,7 +873,7 @@ TEST_CASE("integration::cpp::test_arithmetic::case_when") {
         auto cur =
             dispatcher->execute_sql(session,
                                     R"_(SELECT count, )_"
-                                    R"_(  CASE WHEN count > 50 THEN count * 0.9 ELSE count * 1.0 END AS adjusted )_"
+                                    R"_(  CASE WHEN count > 50 THEN count * 0.9e0 ELSE count * 1.0e0 END AS adjusted )_"
                                     R"_(FROM TestDatabase.TestCollection )_"
                                     R"_(ORDER BY count ASC;)_");
         REQUIRE(cur->is_success());

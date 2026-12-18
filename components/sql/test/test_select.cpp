@@ -157,7 +157,7 @@ TEST_CASE("components::sql::select_from_where") {
                             make_scalar(&resource, match_mode_of(match_flags_t{.glob = true}))}));
 
     TEST_SIMPLE_SELECT(
-        R"_(SELECT (column_name).field FROM TestCollection WHERE (column_name).field > 9.99;)_",
+        R"_(SELECT (column_name).field FROM TestCollection WHERE (column_name).field > 9.99e0;)_",
         R"_($aggregate: {$match: {"column_name/field": {$gt: #0}}, $group: {column_name/field}, $select: {}})_",
         vec({make_scalar(&resource, 9.99)}));
 
@@ -271,7 +271,7 @@ TEST_CASE("components::sql::group_by") {
                        vec());
 
     TEST_SIMPLE_SELECT(
-        R"_(SELECT name, name1, 9.99 FROM TestCollection GROUP BY name, name1;)_",
+        R"_(SELECT name, name1, 9.99e0 FROM TestCollection GROUP BY name, name1;)_",
         R"_($aggregate: {$group: {group_by: name, group_by: name1, name, name1, {$constant: #0}}, $select: {}})_",
         vec({make_scalar(&resource, 9.99)}));
 }

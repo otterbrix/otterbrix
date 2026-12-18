@@ -39,6 +39,7 @@ namespace components::sql::transform {
                                                   resource_});
         }
 
+        const std::vector<std::string> no_columns;
         VALUE_OR_RETURN(auto matview,
                         create_view_node(pg_cast<SelectStmt>(*cs.query),
                                          cs.query_location,
@@ -46,7 +47,8 @@ namespace components::sql::transform {
                                          cs.into->rel,
                                          true,
                                          false,
-                                         plan));
+                                         plan,
+                                         no_columns));
         register_types(cast_type_names_);
         return matview;
     }

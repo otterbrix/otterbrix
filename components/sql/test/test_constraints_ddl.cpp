@@ -240,12 +240,18 @@ TEST_CASE("components::sql::view") {
         REQUIRE(view_node->query_sql() == "SELECT id FROM db.tbl");
     }
 
-    SECTION("CREATE VIEW with a column alias list is refused") {
-        // Aliases rename the body's output columns and are carried nowhere.
-        const char* sql = "CREATE VIEW db.my_view (x) AS SELECT id FROM db.tbl";
+    SECTION("CREATE VIEW with a column alias list stores the renaming wrapper") {
+        // Since 04 the list rides pg_rewrite as the wrapper a read re-parses (PostgreSQL writes its rule
+        // with the aliases applied); the body itself stays verbatim inside.
+        const char* sql = "CREATE VIEW db.my_view (x) AS SELECT id FROM db.tbl -- trailing\n";
         transform::transformer transformer(&resource, sql);
         auto stmt = parse_ok(&arena_resource, sql)->lst.front().data;
-        REQUIRE(transformer.transform(pg_cell_to_node_cast(stmt)).finalize().has_error());
+        auto result = ([](auto _w) {
+            REQUIRE_FALSE(_w.has_error());
+            return _w.value();
+        }(transformer.transform(pg_cell_to_node_cast(stmt)).finalize()));
+        auto view_node = boost::static_pointer_cast<node_create_view_t>(result.sub_queries.back());
+        REQUIRE(view_node->query_sql() == "SELECT * FROM (SELECT id FROM db.tbl -- trailing\n) AS \"my_view\" (\"x\")");
     }
 
     SECTION("CREATE VIEW with raw_sql extracts query") {

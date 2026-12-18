@@ -376,6 +376,30 @@ namespace components::types {
     // Returns physical_type::INVALID for a width outside the window; never throws.
     physical_type decimal_storage_for_width(uint8_t width) noexcept;
 
+    // Decimal digit width of an integer logical_type; returns 0 for non-integer types.
+    constexpr uint8_t integer_decimal_width(logical_type type) noexcept {
+        switch (type) {
+            case logical_type::TINYINT:
+            case logical_type::UTINYINT:
+                return 3;
+            case logical_type::SMALLINT:
+            case logical_type::USMALLINT:
+                return 5;
+            case logical_type::INTEGER:
+            case logical_type::UINTEGER:
+                return 10;
+            case logical_type::BIGINT:
+                return 19;
+            case logical_type::UBIGINT:
+                return 20;
+            case logical_type::HUGEINT:
+            case logical_type::UHUGEINT:
+                return DECIMAL_MAX_WIDTH;
+            default:
+                return 0;
+        }
+    }
+
     constexpr logical_type promote_type(logical_type type1, logical_type type2) {
         using namespace std::chrono;
         if (type1 == type2) {
@@ -754,4 +778,24 @@ namespace components::types {
 
     bool operator==(const logical_type_extension& lhs, const logical_type_extension& rhs);
 
+    // Exact common DECIMAL(max_int + max_scale, max_scale); returns nullopt if width > DECIMAL_MAX_WIDTH.
+    inline std::optional<complex_logical_type> common_decimal_type(std::pmr::memory_resource* resource,
+                                                                   const complex_logical_type& left,
+                                                                   const complex_logical_type& right) {
+        const auto* left_dec = left.extension_as<decimal_logical_type_extension>();
+        const auto* right_dec = right.extension_as<decimal_logical_type_extension>();
+        const uint32_t scale = std::max<uint32_t>(left_dec->scale(), right_dec->scale());
+        const uint32_t int_digits =
+            std::max<uint32_t>(left_dec->width() - left_dec->scale(), right_dec->width() - right_dec->scale());
+        const uint32_t width = int_digits + scale;
+        if (width > DECIMAL_MAX_WIDTH) {
+            return std::nullopt;
+        }
+        auto deduced =
+            complex_logical_type::create_decimal(resource, static_cast<uint8_t>(width), static_cast<uint8_t>(scale));
+        if (deduced.has_error()) {
+            return std::nullopt;
+        }
+        return std::move(deduced.value());
+    }
 } // namespace components::types

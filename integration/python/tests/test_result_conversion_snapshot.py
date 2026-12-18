@@ -79,8 +79,8 @@ QUERY_CASES = [
     "SELECT i FROM d.q WHERE false;",
     "SELECT i FROM d.n ORDER BY id;",
     "SELECT i FROM d.q ORDER BY id;",
-    "SELECT CASE WHEN id = 1 THEN 1 ELSE 2.5 END FROM d.q ORDER BY id;",
-    "SELECT COALESCE(i, 1.5) FROM d.q ORDER BY id;",
+    "SELECT CASE WHEN id = 1 THEN 1 ELSE 2.5::DOUBLE END FROM d.q ORDER BY id;",
+    "SELECT COALESCE(i, 1.5::DOUBLE) FROM d.q ORDER BY id;",
     "SELECT AVG(i) FROM d.q;",
 ]
 
@@ -691,7 +691,7 @@ QUERY = {"SELECT ROW(1,'a');": {'cursor': {'fetchall': ('ok', "[({'': 'a'},)]"),
                                                'fetchone': ('ok', '[(10,), (20,), (None,), None]'),
                                                'fetchmany': ('ok', '[[(10,), (20,)], [(None,)], []]'),
                                                'df': ('ok', ['i'], ['float64'], '[[10.0, 20.0, nan]]')}},
- 'SELECT CASE WHEN id = 1 THEN 1 ELSE 2.5 END FROM d.q ORDER BY id;': {'cursor': {'fetchall': ('ok',
+ 'SELECT CASE WHEN id = 1 THEN 1 ELSE 2.5::DOUBLE END FROM d.q ORDER BY id;': {'cursor': {'fetchall': ('ok',
                                                                                                '[(1.0,), '
                                                                                                '(2.5,), '
                                                                                                '(2.5,)]'),
@@ -731,7 +731,7 @@ QUERY = {"SELECT ROW(1,'a');": {'cursor': {'fetchall': ('ok', "[({'': 'a'},)]"),
                                                                                          ['float64'],
                                                                                          '[[1.0, 2.5, '
                                                                                          '2.5]]')}},
- 'SELECT COALESCE(i, 1.5) FROM d.q ORDER BY id;': {'cursor': {'fetchall': ('ok',
+ 'SELECT COALESCE(i, 1.5::DOUBLE) FROM d.q ORDER BY id;': {'cursor': {'fetchall': ('ok',
                                                                            '[(10.0,), (20.0,), (1.5,)]'),
                                                               'fetchone': ('ok',
                                                                            '[(10.0,), (20.0,), (1.5,), '

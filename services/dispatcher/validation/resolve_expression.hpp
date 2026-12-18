@@ -15,7 +15,6 @@
 #include <memory_resource>
 
 namespace services::dispatcher::validation {
-
     // used to address expressions from previous steps, without recomputing them
     struct precomputed_column_t {
         components::expressions::key_t reference;
@@ -49,6 +48,8 @@ namespace services::dispatcher::validation {
         reg_name_arguments_t* reg_names{nullptr};
         // RETURNING, the result of the statement: a reg* value becomes its text.
         bool reg_as_text{false};
+        // Enclosing outer scope of a LATERAL body; consulted after an inner lookup miss.
+        outer_scope_t* outer_scope{nullptr};
     };
 
     // A result type the validator has set: INVALID is the type of an expression it has not resolved yet.

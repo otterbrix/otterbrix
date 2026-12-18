@@ -4,44 +4,14 @@
 #include <components/casts/kernels/numeric_convert.hpp>
 #include <components/types/operations_helper.hpp>
 
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <string_view>
 
 namespace components::casts::kernels {
-
     namespace detail {
-
-        [[nodiscard]] inline types::int128_t decimal_raw(const vector::vector_t& vec, uint64_t row) noexcept {
-            switch (vec.type().to_physical_type()) {
-                case types::physical_type::INT16:
-                    return static_cast<types::int128_t>(vec.get_value<int16_t>(row));
-                case types::physical_type::INT32:
-                    return static_cast<types::int128_t>(vec.get_value<int32_t>(row));
-                case types::physical_type::INT64:
-                    return static_cast<types::int128_t>(vec.get_value<int64_t>(row));
-                default:
-                    return vec.get_value<types::int128_t>(row);
-            }
-        }
-
-        inline void write_decimal_raw(vector::vector_t* vec, uint64_t row, types::int128_t raw) noexcept {
-            switch (vec->type().to_physical_type()) {
-                case types::physical_type::INT16:
-                    vec->set_value(row, static_cast<int16_t>(raw));
-                    break;
-                case types::physical_type::INT32:
-                    vec->set_value(row, static_cast<int32_t>(raw));
-                    break;
-                case types::physical_type::INT64:
-                    vec->set_value(row, static_cast<int64_t>(raw));
-                    break;
-                default:
-                    vec->set_value(row, raw);
-                    break;
-            }
-        }
 
         [[nodiscard]] inline types::int128_t map_decimal_special(types::physical_type source,
                                                                  types::physical_type destination,
@@ -53,34 +23,6 @@ namespace components::casts::kernels {
                 return types::decimal_special::negative_infinity(destination);
             }
             return types::decimal_special::not_a_number(destination);
-        }
-
-        [[nodiscard]] inline bool rescale_decimal(types::int128_t raw,
-                                                  uint8_t src_scale,
-                                                  uint8_t dst_scale,
-                                                  uint8_t dst_width,
-                                                  types::int128_t* out) noexcept {
-            if (dst_scale >= src_scale) {
-                uint8_t delta = dst_scale - src_scale;
-                // |raw| < 10^(dst_width - delta) <=> |raw| * 10^delta < 10^dst_width;
-                // this also bounds the product below 10^38 < 2^127, so it fits int128.
-                types::int128_t max_magnitude = types::POWERS_OF_TEN[dst_width - delta];
-                if (raw >= max_magnitude || raw <= -max_magnitude) {
-                    return false;
-                }
-                *out = raw * types::POWERS_OF_TEN[delta];
-                return true;
-            }
-            uint8_t down = src_scale - dst_scale;
-            types::int128_t power = types::POWERS_OF_TEN[down];
-            types::int128_t rounding = (raw < 0 ? -power : power) / 2;
-            types::int128_t scaled = (raw + rounding) / power; // half away from zero
-            types::int128_t max_magnitude = types::POWERS_OF_TEN[dst_width];
-            if (scaled >= max_magnitude || scaled <= -max_magnitude) {
-                return false;
-            }
-            *out = scaled;
-            return true;
         }
 
         template<typename Source>
@@ -95,6 +37,49 @@ namespace components::casts::kernels {
             }
         }
 
+        [[nodiscard]] inline std::string_view
+        format_decimal(types::int128_t raw, uint8_t scale, char (&buf)[64]) noexcept {
+            if (raw == 0) {
+                buf[0] = '0';
+                return {buf, 1};
+            }
+            char* dst = buf;
+            absl::uint128 mag = static_cast<absl::uint128>(raw);
+            if (raw < 0) {
+                *dst++ = '-';
+                mag = absl::uint128{0} - mag;
+            }
+            char digits[40];
+            size_t count = 0;
+            while (mag > 0) {
+                digits[count++] = static_cast<char>('0' + static_cast<uint32_t>(mag % 10));
+                mag /= 10;
+            }
+            if (scale == 0) {
+                for (size_t i = count; i > 0; --i) {
+                    *dst++ = digits[i - 1];
+                }
+            } else if (count <= scale) {
+                *dst++ = '0';
+                *dst++ = '.';
+                for (size_t i = 0; i < scale - count; ++i) {
+                    *dst++ = '0';
+                }
+                for (size_t i = count; i > 0; --i) {
+                    *dst++ = digits[i - 1];
+                }
+            } else {
+                const size_t int_digits = count - scale;
+                for (size_t i = 0; i < int_digits; ++i) {
+                    *dst++ = digits[count - 1 - i];
+                }
+                *dst++ = '.';
+                for (size_t i = int_digits; i < count; ++i) {
+                    *dst++ = digits[count - 1 - i];
+                }
+            }
+            return {buf, static_cast<size_t>(dst - buf)};
+        }
     } // namespace detail
 
     template<typename Target>
@@ -103,13 +88,19 @@ namespace components::casts::kernels {
                                            const graph_execution_context&,
                                            uint64_t count) noexcept {
         types::physical_type physical = source.type().to_physical_type();
-        uint8_t scale = source.type().extension_as<types::decimal_logical_type_extension>()->scale();
+        const auto* source_decimal = source.type().extension_as<types::decimal_logical_type_extension>();
+        const uint8_t width = source_decimal->width();
+        const uint8_t scale = source_decimal->scale();
+        // When both the unscaled integer (<= 15 digits) and 10^scale (scale <= 22) are exact in IEEE-754 double,
+        // a single division produces the correctly rounded double without formatting.
+        const bool exact_double_division = std::is_same_v<Target, double> && width <= 15 && scale <= 22;
+        char buf[64];
         for (uint64_t row = 0; row < count; ++row) {
             if (source.is_null(row)) {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             Target out;
             if (types::decimal_special::is_special(physical, raw)) {
                 if (raw >= types::decimal_special::positive_infinity(physical)) {
@@ -119,8 +110,19 @@ namespace components::casts::kernels {
                 } else {
                     out = std::numeric_limits<Target>::quiet_NaN();
                 }
-            } else {
+            } else if (exact_double_division) {
                 out = static_cast<Target>(static_cast<double>(raw) / types::DOUBLE_POWERS_OF_TEN[scale]);
+            } else {
+                const std::string_view spelled = detail::format_decimal(raw, scale, buf);
+                const char* begin = spelled.data();
+                const char* end = begin + spelled.size();
+                const auto parsed = std::from_chars(begin, end, out);
+                if (parsed.ec == std::errc::result_out_of_range) {
+                    out = spelled.front() == '-' ? -std::numeric_limits<Target>::infinity()
+                                                 : std::numeric_limits<Target>::infinity();
+                } else if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                    out = static_cast<Target>(0);
+                }
             }
             result->set_value(row, out);
         }
@@ -143,14 +145,14 @@ namespace components::casts::kernels {
             }
             Source value = source.get_value<Source>(row);
             if (std::isnan(value)) {
-                detail::write_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
+                vector::set_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
                 continue;
             }
             if (std::isinf(value)) {
-                detail::write_decimal_raw(result,
-                                          row,
-                                          std::signbit(value) ? types::decimal_special::negative_infinity(physical)
-                                                              : types::decimal_special::positive_infinity(physical));
+                vector::set_decimal_raw(result,
+                                        row,
+                                        std::signbit(value) ? types::decimal_special::negative_infinity(physical)
+                                                            : types::decimal_special::positive_infinity(physical));
                 continue;
             }
             double scaled = std::round(static_cast<double>(value) * types::DOUBLE_POWERS_OF_TEN[scale]);
@@ -158,7 +160,7 @@ namespace components::casts::kernels {
                 return core::error_t{core::error_code_t::numeric_value_out_of_range,
                                      std::pmr::string{"out of range", result->resource()}};
             }
-            detail::write_decimal_raw(result, row, static_cast<types::int128_t>(scaled));
+            vector::set_decimal_raw(result, row, static_cast<types::int128_t>(scaled));
         }
         return core::error_t::no_error();
     }
@@ -179,14 +181,14 @@ namespace components::casts::kernels {
             }
             Source value = source.get_value<Source>(row);
             if (std::isnan(value)) {
-                detail::write_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
+                vector::set_decimal_raw(result, row, types::decimal_special::not_a_number(physical));
                 continue;
             }
             if (std::isinf(value)) {
-                detail::write_decimal_raw(result,
-                                          row,
-                                          std::signbit(value) ? types::decimal_special::negative_infinity(physical)
-                                                              : types::decimal_special::positive_infinity(physical));
+                vector::set_decimal_raw(result,
+                                        row,
+                                        std::signbit(value) ? types::decimal_special::negative_infinity(physical)
+                                                            : types::decimal_special::positive_infinity(physical));
                 continue;
             }
             double scaled = std::round(static_cast<double>(value) * types::DOUBLE_POWERS_OF_TEN[scale]);
@@ -194,7 +196,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            detail::write_decimal_raw(result, row, static_cast<types::int128_t>(scaled));
+            vector::set_decimal_raw(result, row, static_cast<types::int128_t>(scaled));
         }
     }
 
@@ -210,7 +212,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(physical, raw)) {
                 return core::error_t{core::error_code_t::numeric_value_out_of_range,
                                      std::pmr::string{"out of range", result->resource()}};
@@ -237,7 +239,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(physical, raw)) {
                 result->set_null(row, true);
                 continue;
@@ -262,7 +264,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(physical, raw)) {
                 return core::error_t{core::error_code_t::numeric_value_out_of_range,
                                      std::pmr::string{"out of range", result->resource()}};
@@ -282,7 +284,7 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(physical, raw)) {
                 result->set_null(row, true);
                 continue;
@@ -310,9 +312,9 @@ namespace components::casts::kernels {
                 return core::error_t{core::error_code_t::numeric_value_out_of_range,
                                      std::pmr::string{"out of range", result->resource()}};
             }
-            detail::write_decimal_raw(result,
-                                      row,
-                                      detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
+            vector::set_decimal_raw(result,
+                                    row,
+                                    detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
         }
         return core::error_t::no_error();
     }
@@ -336,9 +338,9 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            detail::write_decimal_raw(result,
-                                      row,
-                                      detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
+            vector::set_decimal_raw(result,
+                                    row,
+                                    detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
         }
     }
 
@@ -357,19 +359,19 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(source_physical, raw)) {
-                detail::write_decimal_raw(result,
-                                          row,
-                                          detail::map_decimal_special(source_physical, result_physical, raw));
+                vector::set_decimal_raw(result,
+                                        row,
+                                        detail::map_decimal_special(source_physical, result_physical, raw));
                 continue;
             }
-            types::int128_t out;
-            if (!detail::rescale_decimal(raw, source_scale, result_scale, result_width, &out)) {
+            auto out = types::rescale_decimal(raw, source_scale, result_scale, result_width);
+            if (!out.has_value()) {
                 return core::error_t{core::error_code_t::numeric_value_out_of_range,
                                      std::pmr::string{"out of range", result->resource()}};
             }
-            detail::write_decimal_raw(result, row, out);
+            vector::set_decimal_raw(result, row, out.value());
         }
         return core::error_t::no_error();
     }
@@ -389,20 +391,19 @@ namespace components::casts::kernels {
                 result->set_null(row, true);
                 continue;
             }
-            types::int128_t raw = detail::decimal_raw(source, row);
+            types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(source_physical, raw)) {
-                detail::write_decimal_raw(result,
-                                          row,
-                                          detail::map_decimal_special(source_physical, result_physical, raw));
+                vector::set_decimal_raw(result,
+                                        row,
+                                        detail::map_decimal_special(source_physical, result_physical, raw));
                 continue;
             }
-            types::int128_t out;
-            if (!detail::rescale_decimal(raw, source_scale, result_scale, result_width, &out)) {
+            auto out = types::rescale_decimal(raw, source_scale, result_scale, result_width);
+            if (!out.has_value()) {
                 result->set_null(row, true);
                 continue;
             }
-            detail::write_decimal_raw(result, row, out);
+            vector::set_decimal_raw(result, row, out.value());
         }
     }
-
 } // namespace components::casts::kernels

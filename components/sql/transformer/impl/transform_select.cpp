@@ -26,6 +26,10 @@
 #include <components/sql/transformer/utils.hpp>
 #include <components/vector/vector_builders.hpp>
 #include <components/vector/vector_operations.hpp>
+#include <core/pmr.hpp>
+
+#include <cstring>
+#include <functional>
 
 using namespace components::expressions;
 
@@ -286,9 +290,10 @@ namespace components::sql::transform {
                 }
 
                 if (sub->alias) {
-                    agg->children().back()->set_result_alias(sub->alias->aliasname);
-                    if (sub->alias->colnames && agg->children().back()->type() == logical_plan::node_type::data_t) {
-                        auto* data_node = reinterpret_cast<logical_plan::node_data_t*>(agg->children().back().get());
+                    auto* body = agg->children().back().get();
+                    body->set_result_alias(sub->alias->aliasname);
+                    if (sub->alias->colnames && body->type() == logical_plan::node_type::data_t) {
+                        auto* data_node = reinterpret_cast<logical_plan::node_data_t*>(body);
                         if (sub->alias->colnames->lst.size() != data_node->data_chunk().column_count()) {
                             return core::error_t(
                                 core::error_code_t::sql_parse_error,
@@ -301,6 +306,13 @@ namespace components::sql::transform {
                                 column_index++;
                             }
                         }
+                    } else if (sub->alias->colnames) {
+                        std::vector<std::string> names;
+                        names.reserve(sub->alias->colnames->lst.size());
+                        for (auto colname : sub->alias->colnames->lst) {
+                            names.emplace_back(strVal(colname.data));
+                        }
+                        body->set_result_alias(sub->alias->aliasname, std::move(names));
                     }
                 }
                 return agg;
@@ -1340,26 +1352,125 @@ namespace components::sql::transform {
 
         // WHERE EXISTS lowers to a LATERAL semi join (NOT EXISTS an anti join); since the flatten path
         // can't resolve an outer column, the body is speculatively transformed with correlation scope active.
+        // An EXISTS conjunct of an AND is extracted into a semi/anti join; the remaining WHERE stays a filter.
+        core::pmr::arena_resource_t nodes_arena{resource_};
         bool where_consumed_by_semi_anti = false;
+        // Only bodies with a bare column equality enter the speculative join path; validation decides correlation.
+        const auto body_holds_column_equality = [](const SelectStmt* body) {
+            if (body == nullptr || body->whereClause == nullptr) {
+                return false;
+            }
+            const auto is_column = [](Node* side) {
+                return side != nullptr && nodeTag(side) == T_ColumnRef &&
+                       !pg_ptr_cast<ColumnRef>(side)->fields->lst.empty() &&
+                       nodeTag(pg_ptr_cast<ColumnRef>(side)->fields->lst.back().data) != T_A_Star;
+            };
+            const auto is_equality = [&](Node* item) {
+                if (item == nullptr || nodeTag(item) != T_A_Expr) {
+                    return false;
+                }
+                auto* ae = pg_ptr_cast<A_Expr>(item);
+                return ae->kind == AEXPR_OP && ae->name != nullptr && ae->name->lst.size() == 1 &&
+                       std::string_view{strVal(ae->name->lst.front().data)} == "=" && is_column(ae->lexpr) &&
+                       is_column(ae->rexpr);
+            };
+            std::vector<Node*> pending;
+            pending.push_back(body->whereClause);
+            while (!pending.empty()) {
+                Node* item = pending.back();
+                pending.pop_back();
+                if (is_equality(item)) {
+                    return true;
+                }
+                if (item != nullptr && nodeTag(item) == T_A_Expr && pg_ptr_cast<A_Expr>(item)->kind == AEXPR_AND) {
+                    pending.push_back(pg_ptr_cast<A_Expr>(item)->lexpr);
+                    pending.push_back(pg_ptr_cast<A_Expr>(item)->rexpr);
+                }
+            }
+            return false;
+        };
         if (node.whereClause && agg) {
             SubLink* exists_sub = nullptr;
             logical_plan::join_type semi_anti_type = logical_plan::join_type::invalid;
-            if (nodeTag(node.whereClause) == T_SubLink) {
-                auto* sl = pg_ptr_cast<SubLink>(node.whereClause);
-                if (sl->subLinkType == EXISTS_SUBLINK) {
-                    exists_sub = sl;
-                    semi_anti_type = logical_plan::join_type::semi;
+            const auto is_exists = [](Node* item) {
+                return item != nullptr && nodeTag(item) == T_SubLink &&
+                       pg_ptr_cast<SubLink>(item)->subLinkType == EXISTS_SUBLINK;
+            };
+            const auto is_not_exists = [](Node* item) {
+                if (item == nullptr || nodeTag(item) != T_A_Expr) {
+                    return false;
                 }
-            } else if (nodeTag(node.whereClause) == T_A_Expr) {
-                // `NOT EXISTS (...)` parses as A_Expr(AEXPR_NOT, rexpr = SubLink[EXISTS]).
-                auto* ae = pg_ptr_cast<A_Expr>(node.whereClause);
-                if (ae->kind == AEXPR_NOT && ae->rexpr && nodeTag(ae->rexpr) == T_SubLink) {
-                    auto* sl = pg_ptr_cast<SubLink>(ae->rexpr);
-                    if (sl->subLinkType == EXISTS_SUBLINK) {
-                        exists_sub = sl;
-                        semi_anti_type = logical_plan::join_type::anti;
+                auto* ae = pg_ptr_cast<A_Expr>(item);
+                return ae->kind == AEXPR_NOT && ae->rexpr != nullptr && nodeTag(ae->rexpr) == T_SubLink &&
+                       pg_ptr_cast<SubLink>(ae->rexpr)->subLinkType == EXISTS_SUBLINK;
+            };
+            const std::function<SubLink*(Node*)> peek_exists = [&](Node* clause) -> SubLink* {
+                if (is_exists(clause)) {
+                    return pg_ptr_cast<SubLink>(clause);
+                }
+                if (is_not_exists(clause)) {
+                    return pg_ptr_cast<SubLink>(pg_ptr_cast<A_Expr>(clause)->rexpr);
+                }
+                if (clause != nullptr && nodeTag(clause) == T_A_Expr) {
+                    auto* ae = pg_ptr_cast<A_Expr>(clause);
+                    if (ae->kind == AEXPR_AND) {
+                        if (SubLink* found = peek_exists(ae->lexpr); found != nullptr) {
+                            return found;
+                        }
+                        return peek_exists(ae->rexpr);
                     }
                 }
+                return nullptr;
+            };
+            // Flatten the AND spine, drop the EXISTS leaf, and rebuild left-associatively.
+            const auto take_exists_flat = [&](Node*& clause, logical_plan::join_type& taken) -> SubLink* {
+                std::vector<Node*> conjuncts;
+                const auto flatten = [&](auto&& self, Node* item) -> void {
+                    if (item != nullptr && nodeTag(item) == T_A_Expr && pg_ptr_cast<A_Expr>(item)->kind == AEXPR_AND) {
+                        self(self, pg_ptr_cast<A_Expr>(item)->lexpr);
+                        self(self, pg_ptr_cast<A_Expr>(item)->rexpr);
+                        return;
+                    }
+                    conjuncts.push_back(item);
+                };
+                flatten(flatten, clause);
+                SubLink* extracted = nullptr;
+                std::vector<Node*> kept;
+                for (Node* item : conjuncts) {
+                    if (extracted == nullptr && (is_exists(item) || is_not_exists(item))) {
+                        if (is_not_exists(item)) {
+                            extracted = pg_ptr_cast<SubLink>(pg_ptr_cast<A_Expr>(item)->rexpr);
+                            taken = logical_plan::join_type::anti;
+                        } else {
+                            extracted = pg_ptr_cast<SubLink>(item);
+                            taken = logical_plan::join_type::semi;
+                        }
+                        continue;
+                    }
+                    kept.push_back(item);
+                }
+                if (extracted == nullptr) {
+                    return nullptr;
+                }
+                if (kept.empty()) {
+                    clause = nullptr;
+                } else {
+                    Node* folded = kept.front();
+                    for (size_t index = 1; index < kept.size(); ++index) {
+                        auto* and_node = makeNode(&nodes_arena, A_Expr);
+                        and_node->kind = AEXPR_AND;
+                        and_node->lexpr = folded;
+                        and_node->rexpr = kept[index];
+                        and_node->name = NIL;
+                        folded = pg_ptr_cast<Node>(and_node);
+                    }
+                    clause = folded;
+                }
+                return extracted;
+            };
+            const SubLink* peeked = peek_exists(node.whereClause);
+            if (peeked == nullptr || body_holds_column_equality(pg_ptr_cast<SelectStmt>(peeked->subselect))) {
+                exists_sub = take_exists_flat(node.whereClause, semi_anti_type);
             }
             if (exists_sub && exists_sub->subselect && nodeTag(exists_sub->subselect) == T_SelectStmt) {
                 auto join = logical_plan::make_node_join(resource_, semi_anti_type);
@@ -1391,8 +1502,10 @@ namespace components::sql::transform {
                 auto body = std::move(body_res.value());
 
                 // A body that already appended sub-queries keeps the lateral join too (avoids a duplicate).
+                // An EXISTS keeps the join so validation can bind bare outer column references.
                 const bool correlated = !join->correlations().empty();
-                if (correlated || plan->sub_queries.size() != saved_subq) {
+                if (correlated || plan->sub_queries.size() != saved_subq || exists_sub != nullptr) {
+                    // (exists_sub passed the column-equality gate above.)
                     auto inner_agg = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
                     inner_agg->append_child(std::move(body));
                     join->append_child(inner_agg);
@@ -1424,7 +1537,156 @@ namespace components::sql::transform {
                     }
                     agg->append_child(logical_plan::make_node_match(resource_, agg->target(), std::move(where_expr)));
                 }
-                where_consumed_by_semi_anti = true;
+                where_consumed_by_semi_anti = node.whereClause == nullptr;
+            }
+        }
+
+        logical_plan::node_aggregate_t* scalar_wrapper = nullptr;
+        // Speculative LATERAL LEFT join for a bare-correlated scalar subquery in WHERE (one per statement).
+        if (node.whereClause && !where_consumed_by_semi_anti && agg && lateral_join_ == nullptr) {
+            const auto scalar_gate = [body_holds_column_equality](const SelectStmt* body) {
+                // Only bodies holding a column equality can be bare-correlated; others stay on InitPlan.
+                return body != nullptr && body->op == SETOP_NONE && body->whereClause != nullptr &&
+                       body->withClause == nullptr && body->havingClause == nullptr && body->limitCount == nullptr &&
+                       body->limitOffset == nullptr && is_empty_list(body->groupClause) &&
+                       is_empty_list(body->distinctClause) && !is_empty_list(body->targetList) &&
+                       body->targetList->lst.size() == 1 && body_holds_column_equality(body);
+            };
+            const std::function<bool(Node*)> rewrite_scalar = [&](Node* clause) -> bool {
+                if (clause == nullptr || nodeTag(clause) != T_A_Expr) {
+                    return false;
+                }
+                auto* ae = pg_ptr_cast<A_Expr>(clause);
+                if (ae->kind == AEXPR_AND) {
+                    return rewrite_scalar(ae->lexpr) || rewrite_scalar(ae->rexpr);
+                }
+                if (ae->kind != AEXPR_OP || ae->name == nullptr || ae->name->lst.size() != 1) {
+                    return false;
+                }
+                const std::string_view op = strVal(ae->name->lst.front().data);
+                if (op != "=" && op != "<>" && op != "<" && op != ">" && op != "<=" && op != ">=") {
+                    return false;
+                }
+                for (Node** side : {&ae->lexpr, &ae->rexpr}) {
+                    if (*side == nullptr || nodeTag(*side) != T_SubLink) {
+                        continue;
+                    }
+                    auto* link = pg_ptr_cast<SubLink>(*side);
+                    if (link->subLinkType != EXPR_SUBLINK || link->subselect == nullptr ||
+                        nodeTag(link->subselect) != T_SelectStmt ||
+                        !scalar_gate(pg_ptr_cast<SelectStmt>(link->subselect))) {
+                        continue;
+                    }
+                    auto* body_stmt = pg_ptr_cast<SelectStmt>(link->subselect);
+                    auto* name_copy = static_cast<char*>(nodes_arena.allocate(sizeof("__scalar_value"), alignof(char)));
+                    std::memcpy(name_copy, "__scalar_value", sizeof("__scalar_value"));
+                    auto* value_target = pg_ptr_cast<ResTarget>(body_stmt->targetList->lst.front().data);
+                    value_target->name = name_copy;
+                    // Keep constant factors (e.g. 0.2 * AVG(x)) outside the body so the body stays a plain aggregate.
+                    auto* ref = makeNode(&nodes_arena, ColumnRef);
+                    ref->fields = list_make1(&nodes_arena, makeString(&nodes_arena, name_copy));
+                    ref->location = -1;
+                    Node* replacement = pg_ptr_cast<Node>(ref);
+                    if (value_target->val != nullptr && nodeTag(value_target->val) == T_A_Expr) {
+                        auto* factored = pg_ptr_cast<A_Expr>(value_target->val);
+                        const bool times = factored->name != nullptr && factored->name->lst.size() == 1 &&
+                                           std::string_view{strVal(factored->name->lst.front().data)} == "*";
+                        if (factored->kind == AEXPR_OP && times) {
+                            const auto is_aggregate_call = [](Node* node) {
+                                if (node == nullptr || nodeTag(node) != T_FuncCall) {
+                                    return false;
+                                }
+                                auto* call = pg_ptr_cast<FuncCall>(node);
+                                if (is_empty_list(call->funcname)) {
+                                    return false;
+                                }
+                                const std::string_view name = strVal(call->funcname->lst.back().data);
+                                return call->agg_star || name == "count" || name == "sum" || name == "min" ||
+                                       name == "max" || name == "avg";
+                            };
+                            if (factored->lexpr != nullptr && nodeTag(factored->lexpr) == T_A_Const &&
+                                is_aggregate_call(factored->rexpr)) {
+                                value_target->val = factored->rexpr;
+                                auto* scaled = makeNode(&nodes_arena, A_Expr);
+                                scaled->kind = AEXPR_OP;
+                                scaled->name =
+                                    list_make1(&nodes_arena,
+                                               makeString(&nodes_arena, strVal(factored->name->lst.front().data)));
+                                scaled->lexpr = factored->lexpr;
+                                scaled->rexpr = pg_ptr_cast<Node>(ref);
+                                scaled->location = -1;
+                                replacement = pg_ptr_cast<Node>(scaled);
+                            } else if (factored->rexpr != nullptr && nodeTag(factored->rexpr) == T_A_Const &&
+                                       is_aggregate_call(factored->lexpr)) {
+                                value_target->val = factored->lexpr;
+                                auto* scaled = makeNode(&nodes_arena, A_Expr);
+                                scaled->kind = AEXPR_OP;
+                                scaled->name =
+                                    list_make1(&nodes_arena,
+                                               makeString(&nodes_arena, strVal(factored->name->lst.front().data)));
+                                scaled->lexpr = pg_ptr_cast<Node>(ref);
+                                scaled->rexpr = factored->rexpr;
+                                scaled->location = -1;
+                                replacement = pg_ptr_cast<Node>(scaled);
+                            }
+                        }
+                    }
+                    auto join = logical_plan::make_node_join(resource_, logical_plan::join_type::left);
+                    join->set_lateral(true);
+                    join->append_child(agg);
+                    const std::size_t saved_subq = plan->sub_queries.size();
+                    auto* prev_outer = lateral_outer_names_;
+                    auto* prev_join = lateral_join_;
+                    auto* prev_plan = lateral_plan_;
+                    auto prev_map = std::move(lateral_correlation_map_);
+                    lateral_correlation_map_.clear();
+                    auto prev_pending = std::move(pending_internal_aggs_);
+                    pending_internal_aggs_.clear();
+                    lateral_outer_names_ = &names;
+                    lateral_join_ = join.get();
+                    lateral_plan_ = plan;
+                    auto body_res = transform_select(*body_stmt, plan);
+                    lateral_outer_names_ = prev_outer;
+                    lateral_join_ = prev_join;
+                    lateral_plan_ = prev_plan;
+                    lateral_correlation_map_ = std::move(prev_map);
+                    pending_internal_aggs_ = std::move(prev_pending);
+                    if (body_res.has_error()) {
+                        return false;
+                    }
+                    if (!join->correlations().empty() || plan->sub_queries.size() != saved_subq) {
+                        return false; // a path this narrow rewrite does not own
+                    }
+                    auto inner_agg = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
+                    inner_agg->append_child(std::move(body_res.value()));
+                    // Tag inner side with its own source element so outer namesakes cannot capture it.
+                    number_source_element(*inner_agg);
+                    join->append_child(std::move(inner_agg));
+                    join->append_expression(make_compare_expression(resource_, compare_type::all_true));
+                    // Project outer columns + scalar value so upstream clauses never see service columns.
+                    const auto outer_element = number_source_element(*agg);
+                    auto projection = logical_plan::make_node_select(resource_);
+                    auto star = expressions::make_scalar_expression(resource_,
+                                                                    expressions::scalar_type::star_expand,
+                                                                    expressions::key_t{resource_});
+                    star->key().storage().push_back(std::pmr::string{"__scalar_outer", resource_});
+                    star->key().set_source_element(outer_element);
+                    projection->append_expression(std::move(star));
+                    auto wrapper = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
+                    // Keep join as child[0] and projection after it so filter pushdown finds the join.
+                    wrapper->append_child(std::move(join));
+                    wrapper->append_child(std::move(projection));
+                    scalar_wrapper = wrapper.get();
+                    auto container = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
+                    container->append_child(std::move(wrapper));
+                    agg = container;
+                    *side = replacement;
+                    return true;
+                }
+                return false;
+            };
+            if (!rewrite_scalar(node.whereClause)) {
+                // nothing laid: the predicate keeps its ordinary path below.
             }
         }
 
@@ -1432,7 +1694,10 @@ namespace components::sql::transform {
             VALUE_OR_RETURN(auto expr_res, transform_predicate(node.whereClause, names, plan));
             expression_ptr expr = std::move(expr_res);
             if (expr) {
-                agg->append_child(logical_plan::make_node_match(resource_, agg->target(), expr));
+                auto& match_owner = scalar_wrapper != nullptr && agg->children().size() == 1
+                                        ? *static_cast<logical_plan::node_aggregate_t*>(agg->children().front().get())
+                                        : *agg;
+                match_owner.append_child(logical_plan::make_node_match(resource_, match_owner.target(), expr));
             }
         }
 
@@ -1739,7 +2004,6 @@ namespace components::sql::transform {
         if (limit_node) {
             agg->append_child(std::move(limit_node));
         }
-
         return agg;
     }
 } // namespace components::sql::transform

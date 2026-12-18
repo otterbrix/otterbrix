@@ -927,7 +927,9 @@ TEST_CASE("default casts: date/time conversions, string parse/format, and to_str
         REQUIRE(tz.get_value<cd::timetz_t>(0) == *cd::parse_timetz("13:45:06+05:30"));
     }
     REQUIRE(cd::to_string(*cd::parse_time("13:45:06.5")) == "13:45:06.5");
-    REQUIRE(cd::to_string(*cd::parse_interval("04:30:00")) == "04:30:00");
+    const auto parsed = cd::parse_interval(resource, "04:30:00");
+    REQUIRE(parsed());
+    REQUIRE(cd::to_string(parsed.value()) == "04:30:00");
 }
 
 TEST_CASE("composite_cast: build_cast composes STRUCT and ARRAY towers over registered leaf casts") {

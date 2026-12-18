@@ -11,6 +11,7 @@
 #include <components/expressions/function_expression.hpp>
 #include <components/expressions/scalar_expression.hpp>
 #include <components/expressions/sort_expression.hpp>
+#include <components/types/operations_helper.hpp>
 #include <components/vector/operations/apply_quantified.hpp>
 
 #include <algorithm>
@@ -273,6 +274,65 @@ namespace services::dispatcher::validation {
                 }
             }
 
+            // Adopt a bare DECIMAL key's type for fitting integer literals so the key stays cast-free for indexes.
+            void decimal_key_meets_whole_literal(param_storage& left,
+                                                 complex_logical_type& left_type,
+                                                 param_storage& right,
+                                                 complex_logical_type& right_type) {
+                using components::expressions::key_t;
+                const bool left_key = components::expressions::is_key(left) &&
+                                      left_type.type() == components::types::logical_type::DECIMAL;
+                const bool right_key = components::expressions::is_key(right) &&
+                                       right_type.type() == components::types::logical_type::DECIMAL;
+                if (left_key == right_key) {
+                    return;
+                }
+                param_storage& literal = left_key ? right : left;
+                complex_logical_type& literal_type = left_key ? right_type : left_type;
+                const complex_logical_type& key_type = left_key ? left_type : right_type;
+                const auto* key_decimal = key_type.extension_as<components::types::decimal_logical_type_extension>();
+                if (key_decimal == nullptr || !components::expressions::is_parameter(literal) ||
+                    context_.parameters.kind(components::expressions::as_parameter(literal)) !=
+                        components::vector::parameter_kind::literal ||
+                    context_.parameters.is_null(components::expressions::as_parameter(literal))) {
+                    return;
+                }
+                // Only logical integers take the whole-number shortcut; fractional literals use common type.
+                if (!components::types::is_integer(literal_type.type())) {
+                    return;
+                }
+                const auto& value = context_.parameters.at(components::expressions::as_parameter(literal));
+                components::types::int128_t whole = 0;
+                switch (value.type().to_physical_type()) {
+                    case components::types::physical_type::INT8:
+                        whole = value.get_value<int8_t>(0);
+                        break;
+                    case components::types::physical_type::INT16:
+                        whole = value.get_value<int16_t>(0);
+                        break;
+                    case components::types::physical_type::INT32:
+                        whole = value.get_value<int32_t>(0);
+                        break;
+                    case components::types::physical_type::INT64:
+                        whole = value.get_value<int64_t>(0);
+                        break;
+                    default:
+                        return;
+                }
+                const components::types::int128_t bound =
+                    components::types::POWERS_OF_TEN[key_decimal->width() - key_decimal->scale()];
+                if (whole >= bound || whole <= -bound) {
+                    return;
+                }
+                auto cast =
+                    context_.cast_registry.resolve(literal_type, key_type, components::casts::cast_type::implicit);
+                if (!cast.has_value()) {
+                    return;
+                }
+                splice_cast(context_.resource, literal, key_type, *cast);
+                literal_type = key_type;
+            }
+
             [[nodiscard]] complex_logical_type unify_operands(std::span<param_storage* const> operands,
                                                               std::span<complex_logical_type> types,
                                                               std::string_view what) {
@@ -322,6 +382,26 @@ namespace services::dispatcher::validation {
             complex_logical_type column(components::expressions::key_t& key, bool inside_aggregate) {
                 auto resolved =
                     validate_key(context_.resource, key, &context_.schema, context_.schema_right, context_.column_uses);
+                if (resolved.has_error() && resolved.error().type == core::error_code_t::undefined_column &&
+                    context_.outer_scope != nullptr) {
+                    // LATERAL lookup checks inner FROM first and falls back to outer scope only on a miss.
+                    auto outer = validate_key(context_.resource,
+                                              key,
+                                              context_.outer_scope->schema,
+                                              nullptr,
+                                              context_.column_uses);
+                    if (outer.has_error()) {
+                        if (outer.error().type == core::error_code_t::ambiguous_column) {
+                            error_ = core::error_on(context_.resource, outer.error());
+                            return invalid_type;
+                        }
+                    } else {
+                        context_.outer_scope->hit = true;
+                        key.path().front() += context_.schema.size();
+                        last_cardinality_ = cardinality_of_column(key, inside_aggregate);
+                        return outer.value().front().type;
+                    }
+                }
                 if (resolved.has_error()) {
                     // error_on, not a plain copy: error_t's copy constructor leaves the message on
                     // the default resource, and this resolver's own refusals (fail() above) are
@@ -642,7 +722,7 @@ namespace services::dispatcher::validation {
                     code != components::operators::operator_code::invalid &&
                     components::operators::arity_of(code) == components::operators::operator_arity::binary;
 
-                const auto left_type = slot(comparison->left(), inside_aggregate);
+                auto left_type = slot(comparison->left(), inside_aggregate);
                 if (error_.contains_error()) {
                     return;
                 }
@@ -656,6 +736,9 @@ namespace services::dispatcher::validation {
                     combined = combine(combined, last_cardinality_);
                 }
 
+                if (binary && left_type != right_type) {
+                    decimal_key_meets_whole_literal(comparison->left(), left_type, comparison->right(), right_type);
+                }
                 // Two literals still meet at a real type: text.
                 if (binary && (left_type != right_type || left_type.type() == logical_type::STRING_LITERAL)) {
                     std::pmr::vector<param_storage*> sides(context_.resource);
@@ -1150,8 +1233,14 @@ namespace services::dispatcher::validation {
                     return;
                 }
                 const auto cardinality = last_cardinality_;
-                const auto resolved =
-                    resolve_arithmetic(context_.cast_registry, to_operator_code(scalar->type()), operand);
+                const auto resolved = resolve_arithmetic(context_.resource,
+                                                         context_.cast_registry,
+                                                         to_operator_code(scalar->type()),
+                                                         operand);
+                if (resolved.error.contains_error()) {
+                    fail(resolved.error.type, std::pmr::string{resolved.error.what, context_.resource});
+                    return;
+                }
                 if (!is_stamped(resolved.op.result)) {
                     fail(core::error_code_t::unrecognized_function,
                          message(context_.resource,
@@ -1186,8 +1275,15 @@ namespace services::dispatcher::validation {
                     return;
                 }
 
-                const auto resolved =
-                    resolve_arithmetic(context_.cast_registry, to_operator_code(scalar->type()), left, right);
+                const auto resolved = resolve_arithmetic(context_.resource,
+                                                         context_.cast_registry,
+                                                         to_operator_code(scalar->type()),
+                                                         left,
+                                                         right);
+                if (resolved.error.contains_error()) {
+                    fail(resolved.error.type, std::pmr::string{resolved.error.what, context_.resource});
+                    return;
+                }
                 if (!is_stamped(resolved.op.result)) {
                     fail(core::error_code_t::unrecognized_function,
                          message(context_.resource,

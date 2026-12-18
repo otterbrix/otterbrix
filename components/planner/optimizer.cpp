@@ -12,7 +12,6 @@
 #include <core/tracy/tracy.hpp>
 
 namespace components::planner {
-
     logical_plan::node_ptr optimize(std::pmr::memory_resource* resource,
                                     logical_plan::node_ptr node,
                                     logical_plan::parameter_node_t* parameters,
@@ -55,7 +54,10 @@ namespace components::planner {
         // cross-contaminate).
         node = optimizer::pushdown_cte_filter(resource, std::move(node));
         node = optimizer::pushdown_filter(resource, std::move(node));
-        node = optimizer::rewrite_hash_joins(resource, std::move(node));
+        // Second promote pass catches equi-keys moved down onto cross joins by pushdown.
+        node = optimizer::promote_cross_joins(resource, std::move(node));
+        node =
+            optimizer::rewrite_hash_joins(resource, std::move(node), parameters ? &parameters->parameters() : nullptr);
 
         // Eager (partial) aggregation pushdown through an INNER equi-join: push a
         // MIN/MAX partial reduce onto the single join side that owns every group key
@@ -88,5 +90,4 @@ namespace components::planner {
 
         return node;
     }
-
 } // namespace components::planner

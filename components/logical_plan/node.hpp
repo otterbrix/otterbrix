@@ -12,13 +12,17 @@
 #include <unordered_set>
 
 namespace components::logical_plan {
-
     class node_t;
     using node_ptr = boost::intrusive_ptr<node_t>;
     using expression_ptr = expressions::expression_ptr;
     using hash_t = expressions::hash_t;
 
     struct resolved_table_metadata_t;
+
+    struct result_alias_t {
+        std::string name;
+        std::vector<std::string> column_aliases;
+    };
 
     class node_t : public boost::intrusive_ref_counter<node_t> {
     public:
@@ -38,6 +42,8 @@ namespace components::logical_plan {
         std::pmr::vector<expression_ptr>& expressions();
 
         void set_result_alias(const std::string& alias);
+        void set_result_alias(std::string alias, std::vector<std::string> column_aliases);
+        const std::vector<std::string>& column_aliases() const noexcept { return result_alias_.column_aliases; }
         void reserve_child(std::size_t count);
         void append_child(const node_ptr& child);
         void append_expression(const expression_ptr& expression);
@@ -101,7 +107,7 @@ namespace components::logical_plan {
     protected:
         const node_type type_;
         qualified_name_t target_;
-        std::string result_alias_;
+        result_alias_t result_alias_;
         std::pmr::vector<node_ptr> children_;
         std::pmr::vector<expression_ptr> expressions_;
         // See table_oid()/set_table_oid() above. Default INVALID_OID; enrich
@@ -143,5 +149,4 @@ namespace components::logical_plan {
     uint64_t node_to_string_calls() noexcept;
     void reset_node_to_string_calls() noexcept;
 #endif
-
 } // namespace components::logical_plan

@@ -20,13 +20,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string_view>
+
+#include <absl/numeric/int128.h>
 
 namespace components::sql::transform {
     namespace {
@@ -114,7 +119,6 @@ namespace components::sql::transform {
             }
             return core::error_t{core::error_code_t::table_not_exists, std::pmr::string{message, resource}};
         }
-
     } // namespace
 
     bool string_to_double(const char* buf, size_t len, double& result /*, char decimal_separator = '.'*/) {
@@ -698,7 +702,6 @@ namespace components::sql::transform {
     }
 
     namespace {
-
         // Refuses at `limit` instead of wrapping past it — the wrap is the defect this file exists to remove.
         integer_text_t accumulate_decimal(std::string_view digits, types::uint128_t limit, types::uint128_t& out) {
             if (digits.empty()) {
@@ -720,7 +723,6 @@ namespace components::sql::transform {
             out = acc;
             return integer_text_t::exact;
         }
-
     } // namespace
 
     integer_text_t parse_exact_integer(std::string_view text, types::int128_t& out) {
@@ -924,6 +926,53 @@ namespace components::sql::transform {
             case integer_text_t::not_an_integer:
                 break;
         }
+        // Plain fractional literals parse as exact DECIMAL(width, scale); exponent notation stays DOUBLE.
+        if (std::memchr(text, 'e', std::strlen(text)) == nullptr &&
+            std::memchr(text, 'E', std::strlen(text)) == nullptr) {
+            uint32_t digit_count = 0;
+            uint32_t scale = 0;
+            bool after_point = false;
+            bool any = false;
+            const bool negative = text[0] == '-';
+            types::int128_t scaled{0};
+            for (const char* p = text; *p != '\0'; ++p) {
+                if (p == text && (*p == '-' || *p == '+')) {
+                    continue;
+                }
+                if (*p == '.') {
+                    if (after_point) {
+                        break;
+                    }
+                    after_point = true;
+                    continue;
+                }
+                if (*p < '0' || *p > '9') {
+                    any = false;
+                    break;
+                }
+                any = true;
+                ++digit_count;
+                if (after_point) {
+                    ++scale;
+                }
+                if (digit_count <= types::DECIMAL_MAX_WIDTH) {
+                    scaled = scaled * 10 + (*p - '0');
+                }
+            }
+            if (any) {
+                if (digit_count > types::DECIMAL_MAX_WIDTH) {
+                    return core::error_t(core::error_code_t::numeric_value_out_of_range,
+                                         std::pmr::string{"decimal literal out of range: " + std::string(text) +
+                                                              " needs " + std::to_string(digit_count) + " digits",
+                                                          resource});
+                }
+                literal.type = types::logical_type::DECIMAL;
+                literal.as_int128 = negative ? -scaled : scaled;
+                literal.decimal_width = static_cast<uint8_t>(digit_count);
+                literal.decimal_scale = static_cast<uint8_t>(scale);
+                return literal;
+            }
+        }
         // atof answers ±inf without reporting failure; string_to_double reports failure instead.
         double parsed = 0.0;
         const std::string_view digits{text};
@@ -953,6 +1002,8 @@ namespace components::sql::transform {
                 return vector::make_scalar(resource, literal.as_uint128);
             case types::logical_type::DOUBLE:
                 return vector::make_scalar(resource, literal.as_double);
+            case types::logical_type::DECIMAL:
+                return vector::make_decimal(resource, literal.as_int128, literal.decimal_width, literal.decimal_scale);
             default:
                 assert(false);
                 return vector::make_scalar(resource, literal.as_double);
@@ -976,7 +1027,6 @@ namespace components::sql::transform {
     }
 
     namespace {
-
         std::string cast_target_name(types::logical_type t) {
             using LT = types::logical_type;
             switch (t) {
@@ -1231,7 +1281,6 @@ namespace components::sql::transform {
                                          resource});
             }
         }
-
     } // namespace
 
     namespace {
@@ -1243,9 +1292,93 @@ namespace components::sql::transform {
                    target_type.type() == types::logical_type::OID || types::is_reg_type(target_type.type());
         }
 
-        core::result_wrapper_t<vector::vector_t> cast_string_literal(std::pmr::memory_resource* resource,
-                                                                     const types::complex_logical_type& target_type,
-                                                                     std::string_view str) {
+        using core::date::interval_out_of_range;
+
+        // |value| > bound without llabs (which is UB on INT64_MIN).
+        bool exceeds(int64_t value, int64_t bound) { return value > bound || value < -bound; }
+
+        // Truncate fields finer than the leading mask unit (PostgreSQL semantics).
+        core::result_wrapper_t<core::date::interval_t> interval_truncate_to_mask(std::pmr::memory_resource* resource,
+                                                                                 std::string_view str,
+                                                                                 const core::date::interval_t& v,
+                                                                                 int32_t mask) {
+            using core::date::days;
+            using core::date::interval_t;
+            using core::date::microseconds;
+            using core::date::months;
+            switch (mask) {
+                case INTERVAL_MASK(YEAR):
+                    return interval_t{microseconds{0}, days{0}, months{(v.month / 12) * 12}};
+                case INTERVAL_MASK(MONTH):
+                    return interval_t{microseconds{0}, days{0}, v.month};
+                case INTERVAL_MASK(DAY):
+                    return interval_t{microseconds{0}, v.day, months{0}};
+                default: {
+                    const auto unit = mask == INTERVAL_MASK(HOUR)     ? 3600ll * 1'000'000
+                                      : mask == INTERVAL_MASK(MINUTE) ? 60ll * 1'000'000
+                                                                      : 1ll;
+                    // Accumulate in 128-bit to avoid int64 overflow when converting int32 days to microseconds.
+                    const auto total =
+                        (absl::int128{v.time.count()} + absl::int128{v.day.count()} * 86'400'000'000) / unit * unit;
+                    if (total > std::numeric_limits<int64_t>::max() || total < std::numeric_limits<int64_t>::min()) {
+                        return interval_out_of_range(resource, str);
+                    }
+                    return interval_t{microseconds{static_cast<int64_t>(total)}, days{0}, months{0}};
+                }
+            }
+        }
+
+        // Standard SQL `INTERVAL '<str>' unit`: bare signed integer, or full interval truncated to mask.
+        core::result_wrapper_t<core::date::interval_t>
+        parse_masked_interval(std::pmr::memory_resource* resource, std::string_view str, int32_t mask) {
+            std::string_view digits = str;
+            bool bare_candidate = true;
+            if (!digits.empty() && digits.front() == '+') {
+                digits.remove_prefix(1);
+                bare_candidate = digits.empty() || digits.front() != '-';
+            }
+            int64_t value = 0;
+            const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+            const bool whole = bare_candidate && ptr == digits.data() + digits.size();
+            if (whole && ec == std::errc::result_out_of_range) {
+                return interval_out_of_range(resource, str);
+            }
+            if (!whole || ec != std::errc{}) {
+                VALUE_OR_RETURN(auto parsed, core::date::parse_interval(resource, str));
+                return interval_truncate_to_mask(resource, str, parsed, mask);
+            }
+            using core::date::days;
+            using core::date::interval_t;
+            using core::date::microseconds;
+            using core::date::months;
+            if (mask == INTERVAL_MASK(YEAR)) {
+                if (exceeds(value, std::numeric_limits<int32_t>::max() / 12)) {
+                    return interval_out_of_range(resource, str);
+                }
+                return interval_t{microseconds{0}, days{0}, months{static_cast<int32_t>(value * 12)}};
+            }
+            if (mask == INTERVAL_MASK(MONTH) || mask == INTERVAL_MASK(DAY)) {
+                if (exceeds(value, std::numeric_limits<int32_t>::max())) {
+                    return interval_out_of_range(resource, str);
+                }
+                return mask == INTERVAL_MASK(MONTH)
+                           ? interval_t{microseconds{0}, days{0}, months{static_cast<int32_t>(value)}}
+                           : interval_t{microseconds{0}, days{static_cast<int32_t>(value)}, months{0}};
+            }
+            const int64_t unit_us = mask == INTERVAL_MASK(HOUR)     ? 3600ll * 1'000'000
+                                    : mask == INTERVAL_MASK(MINUTE) ? 60ll * 1'000'000
+                                                                    : 1ll * 1'000'000;
+            if (exceeds(value, std::numeric_limits<std::int64_t>::max() / unit_us)) {
+                return interval_out_of_range(resource, str);
+            }
+            return interval_t{microseconds{value * unit_us}, days{0}, months{0}};
+        }
+
+        core::result_wrapper_t<vector::vector_t>
+        cast_string_literal(std::pmr::memory_resource* resource,
+                            const types::complex_logical_type& target_type,
+                            std::string_view str,
+                            std::optional<int32_t> interval_mask = std::nullopt) {
             if (types::is_duration(target_type.type())) {
                 switch (target_type.type()) {
                     case types::logical_type::DATE:
@@ -1298,15 +1431,24 @@ namespace components::sql::transform {
                         return core::error_t(
                             core::error_code_t::sql_parse_error,
                             std::pmr::string{"invalid TIMESTAMPTZ literal: " + std::string(str), resource});
-                    case types::logical_type::INTERVAL:
-                        if (auto parsed = core::date::parse_interval(str)) {
+                    case types::logical_type::INTERVAL: {
+                        if (interval_mask && *interval_mask != INTERVAL_FULL_RANGE) {
+                            if (std::popcount(static_cast<uint32_t>(*interval_mask)) != 1) {
+                                return core::error_t(
+                                    core::error_code_t::sql_parse_error,
+                                    std::pmr::string{"interval field range is not supported yet: " + std::string(str),
+                                                     resource});
+                            }
+                            VALUE_OR_RETURN(auto parsed, parse_masked_interval(resource, str, *interval_mask));
                             return vector::make_scalar(resource,
                                                        types::complex_logical_type{types::logical_type::INTERVAL},
-                                                       *parsed);
+                                                       parsed);
                         }
-                        return core::error_t(
-                            core::error_code_t::sql_parse_error,
-                            std::pmr::string{"invalid INTERVAL literal: " + std::string(str), resource});
+                        VALUE_OR_RETURN(auto parsed, core::date::parse_interval(resource, str));
+                        return vector::make_scalar(resource,
+                                                   types::complex_logical_type{types::logical_type::INTERVAL},
+                                                   parsed);
+                    }
                     default:
                         return core::error_t(core::error_code_t::sql_parse_error,
                                              std::pmr::string{"unsupported duration cast target", resource});
@@ -1326,7 +1468,6 @@ namespace components::sql::transform {
             }
             return vector::make_scalar(resource, value.get_value<std::string_view>(0));
         }
-
     } // namespace
 
     core::result_wrapper_t<vector::vector_t> get_value(std::pmr::memory_resource* resource, Node* node) {
@@ -1366,7 +1507,22 @@ namespace components::sql::transform {
                                              numeric_literal_text(&constant->val),
                                              /*is_string_literal=*/false);
                 }
-                return cast_string_literal(resource, target_type, strVal(&constant->val));
+                std::optional<int32_t> interval_mask;
+                if (target_type.type() == types::logical_type::INTERVAL && cast->typeName->typmods != NIL) {
+                    if (nodeTag(linitial(cast->typeName->typmods)) != T_A_Const) {
+                        return core::error_t(core::error_code_t::sql_parse_error,
+                                             std::pmr::string{"incorrect interval field modifiers", resource});
+                    }
+                    interval_mask =
+                        static_cast<int32_t>(intVal(&pg_ptr_cast<A_Const>(linitial(cast->typeName->typmods))->val));
+                    if (*interval_mask == INTERVAL_MASK(SECOND) && list_length(cast->typeName->typmods) > 1) {
+                        return core::error_t(core::error_code_t::sql_parse_error,
+                                             std::pmr::string{"interval precision is not supported yet: " +
+                                                                  std::string(strVal(&constant->val)),
+                                                              resource});
+                    }
+                }
+                return cast_string_literal(resource, target_type, strVal(&constant->val), interval_mask);
             }
             case T_A_Const: {
                 auto* value = &(pg_ptr_cast<A_Const>(node)->val);
@@ -1600,19 +1756,23 @@ namespace components::sql::transform {
     }
 
     namespace {
-
         // DEFAULT is the one place this component knows the declared type, so a DECIMAL literal is
         // parsed exactly against (width, scale) instead of typed DOUBLE (measured 2026-09-05:
         // numeric(38,20) DEFAULT 0.12345678901234567890 became ...168, short by 722 at the 20th place).
+        // A floating column takes its fractional literal as a double the same way, since the literal
+        // is an exact DECIMAL otherwise, and the stored default would not match the column's type.
         // INSERT/UPDATE values still lose the digits this way; don't duplicate the fix here.
         core::result_wrapper_t<vector::vector_t> default_clause_value(std::pmr::memory_resource* resource,
                                                                       const types::complex_logical_type& declared,
                                                                       Node* expr) {
-            if (declared.type() == types::logical_type::DECIMAL && declared.extension() != nullptr &&
-                nodeTag(expr) == T_A_Const) {
+            const bool declared_decimal =
+                declared.type() == types::logical_type::DECIMAL && declared.extension() != nullptr;
+            const bool declared_floating =
+                declared.type() == types::logical_type::DOUBLE || declared.type() == types::logical_type::FLOAT;
+            if ((declared_decimal || declared_floating) && nodeTag(expr) == T_A_Const) {
                 Value* value = &pg_ptr_cast<A_Const>(expr)->val;
                 const auto tag = nodeTag(value);
-                if (tag == T_Integer || tag == T_Float) {
+                if ((tag == T_Integer && declared_decimal) || tag == T_Float) {
                     return cast_literal_text(resource,
                                              declared,
                                              numeric_literal_text(value),
@@ -1631,7 +1791,6 @@ namespace components::sql::transform {
             }
             return literal;
         }
-
     } // namespace
 
     core::result_wrapper_t<std::vector<table::column_definition_t>>
@@ -1751,7 +1910,6 @@ namespace components::sql::transform {
     }
 
     namespace {
-
         core::error_t refuse_exclusion_constraint(std::pmr::memory_resource* resource) {
             return core::error_t(
                 core::error_code_t::unimplemented_yet,
@@ -1777,7 +1935,6 @@ namespace components::sql::transform {
             }
             return core::error_t::no_error();
         }
-
     } // namespace
 
     core::result_wrapper_t<std::vector<table::table_constraint_t>>
@@ -2227,5 +2384,4 @@ namespace components::sql::transform {
                 return types::complex_logical_type{types::logical_type::NA};
         }
     }
-
 } // namespace components::sql::transform

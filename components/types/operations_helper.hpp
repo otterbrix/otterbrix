@@ -458,4 +458,26 @@ namespace components::types {
         return static_cast<To>(div) + static_cast<To>(mod) / static_cast<To>(DOUBLE_POWERS_OF_TEN[scale]);
     }
 
+    // Rescales a finite raw decimal integer from src_scale to (dst_width, dst_scale), rounding half away from zero.
+    [[nodiscard]] inline std::optional<int128_t>
+    rescale_decimal(int128_t raw, uint8_t src_scale, uint8_t dst_scale, uint8_t dst_width) noexcept {
+        if (dst_scale >= src_scale) {
+            const uint8_t delta = dst_scale - src_scale;
+            const int128_t max_magnitude = POWERS_OF_TEN[dst_width - delta];
+            if (raw >= max_magnitude || raw <= -max_magnitude) {
+                return std::nullopt;
+            }
+            return raw * POWERS_OF_TEN[delta];
+        }
+        const uint8_t down = src_scale - dst_scale;
+        const int128_t power = POWERS_OF_TEN[down];
+        const int128_t rounding = (raw < 0 ? -power : power) / 2;
+        const int128_t scaled = (raw + rounding) / power;
+        const int128_t max_magnitude = POWERS_OF_TEN[dst_width];
+        if (scaled >= max_magnitude || scaled <= -max_magnitude) {
+            return std::nullopt;
+        }
+        return scaled;
+    }
+
 } // namespace components::types

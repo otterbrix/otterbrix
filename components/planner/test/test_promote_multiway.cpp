@@ -83,7 +83,6 @@ namespace {
 // a nested-loop cross join.
 // ----------------------------------------------------------------------------
 namespace {
-
     // A raw-data scan with two BIGINT columns named `c0`/`c1`. The column type
     // alias is the bare column name the WHERE keys resolve against.
     node_data_ptr make_scan(std::pmr::memory_resource* res, const char* c0, const char* c1) {
@@ -108,7 +107,6 @@ namespace {
                                                     expressions::param_storage{bare_key(res, l)},
                                                     expressions::param_storage{bare_key(res, r)});
     }
-
 } // namespace
 
 TEST_CASE("optimizer::promote_cross_join::multiway_three_table") {
@@ -154,7 +152,7 @@ TEST_CASE("optimizer::promote_cross_join::multiway_three_table") {
 
     node_ptr root = agg;
     root = planner::optimizer::promote_cross_joins(res, root);
-    root = planner::optimizer::rewrite_hash_joins(res, root);
+    root = planner::optimizer::rewrite_hash_joins(res, root, nullptr);
 
     auto* agg_after = static_cast<node_aggregate_t*>(root.get());
     REQUIRE(agg_after->children().size() >= 2);

@@ -9,12 +9,10 @@
 #include <utility>
 
 namespace services::dispatcher::validation {
-
     using namespace components::types;
     using namespace components::expressions;
 
     namespace {
-
         struct type_match_t {
             column_path path;
             const complex_logical_type* type;
@@ -29,7 +27,6 @@ namespace services::dispatcher::validation {
                 std::pmr::string{"path: \'" + key.as_string() + "\' is ambiguous. Use aliases or full path", resource},
                 location);
         }
-
     } // namespace
 
     named_schema merge_schemas(std::pmr::memory_resource* resource, named_schema lhs, named_schema rhs) {
@@ -213,6 +210,23 @@ namespace services::dispatcher::validation {
                 }
                 result = std::move(filtered);
             }
+            // A key that carries a source element names a column OF that source: namesakes the row
+            // holds from other sources never capture it (the same word the two-schema path keeps).
+            if (key.source_element() != NO_SOURCE_ELEMENT && result.size() > 1) {
+                type_paths own;
+                own.reserve(result.size());
+                for (const auto& candidate : result) {
+                    if (candidate.path.empty() || candidate.path.front() >= schema.size()) {
+                        continue;
+                    }
+                    if (of_relation(schema[candidate.path.front()], key.source_element())) {
+                        own.push_back(candidate);
+                    }
+                }
+                if (!own.empty()) {
+                    result = std::move(own);
+                }
+            }
             if (result.size() > 1) {
                 return ambiguous_key(resource, truncated_key);
             }
@@ -313,5 +327,4 @@ namespace services::dispatcher::validation {
         }
         return column_path_left;
     }
-
 } // namespace services::dispatcher::validation

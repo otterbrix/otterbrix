@@ -14,7 +14,6 @@
 #include <memory_resource>
 
 namespace services::dispatcher::validation {
-
     // Plain SELECT transforms literals into TEXT,
     // but if is included in INSERT, it has to stay untyped
     enum class untyped_literals : uint8_t
@@ -56,6 +55,12 @@ namespace services::dispatcher::validation {
         std::pmr::vector<type_of_value_t> type_of_values;
     };
 
+    // Enclosing scope of a LATERAL body; `hit` records whether any name resolved to the outer level.
+    struct outer_scope_t {
+        const named_schema* schema;
+        bool hit{false};
+    };
+
     struct validation_context_t {
         std::pmr::memory_resource* resource;
         // Null when the plan needed no catalog lookups (hand-built plans, most unit tests).
@@ -71,6 +76,7 @@ namespace services::dispatcher::validation {
         named_schema* returning = nullptr;
         // Null when the statement uses no reg* type.
         reg_name_arguments_t* reg_names = nullptr;
+        // Consulted only on an inner miss while validating a LATERAL body.
+        outer_scope_t* outer_scope = nullptr;
     };
-
 } // namespace services::dispatcher::validation

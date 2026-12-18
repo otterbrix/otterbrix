@@ -179,7 +179,7 @@ TEST_CASE("components::sql::update_from") {
         price_expr->append_param(components::expressions::key_t{&resource, "price"});
         price_expr->append_param(core::parameter_id_t{0});
         f.emplace_back(std::move(price));
-        TEST_SIMPLE_UPDATE(R"_(UPDATE TestDatabase.TestCollection SET price = price * 1.5;)_",
+        TEST_SIMPLE_UPDATE(R"_(UPDATE TestDatabase.TestCollection SET price = price * 1.5e0;)_",
                            R"_($update: <oid:0> {$match: {$all_true}})_",
                            vec({make_scalar(&resource, 1.5)}),
                            f);

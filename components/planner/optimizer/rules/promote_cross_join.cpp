@@ -2,6 +2,7 @@
 
 #include "conjunct_utils.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <memory_resource>
 
@@ -20,9 +21,7 @@
 #include <core/tracy/tracy.hpp>
 
 namespace components::planner::optimizer {
-
     namespace {
-
         using namespace components::expressions;
         using namespace components::logical_plan;
 
@@ -56,6 +55,101 @@ namespace components::planner::optimizer {
             const size_t l = boundary_input(cmp->left(), left_width, right_width);
             const size_t r = boundary_input(cmp->right(), left_width, right_width);
             return l != no_input && r != no_input && l != r;
+        }
+
+        // Factor a boundary equality common to every branch of a top-level OR: (E AND A) OR (E AND B) => E AND (A OR B).
+        bool same_key_equality(const expression_ptr& lhs, const expression_ptr& rhs) {
+            if (!lhs || !rhs || lhs->group() != expression_group::compare ||
+                rhs->group() != expression_group::compare) {
+                return false;
+            }
+            const auto* left = static_cast<const compare_expression_t*>(lhs.get());
+            const auto* right = static_cast<const compare_expression_t*>(rhs.get());
+            if (left->type() != compare_type::eq || right->type() != compare_type::eq || !is_key(left->left()) ||
+                !is_key(left->right()) || !is_key(right->left()) || !is_key(right->right())) {
+                return false;
+            }
+            const auto& ll = as_key(left->left());
+            const auto& lr = as_key(left->right());
+            const auto& rl = as_key(right->left());
+            const auto& rr = as_key(right->right());
+            return (ll == rl && lr == rr) || (ll == rr && lr == rl);
+        }
+
+        void append_factored_conjuncts(std::pmr::memory_resource* resource,
+                                       const expression_ptr& expr,
+                                       size_t left_width,
+                                       size_t right_width,
+                                       std::pmr::vector<expression_ptr>& out) {
+            if (!expr || expr->group() != expression_group::compare) {
+                out.push_back(expr);
+                return;
+            }
+            auto* cmp = static_cast<compare_expression_t*>(expr.get());
+            if (cmp->type() != compare_type::union_or || cmp->children().size() < 2) {
+                out.push_back(expr);
+                return;
+            }
+            std::pmr::vector<std::pmr::vector<expression_ptr>> branches{resource};
+            for (const auto& branch : cmp->children()) {
+                branches.push_back(split_conjuncts(resource, branch));
+            }
+            std::pmr::vector<expression_ptr> shared{resource};
+            for (const auto& candidate : branches.front()) {
+                if (!is_boundary_equi(candidate, left_width, right_width)) {
+                    continue;
+                }
+                bool in_all = true;
+                for (size_t i = 1; i < branches.size() && in_all; ++i) {
+                    in_all = std::any_of(branches[i].begin(), branches[i].end(), [&candidate](const expression_ptr& c) {
+                        return same_key_equality(candidate, c);
+                    });
+                }
+                const bool seen =
+                    in_all && std::any_of(shared.begin(), shared.end(), [&candidate](const expression_ptr& s) {
+                        return same_key_equality(s, candidate);
+                    });
+                if (in_all && !seen) {
+                    shared.push_back(candidate);
+                }
+            }
+            if (shared.empty()) {
+                out.push_back(expr);
+                return;
+            }
+            std::pmr::vector<expression_ptr> residual{resource};
+            bool a_branch_is_true = false;
+            for (auto& branch : branches) {
+                std::pmr::vector<expression_ptr> rest{resource};
+                for (auto& c : branch) {
+                    const bool raised = std::any_of(shared.begin(), shared.end(), [&c](const expression_ptr& s) {
+                        return same_key_equality(s, c);
+                    });
+                    if (!raised) {
+                        rest.push_back(c);
+                    }
+                }
+                if (rest.empty()) {
+                    // E OR (E AND A) is E: the emptied branch is TRUE, so the whole disjunction is too.
+                    a_branch_is_true = true;
+                    break;
+                }
+                residual.push_back(rebuild_conjunction(resource, rest));
+            }
+            for (auto& e : shared) {
+                out.push_back(e);
+            }
+            if (!a_branch_is_true) {
+                if (residual.size() == 1) {
+                    out.push_back(residual.front());
+                } else {
+                    auto disjunction = make_compare_union_expression(resource, compare_type::union_or);
+                    for (auto& r : residual) {
+                        disjunction->append_child(r);
+                    }
+                    out.push_back(disjunction);
+                }
+            }
         }
 
         // Promote every CROSS join in a (left-deep / bushy) join subtree to an INNER
@@ -114,24 +208,51 @@ namespace components::planner::optimizer {
                 return node;
             }
 
-            size_t picked_index = conjuncts.size();
+            std::pmr::vector<size_t> boundary{resource};
+            size_t bare_count = 0;
             for (size_t i = 0; i < conjuncts.size(); ++i) {
                 if (!claimed[i] && is_boundary_equi(conjuncts[i], left_width, right_width)) {
-                    picked_index = i;
-                    break;
+                    boundary.push_back(i);
+                    const auto* cmp = static_cast<const compare_expression_t*>(conjuncts[i].get());
+                    if (is_key(cmp->left()) && is_key(cmp->right())) {
+                        ++bare_count;
+                    }
                 }
             }
-            if (picked_index == conjuncts.size()) {
+            if (boundary.empty()) {
                 splice_children(); // no key for this join -> keep it cross
                 return node;
             }
-
-            claimed[picked_index] = 1;
+            // Claim all bare boundary equalities into a composite ON; otherwise claim one equality.
+            const bool composite = bare_count >= 2;
+            expression_ptr on;
+            if (composite) {
+                std::pmr::vector<expression_ptr> keys{resource};
+                for (const size_t i : boundary) {
+                    const auto* cmp = static_cast<const compare_expression_t*>(conjuncts[i].get());
+                    if (is_key(cmp->left()) && is_key(cmp->right())) {
+                        claimed[i] = 1;
+                        keys.push_back(conjuncts[i]);
+                    }
+                }
+                on = rebuild_conjunction(resource, keys);
+            } else {
+                size_t picked_index = boundary.front();
+                for (const size_t i : boundary) {
+                    const auto* cmp = static_cast<const compare_expression_t*>(conjuncts[i].get());
+                    if (is_key(cmp->left()) && is_key(cmp->right())) {
+                        picked_index = i;
+                        break;
+                    }
+                }
+                claimed[picked_index] = 1;
+                on = conjuncts[picked_index];
+            }
             any_claimed = true;
 
             // The conjunct already counts THIS join's left child at [0, left_width)
             // and its right child after it
-            auto picked = conjuncts[picked_index];
+            auto picked = on;
 
             // Immutable join_type -> a fresh inner join. oid flows from the moved scan
             // children. Hash selection stays in rewrite_hash_joins (runs
@@ -159,16 +280,13 @@ namespace components::planner::optimizer {
             return inner;
         }
 
-        // === Star-schema pre-normalizer ===========================================
+        // === Star / snowflake pre-normalizer =====================================
         //
         // A fact-LAST comma-join star (`FROM dim0, dim1, .., fact`) lowers to a
         // left-deep CROSS chain whose inner joins hold only DIMENSIONS -> no straddling
         // equi -> the canonical promotion leaves them CROSS -> a dimension cartesian.
         // normalize_star_shape is a pure PRE-NORMALIZER over the ONE canonical path: it
-        // can only reshape the CROSS tree (fact-FIRST) and re-coordinate frozen consumers
-        // by a block permutation P; it NEVER promotes anything. So a fact-FIRST chain has
-        // a straddling equi at every boundary that the UNCHANGED promote_join_subtree then
-        // claims. A non-star / already-claimable input flows through as a no-op.
+        // Reshapes a CROSS tree into a center-first adjacency chain and remaps consumers; never promotes directly.
         //
         // All read-only work (detect, verify) precedes ALL mutation, so any bail leaves
         // the tree pristine and the canonical path runs exactly as today.
@@ -216,17 +334,29 @@ namespace components::planner::optimizer {
         // SSB, or a node_data raw scan in tests). An aggregate_t WITH a child (sub-select /
         // CTE) is NOT a base scan -> bail. Deliberately NOT gated on node_type == data_t:
         // SSB's leaves are aggregate_t, so that gate would reject the very case this fixes.
+        // Only a pure left-deep CROSS spine with placeholder all_true ON is reshaped.
         bool collect_spine_leaves(const node_ptr& node, std::pmr::vector<node_ptr>& leaves) {
             if (!node) {
                 return false;
             }
             if (node->type() == node_type::join_t) {
                 auto* join = static_cast<node_join_t*>(node.get());
-                if (join->children().size() != 2) {
+                if (join->children().size() != 2 || join->type() != join_type::cross || join->is_lateral()) {
                     return false;
+                }
+                // The comma-join placeholder ON is a single all_true compare (transform_select.cpp);
+                // any other ON would be dropped by the rebuild, so bail to the canonical path instead.
+                for (const auto& e : join->expressions()) {
+                    if (!e || e->group() != expression_group::compare ||
+                        static_cast<compare_expression_t*>(e.get())->type() != compare_type::all_true) {
+                        return false;
+                    }
                 }
                 if (!collect_spine_leaves(join->children()[0], leaves)) {
                     return false;
+                }
+                if (join->children()[1]->type() == node_type::join_t) {
+                    return false; // right child is a join -> not a left-deep spine
                 }
                 return collect_spine_leaves(join->children()[1], leaves);
             }
@@ -359,6 +489,115 @@ namespace components::planner::optimizer {
         // `siblings`). Returns the reshaped source, or `source` unchanged on any bail
         // (short-circuit, non-star, leaking projection, or a Phase-A verify failure) so
         // the caller's canonical promotion path runs on a pristine tree.
+        // Undirected equality graph over the spine leaves: used to verify that join equalities
+        // form a single connected tree and to order leaves by adjacency expansion.
+        struct leaf_join_graph_t {
+            size_t count;
+            std::pmr::vector<char> linked; // upper-triangular adjacency: linked[lo * count + hi]
+            std::pmr::vector<size_t> degree;
+
+            leaf_join_graph_t(std::pmr::memory_resource* resource, size_t leaf_count)
+                : count(leaf_count)
+                , linked(leaf_count * leaf_count, 0, resource)
+                , degree(leaf_count, 0, resource) {}
+
+            bool are_linked(size_t a, size_t b) const noexcept {
+                const size_t lo = a < b ? a : b;
+                const size_t hi = a < b ? b : a;
+                return linked[lo * count + hi] != 0;
+            }
+
+            void add_edge(size_t a, size_t b) noexcept {
+                if (a == b || a >= count || b >= count) {
+                    return;
+                }
+                const size_t lo = a < b ? a : b;
+                const size_t hi = a < b ? b : a;
+                const size_t idx = lo * count + hi;
+                if (!linked[idx]) {
+                    linked[idx] = 1;
+                    ++degree[lo];
+                    ++degree[hi];
+                }
+            }
+
+            // A reshapable shape is a connected tree (|E| == |V| - 1 and every leaf reachable).
+            bool is_connected_tree(std::pmr::memory_resource* resource) const {
+                size_t edge_sum = 0;
+                for (size_t l = 0; l < count; ++l) {
+                    edge_sum += degree[l];
+                }
+                if (edge_sum / 2 != count - 1) {
+                    return false;
+                }
+                std::pmr::vector<char> visited(count, 0, resource);
+                std::pmr::vector<size_t> stack{resource};
+                stack.push_back(0);
+                visited[0] = 1;
+                size_t reached = 0;
+                while (!stack.empty()) {
+                    const size_t l = stack.back();
+                    stack.pop_back();
+                    ++reached;
+                    for (size_t m = 0; m < count; ++m) {
+                        if (m != l && !visited[m] && are_linked(l, m)) {
+                            visited[m] = 1;
+                            stack.push_back(m);
+                        }
+                    }
+                }
+                return reached == count;
+            }
+
+            // Pick the max-degree leaf (tie: FROM order); anchor on leaf 0 when descending under LEFT.
+            size_t pick_center(bool anchor_first) const noexcept {
+                if (anchor_first) {
+                    return 0;
+                }
+                size_t center = 0;
+                for (size_t l = 1; l < count; ++l) {
+                    if (degree[l] > degree[center]) {
+                        center = l;
+                    }
+                }
+                return center;
+            }
+
+            // Expand from `center` so every added leaf is adjacent to the already-joined set
+            // (preserving a straddling equi at every boundary; ties broken by FROM order).
+            std::pmr::vector<size_t> expand_order(std::pmr::memory_resource* resource, size_t center) const {
+                std::pmr::vector<size_t> order{resource};
+                order.reserve(count);
+                std::pmr::vector<char> added(count, 0, resource);
+                order.push_back(center);
+                added[center] = 1;
+                while (order.size() < count) {
+                    size_t pick = count;
+                    for (size_t l = 0; l < count; ++l) {
+                        if (added[l]) {
+                            continue;
+                        }
+                        for (size_t m = 0; m < count; ++m) {
+                            if (added[m] && are_linked(l, m)) {
+                                pick = l;
+                                break;
+                            }
+                        }
+                        if (pick != count) {
+                            break;
+                        }
+                    }
+                    if (pick == count) {
+                        order.clear();
+                        return order;
+                    }
+                    order.push_back(pick);
+                    added[pick] = 1;
+                }
+                return order;
+            }
+        };
+
         node_ptr normalize_star_shape(std::pmr::memory_resource* resource,
                                       node_ptr source,
                                       const node_ptr& match_child,
@@ -376,19 +615,51 @@ namespace components::planner::optimizer {
                 return source;
             }
 
+            // When the top node is a LEFT join over a passthrough aggregate wrapping a CROSS spine
+            // (e.g. from a decorrelated subquery), descend into the left spine and keep the right tail fixed.
+            node_join_t* top_join = nullptr;
+            node_ptr spine = source;
+            node_aggregate_t* left_agg = nullptr;
+            size_t right_width = 0;
+            if (static_cast<node_join_t*>(source.get())->type() == join_type::left) {
+                auto* lj = static_cast<node_join_t*>(source.get());
+                if (!lj->is_lateral() && source->children().size() == 2) {
+                    auto* left = source->children().front().get();
+                    auto* right = source->children().back().get();
+                    // Require a passthrough left wrapper (no distinct/alias/projection) and a stamped right aggregate.
+                    bool left_passthrough = left->type() == node_type::aggregate_t && left->children().size() == 1 &&
+                                            left->children()[0]->type() == node_type::join_t;
+                    if (left_passthrough) {
+                        auto* la = static_cast<node_aggregate_t*>(left);
+                        left_passthrough = !la->is_distinct() && la->distinct_on_keys().empty() &&
+                                           la->result_alias().empty() && la->projected_cols().empty() &&
+                                           left->has_output_types() &&
+                                           left->output_types().size() == left->children()[0]->output_types().size();
+                    }
+                    const bool right_independent = right->type() == node_type::aggregate_t &&
+                                                   !right->children().empty() && right->has_output_types();
+                    if (left_passthrough && right_independent) {
+                        top_join = lj;
+                        left_agg = static_cast<node_aggregate_t*>(left);
+                        spine = left->children()[0];
+                        right_width = right->output_types().size();
+                    }
+                }
+            }
+
             // (1a) short-circuit: if the canonical path already claims every cross
             // boundary, this is a chain / fact-threaded shape -> leave it untouched.
             {
                 std::pmr::vector<char> scratch{resource};
                 scratch.resize(conjuncts.size(), 0);
-                if (simulate_all_boundaries_claim(source, conjuncts, scratch)) {
+                if (simulate_all_boundaries_claim(spine, conjuncts, scratch)) {
                     return source;
                 }
             }
 
             // (1b) Spine leaves + widths/offsets from output_types() (FROM/merged order).
             std::pmr::vector<node_ptr> leaves{resource};
-            if (!collect_spine_leaves(source, leaves)) {
+            if (!collect_spine_leaves(spine, leaves)) {
                 return source; // non-scan leaf / sub-select
             }
             if (leaves.size() < 3) {
@@ -443,10 +714,7 @@ namespace components::planner::optimizer {
                 return leaves.size();
             };
 
-            // Classify each eq of two operands that each read one leaf into a leaf edge; drop
-            // same-leaf pairs and non-classifiable / non-key comparisons (filters).
-            std::pmr::vector<size_t> edge_a{resource};
-            std::pmr::vector<size_t> edge_b{resource};
+            leaf_join_graph_t graph(resource, leaves.size());
             for (const auto& c : conjuncts) {
                 if (!c || c->group() != expression_group::compare) {
                     continue;
@@ -458,56 +726,15 @@ namespace components::planner::optimizer {
                 const auto leaf_of_column = [&](const key_t& k) { return leaf_of(k.path()[0]); };
                 const size_t li = operand_input(cmp->left(), leaf_of_column, leaves.size());
                 const size_t lj = operand_input(cmp->right(), leaf_of_column, leaves.size());
-                if (li == leaves.size() || lj == leaves.size() || li == lj) {
-                    continue;
-                }
-                edge_a.push_back(li < lj ? li : lj);
-                edge_b.push_back(li < lj ? lj : li);
+                graph.add_edge(li, lj);
             }
-            if (edge_a.empty()) {
-                return source; // no join edge
+            if (!graph.is_connected_tree(resource)) {
+                return source;
             }
-
-            // Star = exactly one fact leaf incident to EVERY edge.
-            size_t fact = leaves.size();
-            for (size_t f = 0; f < leaves.size(); ++f) {
-                bool in_all = true;
-                for (size_t e = 0; e < edge_a.size(); ++e) {
-                    if (edge_a[e] != f && edge_b[e] != f) {
-                        in_all = false;
-                        break;
-                    }
-                }
-                if (in_all) {
-                    fact = f;
-                    break;
-                }
-            }
-            if (fact == leaves.size()) {
-                return source; // snowflake dim-dim edge / multi-fact
-            }
-            // Every non-fact leaf must have EXACTLY one edge to the fact: 0 = a dim with no
-            // fact-equi; >1 = a composite fact key (track multiplicity) -> bail.
-            std::pmr::vector<size_t> deg{resource};
-            deg.resize(leaves.size(), 0);
-            for (size_t e = 0; e < edge_a.size(); ++e) {
-                const size_t dim = (edge_a[e] == fact) ? edge_b[e] : edge_a[e];
-                deg[dim] += 1;
-            }
-            for (size_t l = 0; l < leaves.size(); ++l) {
-                if (l != fact && deg[l] != 1) {
-                    return source;
-                }
-            }
-
-            // (2) choose_dim_order (v1 = FROM order, fact first) + offset_new + P.
-            std::pmr::vector<size_t> new_order{resource};
-            new_order.reserve(leaves.size());
-            new_order.push_back(fact);
-            for (size_t l = 0; l < leaves.size(); ++l) {
-                if (l != fact) {
-                    new_order.push_back(l);
-                }
+            const size_t center = graph.pick_center(/*anchor_first=*/top_join != nullptr);
+            auto new_order = graph.expand_order(resource, center);
+            if (new_order.empty()) {
+                return source;
             }
             std::pmr::vector<size_t> offset_new{resource};
             offset_new.resize(leaves.size(), 0);
@@ -520,12 +747,18 @@ namespace components::planner::optimizer {
                 }
             }
             std::pmr::vector<size_t> perm{resource}; // perm[old_merged] = new_merged
-            perm.resize(n, 0);
+            const size_t spine_width = n;
+            perm.resize(n + right_width, 0);
             for (size_t l = 0; l < leaves.size(); ++l) {
                 for (size_t local = 0; local < width[l]; ++local) {
                     perm[offset_old[l] + local] = offset_new[l] + local;
                 }
             }
+            // The right boundary (the decorrelated subquery) columns stay in place (identity).
+            for (size_t i = spine_width; i < spine_width + right_width; ++i) {
+                perm[i] = i;
+            }
+            n += right_width;
 
             bool has_group = false;
             for (size_t i = 1; i < siblings.size(); ++i) {
@@ -541,6 +774,11 @@ namespace components::planner::optimizer {
                 key_remapper verify{&perm, n, has_group, /*apply=*/false, /*ok=*/true};
                 for (size_t i = 1; i < siblings.size(); ++i) {
                     verify.walk_sibling(siblings[i]);
+                }
+                if (top_join) {
+                    for (const auto& e : top_join->expressions()) {
+                        verify.walk_expression(e);
+                    }
                 }
                 if (!verify.ok) {
                     return source;
@@ -575,6 +813,29 @@ namespace components::planner::optimizer {
             key_remapper commit{&perm, n, has_group, /*apply=*/true, /*ok=*/true};
             for (size_t i = 1; i < siblings.size(); ++i) {
                 commit.walk_sibling(siblings[i]);
+            }
+
+            if (top_join) {
+                // Permute existing wrapper/top-join schemas in place to preserve aliases and types.
+                const auto permute_types = [&](const std::pmr::vector<complex_logical_type>& old_types) {
+                    std::pmr::vector<complex_logical_type> new_types{resource};
+                    new_types.resize(old_types.size());
+                    for (size_t i = 0; i < old_types.size(); ++i) {
+                        new_types[perm[i]] = old_types[i];
+                    }
+                    return new_types;
+                };
+                left_agg->children()[0] = new_source;
+                if (left_agg->has_output_types()) {
+                    left_agg->set_output_types(permute_types(left_agg->output_types()));
+                }
+                for (auto& e : top_join->expressions()) {
+                    commit.walk_expression(e);
+                }
+                if (top_join->has_output_types()) {
+                    top_join->set_output_types(permute_types(top_join->output_types()));
+                }
+                return source;
             }
 
             return new_source;
@@ -634,6 +895,29 @@ namespace components::planner::optimizer {
             // non-star / already-claimable shape returns `source` unchanged (no-op).
             source = normalize_star_shape(resource, source, match_child, agg->children());
 
+            // Factor a common boundary equality out of top-level OR so promote_join_subtree can claim it.
+            {
+                const bool has_disjunction =
+                    std::any_of(conjuncts.begin(), conjuncts.end(), [](const expression_ptr& c) {
+                        return c && c->group() == expression_group::compare &&
+                               static_cast<compare_expression_t*>(c.get())->type() == compare_type::union_or;
+                    });
+                const auto& left_child = source->children().front();
+                const auto& right_child = source->children().back();
+                if (has_disjunction && left_child && right_child && left_child->has_output_types() &&
+                    right_child->has_output_types()) {
+                    std::pmr::vector<expression_ptr> factored{resource};
+                    for (const auto& c : conjuncts) {
+                        append_factored_conjuncts(resource,
+                                                  c,
+                                                  left_child->output_types().size(),
+                                                  right_child->output_types().size(),
+                                                  factored);
+                    }
+                    conjuncts = std::move(factored);
+                }
+            }
+
             std::pmr::vector<char> claimed{resource};
             claimed.resize(conjuncts.size(), 0);
             bool any_claimed = false;
@@ -668,12 +952,10 @@ namespace components::planner::optimizer {
             agg->children()[0] = promoted;
             return node;
         }
-
     } // namespace
 
     logical_plan::node_ptr promote_cross_joins(std::pmr::memory_resource* resource, logical_plan::node_ptr node) {
         OTB_ZONE_N("optimizer::promote_cross_joins");
         return promote_impl(resource, std::move(node));
     }
-
 } // namespace components::planner::optimizer

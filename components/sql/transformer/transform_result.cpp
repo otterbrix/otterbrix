@@ -14,7 +14,6 @@
 #include <components/vector/vector_operations.hpp>
 
 namespace components::sql::transform {
-
     namespace {
         // What a bound LIMIT/OFFSET parameter holds: a bigint-compatible value, NULL (LIMIT ALL / OFFSET 0), or
         // something that is neither: a UINT64 past INT64_MAX (out_of_range) or another type (bad).
@@ -232,6 +231,23 @@ namespace components::sql::transform {
                                                        const vector::vector_t& value,
                                                        uint64_t source_row) {
         const auto bound = vector::make_constant_copy(resource_, value, source_row);
+        auto* consumer = consumer_of(plan_.sub_queries.back());
+        auto* placeholder = static_cast<logical_plan::node_data_t*>(consumer->children().front().get());
+        auto& deferred = placeholder->deferred_cells();
+        const auto is_decimal_numeric_pair = [](types::logical_type a, types::logical_type b) noexcept {
+            using types::logical_type;
+            if (a == logical_type::DECIMAL) {
+                return b == logical_type::DECIMAL || types::is_arithmetic_numeric(b);
+            }
+            return b == logical_type::DECIMAL && types::is_arithmetic_numeric(a);
+        };
+        const auto global_row_of = [&](size_t chunk_index, uint64_t local_row) noexcept {
+            uint64_t row = local_row;
+            for (size_t index = 0; index < chunk_index; ++index) {
+                row += param_insert_rows_[index].size();
+            }
+            return row;
+        };
         for (const auto& param : locations) {
             if (param.chunk_index >= param_insert_rows_.size()) {
                 continue;
@@ -250,6 +266,14 @@ namespace components::sql::transform {
                                                           "', which is missing from the INSERT working chunk",
                                                       resource_});
             }
+            const auto col_type = column->type().type();
+            const auto val_type = bound.type().type();
+            const bool deferrable_decimal = is_decimal_numeric_pair(col_type, val_type);
+            if (!deferred.empty()) {
+                const uint64_t global_row = global_row_of(param.chunk_index, param.row);
+                std::erase_if(deferred,
+                              [&](const auto& cell) { return cell.row == global_row && cell.column == column_index; });
+            }
             if (!bound.is_null(0) && column->type() != bound.type()) {
                 // A cell some OTHER writer stored (a literal or another parameter) pins
                 // the column: it must survive the retype by conversion. Cells of THIS
@@ -264,8 +288,12 @@ namespace components::sql::transform {
                         }
                     }
                 }
-                const auto col_type = column->type().type();
-                const auto val_type = bound.type().type();
+                if (foreign_cells_present && deferrable_decimal) {
+                    column->set_null(param.row, true);
+                    const uint64_t global_row = global_row_of(param.chunk_index, param.row);
+                    deferred.push_back(logical_plan::deferred_cell_t{global_row, column_index, bound, {}});
+                    continue;
+                }
                 types::complex_logical_type target = bound.type();
                 if (foreign_cells_present) {
                     if (types::is_arithmetic_numeric(col_type) && types::is_arithmetic_numeric(val_type)) {

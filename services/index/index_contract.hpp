@@ -26,6 +26,13 @@ namespace services::index {
     using transaction_data = components::table::transaction_data;
     using execution_context_t = components::execution_context_t;
 
+    // An index's files on disk, for pg_relation_size.
+    struct index_usage_t {
+        components::catalog::oid_t index_oid{components::catalog::INVALID_OID};
+        components::catalog::oid_t table_oid{components::catalog::INVALID_OID};
+        uint64_t bytes{0};
+    };
+
     struct index_contract {
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
@@ -150,6 +157,8 @@ namespace services::index {
         // it left (erased, not remapped, since the tables stay indexed), and the indexes / tables it created.
         unique_future<void> abort_transaction(session_id_t session, components::table::txn_abort_drain_t drain);
 
+        unique_future<core::result_wrapper_t<std::pmr::vector<index_usage_t>>> index_usage(session_id_t session);
+
         // Only the insert leg is applied; an undecided delete could withhold an id from a still-live row.
         unique_future<void> apply_wal_record_for_index(session_id_t session,
                                                        components::catalog::oid_t table_oid,
@@ -190,7 +199,8 @@ namespace services::index {
                                                             &index_contract::mark_table_dropped,
                                                             &index_contract::table_dropped_committed,
                                                             &index_contract::abort_transaction,
-                                                            &index_contract::apply_wal_record_for_index>;
+                                                            &index_contract::apply_wal_record_for_index,
+                                                            &index_contract::index_usage>;
 
         index_contract() = delete;
     };

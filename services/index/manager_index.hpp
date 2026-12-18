@@ -243,6 +243,9 @@ namespace services::index {
         // Drains dropped_table_agents_ then deferred_deletes_: reaping a table takes its held-back erases with it.
         unique_future<void> on_horizon_advanced(uint64_t new_horizon);
 
+        // Each index's directory as its files take it now.
+        unique_future<core::result_wrapper_t<std::pmr::vector<index_usage_t>>> index_usage(session_id_t session);
+
         unique_future<void> apply_wal_record_for_index(session_id_t session,
                                                        components::catalog::oid_t table_oid,
                                                        components::catalog::oid_t index_oid,
@@ -288,7 +291,8 @@ namespace services::index {
                                                        &manager_index_t::mark_table_dropped,
                                                        &manager_index_t::table_dropped_committed,
                                                        &manager_index_t::abort_transaction,
-                                                       &manager_index_t::apply_wal_record_for_index>;
+                                                       &manager_index_t::apply_wal_record_for_index,
+                                                       &manager_index_t::index_usage>;
 
     private:
 #ifdef DEV_MODE

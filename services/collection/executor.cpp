@@ -2649,6 +2649,37 @@ namespace services::collection::executor {
             return refused;
         }
 
+        // pg_current_xact_id() / txid_current(): the id of the transaction the statement runs in, bound when it runs.
+        core::error_t bind_transaction_calls(std::pmr::memory_resource* resource,
+                                             components::logical_plan::node_t* root,
+                                             uint64_t transaction_id,
+                                             components::logical_plan::parameter_node_t& parameters) {
+            core::error_t refused = core::error_t::no_error();
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto& name = call.full_name();
+                    if (names_a_user_schema(name) || (name.function.t != components::compute::pg_current_xact_id_name &&
+                                                      name.function.t != components::compute::txid_current_name)) {
+                        return;
+                    }
+                    if (!call.args().empty()) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{
+                                core::error_code_t::unrecognized_function,
+                                std::pmr::string{"function " + name.to_string() + " takes no arguments", resource}};
+                        }
+                        return;
+                    }
+                    call.args().emplace_back(parameters.add_parameter(
+                        components::vector::make_scalar(resource, static_cast<int64_t>(transaction_id)),
+                        components::vector::parameter_kind::literal));
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
+        }
+
         // format_type(type_oid, typmod): the types the place sees, the type_names resolve's, bound as three more
         // arguments (their oids, names and array element types), one list each.
         core::error_t bind_type_name_calls(std::pmr::memory_resource* resource,
@@ -2732,6 +2763,166 @@ namespace services::collection::executor {
             buffer->append(column, count);
             list.data<components::types::list_entry_t>()[0] = components::types::list_entry_t{0, count};
             return parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
+        }
+
+        // The functions answered from the storages' and the indexes' state, in the order their lists are bound.
+        enum class usage_function_t : uint8_t
+        {
+            relation_size,
+            table_size,
+            indexes_size,
+            total_relation_size,
+            live_tuples,
+            dead_tuples,
+            none
+        };
+
+        usage_function_t usage_function_of(const function_qualified_name_t& name) {
+            if (names_a_user_schema(name)) {
+                return usage_function_t::none;
+            }
+            const auto& function = name.function.t;
+            if (function == components::compute::pg_relation_size_name) {
+                return usage_function_t::relation_size;
+            }
+            if (function == components::compute::pg_table_size_name) {
+                return usage_function_t::table_size;
+            }
+            if (function == components::compute::pg_indexes_size_name) {
+                return usage_function_t::indexes_size;
+            }
+            if (function == components::compute::pg_total_relation_size_name) {
+                return usage_function_t::total_relation_size;
+            }
+            if (function == components::compute::pg_stat_get_live_tuples_name) {
+                return usage_function_t::live_tuples;
+            }
+            if (function == components::compute::pg_stat_get_dead_tuples_name) {
+                return usage_function_t::dead_tuples;
+            }
+            return usage_function_t::none;
+        }
+
+        // What the statement's calls need: the storages for any of them, the indexes for a size.
+        struct usage_needs_t {
+            bool storages{false};
+            bool indexes{false};
+        };
+
+        usage_needs_t usage_needs_of(components::logical_plan::node_t* root) {
+            usage_needs_t needs;
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto function = usage_function_of(call.full_name());
+                    if (function == usage_function_t::none) {
+                        return;
+                    }
+                    needs.storages = true;
+                    if (function != usage_function_t::live_tuples && function != usage_function_t::dead_tuples) {
+                        needs.indexes = true;
+                    }
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return needs;
+        }
+
+        // pg_relation_size(relation) and the others of usage_function_t: the relations' answers are bound as two more
+        // arguments, their oids and values. A table's own size leaves its indexes out, as PostgreSQL's leaves TOAST and
+        // indexes out; an index has no indexes of its own.
+        core::error_t bind_usage_calls(std::pmr::memory_resource* resource,
+                                       components::logical_plan::node_t* root,
+                                       const std::pmr::vector<services::disk::storage_usage_t>& storages,
+                                       const std::pmr::vector<services::index::index_usage_t>& indexes,
+                                       components::logical_plan::parameter_node_t& parameters) {
+            using components::types::complex_logical_type;
+            using components::types::logical_type;
+            constexpr auto kinds = static_cast<std::size_t>(usage_function_t::none);
+            core::parameter_id_t bound[kinds][2]{};
+            bool built[kinds]{};
+            std::pmr::unordered_map<components::catalog::oid_t, uint64_t> index_bytes_of_table{resource};
+            for (const auto& index : indexes) {
+                index_bytes_of_table[index.table_oid] += index.bytes;
+            }
+            const auto indexes_of = [&](components::catalog::oid_t table_oid) -> uint64_t {
+                const auto found = index_bytes_of_table.find(table_oid);
+                return found == index_bytes_of_table.end() ? 0 : found->second;
+            };
+            const auto build = [&](usage_function_t function) {
+                const bool sizes =
+                    function != usage_function_t::live_tuples && function != usage_function_t::dead_tuples;
+                const uint64_t count = storages.size() + (sizes ? indexes.size() : 0);
+                const uint64_t capacity = std::max<uint64_t>(count, 1);
+                components::vector::vector_t oids(resource, complex_logical_type{logical_type::OID}, capacity);
+                components::vector::vector_t values(resource, complex_logical_type{logical_type::BIGINT}, capacity);
+                uint64_t at = 0;
+                for (const auto& storage : storages) {
+                    uint64_t value = 0;
+                    switch (function) {
+                        case usage_function_t::relation_size:
+                        case usage_function_t::table_size:
+                            value = storage.bytes;
+                            break;
+                        case usage_function_t::indexes_size:
+                            value = indexes_of(storage.oid);
+                            break;
+                        case usage_function_t::total_relation_size:
+                            value = storage.bytes + indexes_of(storage.oid);
+                            break;
+                        case usage_function_t::live_tuples:
+                            value = storage.live_rows;
+                            break;
+                        case usage_function_t::dead_tuples:
+                            value = storage.dead_rows;
+                            break;
+                        case usage_function_t::none:
+                            break;
+                    }
+                    oids.set_value(at, storage.oid);
+                    values.set_value(at, static_cast<int64_t>(value));
+                    ++at;
+                }
+                if (sizes) {
+                    for (const auto& index : indexes) {
+                        oids.set_value(at, index.index_oid);
+                        const uint64_t value = function == usage_function_t::indexes_size ? 0 : index.bytes;
+                        values.set_value(at, static_cast<int64_t>(value));
+                        ++at;
+                    }
+                }
+                const auto kind = static_cast<std::size_t>(function);
+                bound[kind][0] = bind_list(resource, oids, count, parameters);
+                bound[kind][1] = bind_list(resource, values, count, parameters);
+                built[kind] = true;
+            };
+            core::error_t refused = core::error_t::no_error();
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto function = usage_function_of(call.full_name());
+                    if (function == usage_function_t::none) {
+                        return;
+                    }
+                    if (call.args().size() != 1) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{
+                                core::error_code_t::unrecognized_function,
+                                std::pmr::string{"function " + call.full_name().to_string() + " takes one argument",
+                                                 resource}};
+                        }
+                        return;
+                    }
+                    const auto kind = static_cast<std::size_t>(function);
+                    if (!built[kind]) {
+                        build(function);
+                    }
+                    call.args().emplace_back(bound[kind][0]);
+                    call.args().emplace_back(bound[kind][1]);
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
         }
 
         // pg_get_constraintdef(oid [, pretty]), pg_get_viewdef(oid [, pretty]) and pg_get_indexdef(oid [, column,
@@ -4081,6 +4272,34 @@ namespace services::collection::executor {
         }
         if (auto refused =
                 bind_place_calls(resource(), plan.sub_queries.back().get(), plan.catalog_resolves, *plan.parameters);
+            refused.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+        }
+        if (const auto needs = usage_needs_of(plan.sub_queries.back().get()); needs.storages) {
+            auto [_su, storages_future] =
+                actor_zeta::otterbrix::send(disk_address_, &services::disk::manager_disk_t::storage_usage, session);
+            auto storages = co_await std::move(storages_future);
+            std::pmr::vector<services::index::index_usage_t> indexes{resource()};
+            if (needs.indexes) {
+                auto [_iu, indexes_future] = actor_zeta::otterbrix::send(index_address_,
+                                                                         &services::index::manager_index_t::index_usage,
+                                                                         session);
+                auto measured = co_await std::move(indexes_future);
+                if (measured.has_error()) {
+                    co_return execute_result_t{make_cursor(resource(), core::error_on(resource(), measured.error()))};
+                }
+                indexes = std::move(measured.value());
+            }
+            if (auto refused =
+                    bind_usage_calls(resource(), plan.sub_queries.back().get(), storages, indexes, *plan.parameters);
+                refused.contains_error()) {
+                co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+            }
+        }
+        if (auto refused = bind_transaction_calls(resource(),
+                                                  plan.sub_queries.back().get(),
+                                                  resolve_txn.transaction_id,
+                                                  *plan.parameters);
             refused.contains_error()) {
             co_return execute_result_t{make_cursor(resource(), std::move(refused))};
         }

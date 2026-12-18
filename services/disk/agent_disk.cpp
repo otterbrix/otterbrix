@@ -452,6 +452,10 @@ namespace services::disk {
                 co_await actor_zeta::dispatch(this, &agent_disk_t::storage_drop_aborted_inner, msg);
                 break;
             }
+            case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::storage_usage_inner>: {
+                co_await actor_zeta::dispatch(this, &agent_disk_t::storage_usage_inner, msg);
+                break;
+            }
             case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::drop_storage_many_inner>: {
                 co_await actor_zeta::dispatch(this, &agent_disk_t::drop_storage_many_inner, msg);
                 break;
@@ -2153,6 +2157,21 @@ namespace services::disk {
             co_return core::error_t{core::error_code_t::internal_error, std::move(what)};
         }
         co_return entry->storage->total_rows();
+    }
+
+    agent_disk_t::unique_future<std::pmr::vector<storage_usage_t>> agent_disk_t::storage_usage_inner() {
+        std::pmr::vector<storage_usage_t> usage{resource()};
+        usage.reserve(storages_.size());
+        for (auto& [oid, entry] : storages_) {
+            if (entry == nullptr || entry->table_storage.construction_failed()) {
+                continue;
+            }
+            auto collection = entry->table_storage.table().row_group();
+            const uint64_t total = collection->total_rows();
+            const uint64_t live = collection->committed_row_count();
+            usage.push_back(storage_usage_t{oid, entry->table_storage.allocated_bytes(), live, total - live});
+        }
+        co_return usage;
     }
 
     // Staged (write+fsync) before write_header commits — a crash mid-write risks a zero-length sidecar.

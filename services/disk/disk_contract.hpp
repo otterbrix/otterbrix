@@ -39,6 +39,14 @@ namespace services::disk {
         components::catalog::oid_t target_oid;
     };
 
+    // A storage's place on disk and its rows: live are the rows no committed delete took, dead the ones it did.
+    struct storage_usage_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        uint64_t bytes{0};
+        uint64_t live_rows{0};
+        uint64_t dead_rows{0};
+    };
+
     // storage_fetch's "not from an index answer" sentinel; the real epoch starts at 0 per process.
     inline constexpr uint64_t k_fetch_epoch_unchecked = std::numeric_limits<uint64_t>::max();
 
@@ -277,6 +285,8 @@ namespace services::disk {
                                                   components::catalog::oid_t table_oid,
                                                   std::pmr::vector<wal::record_t> records);
         unique_future<void> storage_recover_finish(session_id_t session, components::catalog::oid_t table_oid);
+        // Every storage's blocks and rows, for pg_relation_size and pg_stat_get_live_tuples.
+        unique_future<std::pmr::vector<storage_usage_t>> storage_usage(session_id_t session);
 
         // The order IS the message-id space: storage_contract's prefix first, then the disk's own.
         using dispatch_traits = actor_zeta::dispatch_traits<&disk_contract::storage_fetch_next_batch,
@@ -328,7 +338,8 @@ namespace services::disk {
                                                             &disk_contract::persist_txn_id_reservation,
                                                             &disk_contract::storage_recover_begin,
                                                             &disk_contract::storage_recover_apply,
-                                                            &disk_contract::storage_recover_finish>;
+                                                            &disk_contract::storage_recover_finish,
+                                                            &disk_contract::storage_usage>;
 
         disk_contract() = delete;
     };

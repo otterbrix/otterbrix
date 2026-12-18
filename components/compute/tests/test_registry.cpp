@@ -291,6 +291,18 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 7);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_current_xact_id" || name == "txid_current") {
+                // The transaction id the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_relation_size" || name == "pg_table_size" || name == "pg_indexes_size" ||
+                       name == "pg_total_relation_size" || name == "pg_stat_get_live_tuples" ||
+                       name == "pg_stat_get_dead_tuples") {
+                // The relation, then the oids and values the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pg_client_encoding") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

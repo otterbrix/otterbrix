@@ -520,12 +520,14 @@ namespace components::catalog {
         // PostgreSQL 18's pg_class, then otterbrix's relstoragemode. relnatts counts the columns ever added (a dropped
         // one keeps its attnum), relhasindex reads pg_index, relchecks the CHECK constraints; a view and a
         // materialized view have their rule. Nothing records whether REFRESH filled a materialized view
-        // (relispopulated NULL), nor any size (relpages 0, reltuples -1: never counted).
+        // (relispopulated NULL), nor the pages (relpages 0); reltuples is a table's live rows, -1 for a relation
+        // without rows of its own.
         std::string pg_class_body(const shown_t&) {
             return "SELECT c.oid, c.relname, c.relnamespace, c.reltype, CAST(0 AS oid) AS reloftype, CAST(" +
                    std::to_string(static_cast<unsigned>(well_known_oid::bootstrap_role)) +
                    " AS oid) AS relowner, CAST(0 AS oid) AS relam, CAST(0 AS oid) AS relfilenode, CAST(0 AS oid) AS "
-                   "reltablespace, CAST(0 AS integer) AS relpages, CAST(-1 AS real) AS reltuples, CAST(0 AS integer) "
+                   "reltablespace, CAST(0 AS integer) AS relpages, CAST(CASE WHEN c.relkind IN ('r', 'm') THEN "
+                   "pg_catalog.pg_stat_get_live_tuples(c.oid) ELSE -1 END AS real) AS reltuples, CAST(0 AS integer) "
                    "AS relallvisible, CAST(0 AS oid) AS reltoastrelid, CAST(ix.id IS NOT NULL AS boolean) AS "
                    "relhasindex, CAST(false AS boolean) AS relisshared, CAST('p' AS text) AS relpersistence, "
                    "c.relkind, CAST(coalesce(na.columns, 0) AS smallint) AS relnatts, CAST(coalesce(ck.checks, 0) AS "

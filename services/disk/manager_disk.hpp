@@ -80,6 +80,8 @@ namespace services::disk {
                         bool allow_schemaless = false);
 
         components::table::data_table_t& table() { return *table_; }
+        // The file's blocks, free ones included, as PostgreSQL counts a relation's pages.
+        uint64_t allocated_bytes() const;
         const components::table::data_table_t& table() const { return *table_; }
 
         /// Refuses a `.wal_id` sidecar that claims a checkpoint over a never-checkpointed file.
@@ -546,6 +548,8 @@ namespace services::disk {
                                                   components::catalog::oid_t table_oid,
                                                   std::pmr::vector<wal::record_t> records);
         unique_future<void> storage_recover_finish(session_id_t session, components::catalog::oid_t table_oid);
+        // Every storage's blocks and rows, for pg_relation_size and pg_stat_get_live_tuples.
+        unique_future<std::pmr::vector<storage_usage_t>> storage_usage(session_id_t session);
         unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
                                                                            components::catalog::oid_t table_oid);
 
@@ -669,7 +673,8 @@ namespace services::disk {
                                                        &manager_disk_t::persist_txn_id_reservation,
                                                        &manager_disk_t::storage_recover_begin,
                                                        &manager_disk_t::storage_recover_apply,
-                                                       &manager_disk_t::storage_recover_finish>;
+                                                       &manager_disk_t::storage_recover_finish,
+                                                       &manager_disk_t::storage_usage>;
 
     private:
         // The halves of a transaction's undo the messages above compose.

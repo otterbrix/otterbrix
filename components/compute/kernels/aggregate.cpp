@@ -1388,6 +1388,7 @@ namespace components::compute {
         register_pg_compat_functions(r);
         register_reg_type_functions(r);
         register_definition_functions(r);
+        register_engine_state_functions(r);
     }
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries any_value (126) .. regr_r2 (152).

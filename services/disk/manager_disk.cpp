@@ -83,6 +83,7 @@ namespace services::disk {
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_begin>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_apply>,
             actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_recover_finish>,
+            actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_usage>,
         };
 
         constexpr bool behavior_covers_all_implements() noexcept {
@@ -241,6 +242,10 @@ namespace services::disk {
         clean_fingerprint_.column_count = table_->column_count();
     }
 #endif
+
+    uint64_t table_storage_t::allocated_bytes() const {
+        return block_manager_->total_blocks() * block_manager_->block_allocation_size();
+    }
 
     bool table_storage_t::needs_checkpoint() const noexcept {
         if (!table_) {
@@ -617,6 +622,10 @@ namespace services::disk {
                 co_await actor_zeta::dispatch(this, &manager_disk_t::storage_recover_finish, msg);
                 break;
             }
+            case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_usage>: {
+                co_await actor_zeta::dispatch(this, &manager_disk_t::storage_usage, msg);
+                break;
+            }
             case actor_zeta::msg_id<manager_disk_t, &manager_disk_t::storage_offer>: {
                 co_await actor_zeta::dispatch(this, &manager_disk_t::storage_offer, msg);
                 break;
@@ -917,6 +926,26 @@ namespace services::disk {
                                                                         resource()});
         }
         co_return reverted;
+    }
+
+    manager_disk_t::unique_future<std::pmr::vector<storage_usage_t>>
+    manager_disk_t::storage_usage(session_id_t /*session*/) {
+        std::pmr::vector<unique_future<std::pmr::vector<storage_usage_t>>> agent_futures{resource()};
+        agent_futures.reserve(agents_.size());
+        for (auto& agent_ptr : agents_) {
+            auto [needs_sched, fut] =
+                actor_zeta::otterbrix::send(agent_ptr->address(), &agent_disk_t::storage_usage_inner);
+            if (needs_sched) {
+                scheduler_disk_->enqueue(agent_ptr.get());
+            }
+            agent_futures.emplace_back(std::move(fut));
+        }
+        std::pmr::vector<storage_usage_t> usage{resource()};
+        for (auto& future : agent_futures) {
+            auto part = co_await std::move(future);
+            usage.insert(usage.end(), part.begin(), part.end());
+        }
+        co_return usage;
     }
 
     manager_disk_t::unique_future<void> manager_disk_t::storage_drop_aborted(uint64_t txn_id,

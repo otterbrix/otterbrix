@@ -145,6 +145,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_constraint_names.cpp
         test_constraint_views.cpp
         test_pg_catalog_views.cpp
+        test_engine_state.cpp
         test_reg_types.cpp
         test_roles.cpp
         test_current_place.cpp

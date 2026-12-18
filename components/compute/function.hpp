@@ -411,7 +411,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 238> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 247> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -649,7 +649,16 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"to_regprocedure", 234},
         std::pair<std::string, function_uid>{"pg_get_constraintdef", 235},
         std::pair<std::string, function_uid>{"pg_get_indexdef", 236},
-        std::pair<std::string, function_uid>{"pg_get_viewdef", 237}};
+        std::pair<std::string, function_uid>{"pg_get_viewdef", 237},
+        std::pair<std::string, function_uid>{"pg_current_xact_id", 238},
+        std::pair<std::string, function_uid>{"txid_current", 239},
+        std::pair<std::string, function_uid>{"pg_relation_size", 240},
+        std::pair<std::string, function_uid>{"pg_table_size", 241},
+        std::pair<std::string, function_uid>{"pg_indexes_size", 242},
+        std::pair<std::string, function_uid>{"pg_total_relation_size", 243},
+        std::pair<std::string, function_uid>{"pg_size_pretty", 244},
+        std::pair<std::string, function_uid>{"pg_stat_get_live_tuples", 245},
+        std::pair<std::string, function_uid>{"pg_stat_get_dead_tuples", 246}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -697,6 +706,7 @@ namespace components::compute {
     void register_catalog_functions(function_registry_t& registry);
     void register_reg_type_functions(function_registry_t& registry);
     void register_definition_functions(function_registry_t& registry);
+    void register_engine_state_functions(function_registry_t& registry);
     void register_text_functions(function_registry_t& registry);
     void register_numeric_functions(function_registry_t& registry);
     void register_aggregate_functions(function_registry_t& registry);
@@ -753,5 +763,14 @@ namespace components::compute {
     inline constexpr std::string_view pg_get_constraintdef_name = "pg_get_constraintdef";
     inline constexpr std::string_view pg_get_indexdef_name = "pg_get_indexdef";
     inline constexpr std::string_view pg_get_viewdef_name = "pg_get_viewdef";
+    inline constexpr std::string_view pg_current_xact_id_name = "pg_current_xact_id";
+    inline constexpr std::string_view txid_current_name = "txid_current";
+    inline constexpr std::string_view pg_relation_size_name = "pg_relation_size";
+    inline constexpr std::string_view pg_table_size_name = "pg_table_size";
+    inline constexpr std::string_view pg_indexes_size_name = "pg_indexes_size";
+    inline constexpr std::string_view pg_total_relation_size_name = "pg_total_relation_size";
+    inline constexpr std::string_view pg_size_pretty_name = "pg_size_pretty";
+    inline constexpr std::string_view pg_stat_get_live_tuples_name = "pg_stat_get_live_tuples";
+    inline constexpr std::string_view pg_stat_get_dead_tuples_name = "pg_stat_get_dead_tuples";
 
 } // namespace components::compute

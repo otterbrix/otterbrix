@@ -1428,4 +1428,201 @@ namespace components::compute {
             vector_definition_of_oid));
     }
 
+    namespace {
+        // The transaction's id, which the executor binds as the one argument.
+        core::error_t vector_transaction_id(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+            const auto* ids = inputs.data.front().data<int64_t>();
+            std::copy_n(ids, inputs.size(), output.data<int64_t>());
+            return core::error_t::no_error();
+        }
+
+        core::pmr::polymorphic_unique_ptr<vector_function> make_transaction_id_func(std::pmr::memory_resource* resource,
+                                                                                    std::string_view name) {
+            function_doc doc{resource,
+                             "The id of the current transaction",
+                             std::string{name} + "() -> bigint: the id of the transaction the statement runs in",
+                             {},
+                             false};
+            auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                          std::string{name},
+                                                                          arity::unary(),
+                                                                          doc,
+                                                                          /*available_kernel_slots=*/size_t{1},
+                                                                          volatility_t::stable);
+            kernel_signature_t sig(function_type_t::vector,
+                                   {parameter_type::exact(logical_type::BIGINT)},
+                                   {output_type::fixed(logical_type::BIGINT)});
+            vector_kernel k(std::move(sig), vector_transaction_id);
+            [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+            assert(!added.contains_error() && "transaction kernel must fit the declared slots and arity");
+            fn->set_bound_arguments(1);
+            return fn;
+        }
+
+        // The bound answers of one function, read from its arguments once for the statement.
+        struct usage_state_t final : kernel_state {
+            explicit usage_state_t(std::pmr::memory_resource* resource)
+                : values(resource) {}
+
+            std::pmr::unordered_map<uint32_t, int64_t> values;
+            bool loaded{false};
+        };
+
+        core::result_wrapper_t<kernel_state_ptr> init_usage(kernel_context& ctx, kernel_init_args) {
+            return kernel_state_ptr{std::make_unique<usage_state_t>(ctx.exec_context().resource())};
+        }
+
+        // (relation, oids, values): the value bound for the relation. A relation with none is NULL for a size, as
+        // PostgreSQL answers an oid with no relation, and 0 for a row count, as it answers one with no statistics.
+        template<bool zero_when_missing>
+        core::error_t vector_usage_of(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+            auto* state = static_cast<usage_state_t*>(ctx.state());
+            if (!state->loaded) {
+                const auto oid_entry = inputs.data[1].data<list_entry_t>()[0];
+                const auto value_start = inputs.data[2].data<list_entry_t>()[0].offset;
+                const auto* oid_values = inputs.data[1].entry().data<uint32_t>();
+                const auto* values = inputs.data[2].entry().data<int64_t>();
+                state->values.reserve(oid_entry.length);
+                for (uint64_t at = 0; at < oid_entry.length; ++at) {
+                    state->values.emplace(oid_values[oid_entry.offset + at], values[value_start + at]);
+                }
+                state->loaded = true;
+            }
+            const auto* oid_source = inputs.data[0].data<uint32_t>();
+            auto* destination = output.data<int64_t>();
+            return for_each_strict(inputs, output, [&](uint64_t row) {
+                const auto found = state->values.find(oid_source[row]);
+                if (found != state->values.end()) {
+                    destination[row] = found->second;
+                } else if constexpr (zero_when_missing) {
+                    destination[row] = 0;
+                } else {
+                    output.set_null(row, true);
+                }
+            });
+        }
+
+        core::pmr::polymorphic_unique_ptr<vector_function> make_usage_func(std::pmr::memory_resource* resource,
+                                                                           std::string_view name,
+                                                                           std::string_view description,
+                                                                           vector_exec_fn kernel) {
+            function_doc doc{resource, "The engine's state of a relation", std::string{description}, {}, false};
+            auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                          std::string{name},
+                                                                          arity::fixed_num(3),
+                                                                          doc,
+                                                                          /*available_kernel_slots=*/size_t{1},
+                                                                          volatility_t::stable);
+            kernel_signature_t sig(
+                function_type_t::vector,
+                {parameter_type::exact(logical_type::OID),
+                 parameter_type::exact(complex_logical_type::create_list(complex_logical_type{logical_type::OID})),
+                 parameter_type::exact(complex_logical_type::create_list(complex_logical_type{logical_type::BIGINT}))},
+                {output_type::fixed(logical_type::BIGINT)});
+            vector_kernel k(std::move(sig), kernel, init_usage);
+            [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+            assert(!added.contains_error() && "usage kernel must fit the declared slots and arity");
+            fn->set_bound_arguments(2);
+            return fn;
+        }
+
+        // PostgreSQL 18's pg_size_pretty: bytes below 10240, then each unit while the value stays below 20480 of it,
+        // halves rounded away from zero.
+        struct size_unit_t {
+            std::string_view name;
+            uint64_t limit;
+            bool round;
+            uint8_t bits;
+        };
+
+        constexpr size_unit_t size_units[] = {{"bytes", 10 * 1024, false, 0},
+                                              {"kB", 20 * 1024 - 1, true, 10},
+                                              {"MB", 20 * 1024 - 1, true, 20},
+                                              {"GB", 20 * 1024 - 1, true, 30},
+                                              {"TB", 20 * 1024 - 1, true, 40},
+                                              {"PB", 20 * 1024 - 1, true, 50}};
+
+        core::error_t vector_size_pretty(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
+            const auto* sizes = inputs.data[0].data<int64_t>();
+            constexpr auto unit_count = std::size(size_units);
+            return for_each_strict(inputs, output, [&](uint64_t row) {
+                int64_t size = sizes[row];
+                for (std::size_t unit = 0; unit < unit_count; ++unit) {
+                    const auto& current = size_units[unit];
+                    const uint64_t magnitude =
+                        size < 0 ? uint64_t{0} - static_cast<uint64_t>(size) : static_cast<uint64_t>(size);
+                    if (unit + 1 == unit_count || magnitude < current.limit) {
+                        if (current.round) {
+                            size = (size + (size < 0 ? -1 : 1)) / 2;
+                        }
+                        std::string text = std::to_string(size);
+                        text += ' ';
+                        text += current.name;
+                        set_text(output, row, text);
+                        return;
+                    }
+                    const auto& next = size_units[unit + 1];
+                    const int shift = next.bits - current.bits - (next.round ? 1 : 0) + (current.round ? 1 : 0);
+                    size /= int64_t{1} << shift;
+                }
+            });
+        }
+    } // namespace
+
+    // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries pg_current_xact_id (238) .. pg_stat_get_dead_tuples
+    // (246); this stage runs last, after register_definition_functions.
+    void register_engine_state_functions(function_registry_t& r) {
+        auto* resource = r.resource();
+        r.add_builtin(make_transaction_id_func(resource, pg_current_xact_id_name));
+        r.add_builtin(make_transaction_id_func(resource, txid_current_name));
+        r.add_builtin(make_usage_func(resource,
+                                      pg_relation_size_name,
+                                      "pg_relation_size(oid) -> bigint: the bytes of the relation's own file",
+                                      vector_usage_of<false>));
+        r.add_builtin(make_usage_func(resource,
+                                      pg_table_size_name,
+                                      "pg_table_size(oid) -> bigint: the bytes of the relation without its "
+                                      "indexes",
+                                      vector_usage_of<false>));
+        r.add_builtin(make_usage_func(resource,
+                                      pg_indexes_size_name,
+                                      "pg_indexes_size(oid) -> bigint: the bytes of the table's indexes",
+                                      vector_usage_of<false>));
+        r.add_builtin(make_usage_func(resource,
+                                      pg_total_relation_size_name,
+                                      "pg_total_relation_size(oid) -> bigint: the bytes of the table and its "
+                                      "indexes",
+                                      vector_usage_of<false>));
+        {
+            function_doc doc{resource,
+                             "A size in bytes as a person reads it",
+                             "pg_size_pretty(bigint) -> text: the size in bytes, kB, MB, GB, TB or PB",
+                             {"size"},
+                             false};
+            auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
+                                                                          std::string{pg_size_pretty_name},
+                                                                          arity::unary(),
+                                                                          doc,
+                                                                          /*available_kernel_slots=*/size_t{1},
+                                                                          volatility_t::immutable);
+            kernel_signature_t sig(function_type_t::vector,
+                                   {parameter_type::exact(logical_type::BIGINT)},
+                                   {output_type::fixed(logical_type::TEXT)});
+            vector_kernel k(std::move(sig), vector_size_pretty);
+            [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
+            assert(!added.contains_error() && "pg_size_pretty must fit the declared slots and arity");
+            r.add_builtin(std::move(fn));
+        }
+        r.add_builtin(make_usage_func(resource,
+                                      pg_stat_get_live_tuples_name,
+                                      "pg_stat_get_live_tuples(oid) -> bigint: the table's rows no committed delete "
+                                      "took",
+                                      vector_usage_of<true>));
+        r.add_builtin(make_usage_func(resource,
+                                      pg_stat_get_dead_tuples_name,
+                                      "pg_stat_get_dead_tuples(oid) -> bigint: the table's rows a committed delete "
+                                      "took that VACUUM has not removed",
+                                      vector_usage_of<true>));
+    }
+
 } // namespace components::compute

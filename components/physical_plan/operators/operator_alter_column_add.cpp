@@ -25,10 +25,12 @@ namespace components::operators {
                                                              log_t log,
                                                              catalog::oid_t table_oid,
                                                              components::table::column_definition_t column,
+                                                             catalog::oid_t attrdef_oid,
                                                              components::table::storage_address_t address)
         : read_write_operator_t(resource, std::move(log), operator_type::alter_column_add)
         , table_oid_(table_oid)
         , column_(std::move(column))
+        , attrdef_oid_(attrdef_oid)
         , address_(std::move(address)) {}
 
     actor_zeta::unique_future<void> operator_alter_column_add_t::await_async_and_resume(pipeline::context_t* ctx) {
@@ -105,15 +107,24 @@ namespace components::operators {
         }
 
         const std::string typspec = catalog::encode_type_spec(column_.type());
-        std::string defspec;
-        if (column_.has_default_value()) {
+        const bool has_default = catalog::stores_attrdef(column_);
+        std::string adbin;
+        if (has_default) {
+            if (attrdef_oid_ == catalog::INVALID_OID) [[unlikely]] {
+                std::fprintf(stderr,
+                             "operator_alter_column_add: column %s has no pg_attrdef oid\n",
+                             column_.name().c_str());
+                assert(false && "operator_alter_column_add: the planner's oid allocation was skipped");
+                std::abort();
+            }
             // A DEFAULT that cannot be persisted fails the ALTER here, before any
             // catalog row is written — never a column that claims a default it has lost.
-            if (auto ec_spec = catalog::encode_default_spec(resource_, column_.default_value(), defspec);
-                ec_spec.contains_error()) {
-                set_error(std::move(ec_spec));
+            auto encoded = catalog::encode_adbin(resource_, column_);
+            if (encoded.has_error()) {
+                set_error(encoded.error());
                 co_return;
             }
+            adbin = std::move(encoded.value());
         }
         const auto att_type = catalog::pg_attribute_type_of(column_.type(), column_.atttypid());
         const catalog::oid_t atttypid = att_type.atttypid;
@@ -128,10 +139,9 @@ namespace components::operators {
                                                        att_type,
                                                        next_attnum,
                                                        column_.is_not_null(),
-                                                       column_.has_default_value(),
+                                                       has_default,
                                                        /*is_dropped=*/false,
                                                        typspec,
-                                                       defspec,
                                                        /*added_at_commit_id=*/0,
                                                        /*dropped_at_commit_id=*/0);
         auto [_w, wf] = actor_zeta::otterbrix::send(ctx->disk_address,
@@ -177,6 +187,25 @@ namespace components::operators {
         if (rng.count > 0) {
             ctx->pg_catalog_appends.push_back(std::move(rng));
         }
+        if (has_default) {
+            for (auto& write :
+                 catalog::build_attrdef_writes(resource_, attrdef_oid_, table_oid_, attoid, next_attnum, adbin)) {
+                auto [_aw, awf] = actor_zeta::otterbrix::send(ctx->disk_address,
+                                                              &services::disk::manager_disk_t::append_pg_catalog_row,
+                                                              exec_ctx,
+                                                              write.table_oid,
+                                                              std::move(write.row));
+                auto appended = co_await std::move(awf);
+                if (appended.has_error()) {
+                    set_error(appended.error());
+                    mark_failed();
+                    co_return;
+                }
+                if (appended.value().count > 0) {
+                    ctx->pg_catalog_appends.push_back(std::move(appended.value()));
+                }
+            }
+        }
         std::optional<components::vector::vector_t> stored_default;
         if (column_.has_default_value()) {
             stored_default = components::vector::make_constant_copy(resource_, column_.default_value());
@@ -220,11 +249,7 @@ namespace components::operators {
                 // on the owning agent before the first INSERT materialises the column.
                 table_oid_,
                 std::string(column_.name()),
-                std::string{},
-                // TYPE + DEFAULT travel with it: until an INSERT materialises the column, `SELECT <it>` is
-                // already a legal query (PostgreSQL 11+ attmissingval semantics), and the agent has no
-                // catalog to read the answer from otherwise.
-                components::pg_attribute_commit_id_backfill_t::added_column_type_t{column_.type(), defspec}});
+                std::string{}});
         }
 
         mark_executed();

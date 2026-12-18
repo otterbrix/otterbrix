@@ -22,7 +22,7 @@ namespace components::operators {
     namespace catalog = components::catalog;
 
     namespace {
-        // Where the pg_attribute reads below answer each column; only the FK child read carries attdefspec.
+        // Where the pg_attribute reads below answer each column.
         namespace attr_at {
             constexpr std::uint64_t attoid = 0;
             constexpr std::uint64_t attname = 1;
@@ -30,8 +30,13 @@ namespace components::operators {
             constexpr std::uint64_t attisdropped = 3;
             constexpr std::uint64_t atttypid = 4;
             constexpr std::uint64_t atttypspec = 5;
-            constexpr std::uint64_t attdefspec = 6;
         } // namespace attr_at
+
+        // Where the pg_attrdef read of an FK's child tables answers each column.
+        namespace attrdef_at {
+            constexpr std::uint64_t adnum = 0;
+            constexpr std::uint64_t adbin = 1;
+        } // namespace attrdef_at
 
         std::pmr::vector<std::uint64_t> pg_attribute_key_cols(std::pmr::memory_resource* resource) {
             std::pmr::vector<std::uint64_t> cols(resource);
@@ -46,10 +51,25 @@ namespace components::operators {
             return cols;
         }
 
-        std::pmr::vector<std::uint64_t> pg_attribute_fk_child_cols(std::pmr::memory_resource* resource) {
-            auto cols = pg_attribute_key_cols(resource);
-            cols.emplace_back(catalog::pg_attribute_col::attdefspec);
+        std::pmr::vector<std::uint64_t> pg_attrdef_fk_child_cols(std::pmr::memory_resource* resource) {
+            std::pmr::vector<std::uint64_t> cols(resource);
+            cols.emplace_back(catalog::pg_attrdef_col::adnum);
+            cols.emplace_back(catalog::pg_attrdef_col::adbin);
             return cols;
+        }
+
+        // The adbin of the child column at `attnum`; empty when it has no default.
+        std::string_view attrdef_of(const std::pmr::vector<components::vector::data_chunk_t>& attrdefs,
+                                    std::int32_t attnum) {
+            for (const auto& chunk : attrdefs) {
+                for (uint64_t row = 0; row < chunk.size(); ++row) {
+                    if (!chunk.is_null(attrdef_at::adnum, row) && !chunk.is_null(attrdef_at::adbin, row) &&
+                        chunk.get_value<std::int32_t>(attrdef_at::adnum, row) == attnum) {
+                        return chunk.get_value<std::string_view>(attrdef_at::adbin, row);
+                    }
+                }
+            }
+            return {};
         }
 
         bool attribute_row_is_dropped(const components::vector::data_chunk_t& chunk, uint64_t row) {
@@ -478,7 +498,7 @@ namespace components::operators {
                                                 kPgAttribute,
                                                 std::move(attr_c_keys),
                                                 components::operators::make_keys_batch(resource_, child_oids),
-                                                pg_attribute_fk_child_cols(resource_));
+                                                pg_attribute_key_cols(resource_));
 
                 std::pmr::vector<std::uint64_t> attr_p_keys(resource_);
                 attr_p_keys.emplace_back(catalog::pg_attribute_col::attrelid);
@@ -503,6 +523,28 @@ namespace components::operators {
                     co_return;
                 }
                 auto& parent_results = parent_results_r.value();
+
+                // SET DEFAULT takes the child columns' defaults, read in the same transaction as their columns; only
+                // a plan that reaches the children reads them.
+                std::pmr::vector<std::pmr::vector<components::vector::data_chunk_t>> child_attrdefs(resource_);
+                if (direction == direction_t::referencing) {
+                    std::pmr::vector<std::uint64_t> attrdef_keys(resource_);
+                    attrdef_keys.emplace_back(catalog::pg_attrdef_col::adrelid);
+                    auto [_d, fut_attrdef] =
+                        actor_zeta::otterbrix::send(ctx->disk_address,
+                                                    &services::disk::manager_disk_t::read_chunks_by_keys,
+                                                    exec_ctx,
+                                                    catalog::well_known_oid::pg_attrdef_table,
+                                                    std::move(attrdef_keys),
+                                                    components::operators::make_keys_batch(resource_, child_oids),
+                                                    pg_attrdef_fk_child_cols(resource_));
+                    auto attrdef_results_r = co_await std::move(fut_attrdef);
+                    if (attrdef_results_r.has_error()) {
+                        set_error(attrdef_results_r.error());
+                        co_return;
+                    }
+                    child_attrdefs = std::move(attrdef_results_r.value());
+                }
 
                 // PASS 2: per-FK name resolution + chained pg_class/pg_namespace reads, indexed by FK slot k.
                 for (std::size_t k = 0; k < pending_fks.size(); ++k) {
@@ -557,14 +599,11 @@ namespace components::operators {
                     fk.child_col_names = key_names(child_columns, fk.child_col_indices);
 
                     if (direction == direction_t::referencing) {
+                        std::pmr::vector<components::vector::data_chunk_t> no_attrdefs(resource_);
+                        const auto& attrdefs = k < child_attrdefs.size() ? child_attrdefs[k] : no_attrdefs;
                         for (auto position : fk.child_col_indices) {
-                            const auto& column = child_columns[position];
-                            std::string def_spec;
-                            if (!column.chunk->is_null(attr_at::attdefspec, column.row)) {
-                                def_spec.assign(
-                                    column.chunk->get_value<std::string_view>(attr_at::attdefspec, column.row));
-                            }
-                            fk.child_col_default_specs.push_back(std::move(def_spec));
+                            fk.child_col_default_specs.emplace_back(
+                                attrdef_of(attrdefs, child_columns[position].attnum));
                         }
                     }
 

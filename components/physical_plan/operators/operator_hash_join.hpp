@@ -109,9 +109,7 @@ namespace components::operators {
                 merged.emplace(resource, merged_types, vector::DEFAULT_VECTOR_CAPACITY);
             }
 
-            [[nodiscard]] bool residual_ready() const noexcept {
-                return gather_idx.has_value() && merged.has_value();
-            }
+            [[nodiscard]] bool residual_ready() const noexcept { return gather_idx.has_value() && merged.has_value(); }
 
             void reset_residual() noexcept {
                 pairs.clear();

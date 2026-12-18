@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <components/catalog/catalog_oids.hpp>
+#include <services/disk/oid_reservation.hpp>
 
 #include <memory>
 #include <string>
@@ -82,4 +83,46 @@ TEST_CASE("integration::cpp::oid_reuse::a_dropped_tables_oid") {
         run_ok(d, "VACUUM;");
     }
     CHECK(create(d, "reused") < keep);
+}
+
+TEST_CASE("integration::cpp::oid_reuse::an_exhausted_oid_space") {
+    auto config = test_create_config(integration_fixture_path("test_oid_exhausted"));
+    test_clear_directory(config);
+    config.log.level = log_t::level::off;
+    config.wal.max_segment_size = 8 * 1024;
+    // only the statements below truncate the journal
+    config.wal.auto_checkpoint_threshold_bytes = 1024ull * 1024ull * 1024ull;
+
+    {
+        test_spaces space(config);
+        auto* d = space.dispatcher();
+        run_ok(d, "CREATE DATABASE other;");
+        run_ok(d, "CREATE SCHEMA r;");
+        run_ok(d, "CREATE TABLE r.keep (id bigint, name string);");
+    }
+    auto resource = core::pmr::otterbrix_resource();
+    REQUIRE_FALSE(
+        services::disk::persist_oid_reservation(&resource, config.disk.path, components::catalog::OID_HARD_LIMIT)
+            .contains_error());
+
+    INFO("the start itself must not need an oid: other has an information_schema");
+    auto space = std::make_unique<test_spaces>(config);
+    auto* d = space->dispatcher();
+
+    const auto refused = [&](const std::string& sql) {
+        INFO("statement: " << sql);
+        auto cur = exec(d, sql);
+        REQUIRE(cur->is_error());
+        CHECK(cur->get_error().type == core::error_code_t::program_limit_exceeded);
+    };
+    refused("CREATE TABLE r.more (id bigint);");
+    refused("CREATE SCHEMA more;");
+    refused("ALTER TABLE r.keep ADD COLUMN extra bigint;");
+
+    for (int round = 0; round < 3; ++round) {
+        fill(d, round);
+        run_ok(d, "VACUUM;");
+    }
+    CHECK(run_ok(d, "SELECT id FROM r.keep;")->size() == 1500);
+    CHECK(create(d, "more") < components::catalog::OID_HARD_LIMIT);
 }

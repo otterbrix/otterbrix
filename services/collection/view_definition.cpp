@@ -224,6 +224,8 @@ namespace services::collection {
             const auto signatures = components::operators::proc_signatures(resource, *function);
             assert(use.signature < signatures.size());
             const auto& signature = signatures[use.signature];
+            // A signature has a row per argument list it expands to (proc_rows); they are written and dropped
+            // together, so the view depends on the first.
             const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& r) {
                 return r.name == function->name() && r.signature == signature;
             });

@@ -332,6 +332,76 @@ namespace components::casts {
                 }};
         }
 
+        // PostgreSQL's record_out: a NULL field writes nothing; a field is double-quoted when it is empty or holds
+        // '"', '\', '(', ')', ',' or white space, and inside the quotes '"' and '\' are doubled.
+        [[nodiscard]] bool field_needs_quoting(std::string_view text) noexcept {
+            if (text.empty()) {
+                return true;
+            }
+            for (char character : text) {
+                if (character == '"' || character == '\\' || character == '(' || character == ')' || character == ',' ||
+                    is_ascii_space(character)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        [[nodiscard]] cast_t struct_to_string_cast(std::vector<cast_t> fields) {
+            return cast_t{[fields = std::move(fields)](cast_kind kind,
+                                                       const vector::vector_t& source,
+                                                       vector::vector_t* result,
+                                                       const graph_execution_context& context,
+                                                       uint64_t count) -> core::error_t {
+                const auto& source_entries = source.entries();
+                std::pmr::vector<vector::vector_t> rendered(result->resource());
+                rendered.reserve(fields.size());
+                for (size_t index = 0; index < fields.size(); ++index) {
+                    rendered.emplace_back(result->resource(),
+                                          types::complex_logical_type{types::logical_type::TEXT},
+                                          count == 0 ? uint64_t{1} : count);
+                    core::error_t error = fields[index](kind, *source_entries[index], &rendered.back(), context, count);
+                    if (error.contains_error()) {
+                        return error;
+                    }
+                }
+                std::pmr::string text{result->resource()};
+                for (uint64_t row = 0; row < count; ++row) {
+                    if (source.is_null(row)) {
+                        result->set_null(row, true);
+                        continue;
+                    }
+                    text.clear();
+                    text.push_back('(');
+                    for (size_t index = 0; index < rendered.size(); ++index) {
+                        if (index != 0) {
+                            text.push_back(',');
+                        }
+                        if (rendered[index].is_null(row)) {
+                            continue;
+                        }
+                        const std::string_view value = rendered[index].get_value<std::string_view>(row);
+                        const bool quoted = field_needs_quoting(value);
+                        if (quoted) {
+                            text.push_back('"');
+                        }
+                        for (char character : value) {
+                            if (character == '"' || character == '\\') {
+                                text.push_back(character);
+                            }
+                            text.push_back(character);
+                        }
+                        if (quoted) {
+                            text.push_back('"');
+                        }
+                    }
+                    text.push_back(')');
+                    result->set_value(row, std::string_view{text});
+                }
+                return core::error_t::no_error();
+            }};
+        }
+
     } // namespace
 
     cast_t leaf_closure(cast_function_t fn) {
@@ -372,6 +442,18 @@ namespace components::casts {
                 return std::nullopt;
             }
             return list_or_array_to_string_cast(std::move(*element), is_list_or_array(source.child_type()));
+        }
+        if (source.type() == types::logical_type::STRUCT && target.type() == types::logical_type::TEXT) {
+            std::vector<cast_t> fields;
+            fields.reserve(source.child_types().size());
+            for (const auto& field_type : source.child_types()) {
+                std::optional<cast_t> field = registry.resolve(field_type, target, allowed);
+                if (!field.has_value()) {
+                    return std::nullopt;
+                }
+                fields.push_back(std::move(*field));
+            }
+            return struct_to_string_cast(std::move(fields));
         }
         if (source.type() == types::logical_type::MAP && target.type() == types::logical_type::MAP) {
             // Built over the key and the value directly, mirroring how the registry derives a

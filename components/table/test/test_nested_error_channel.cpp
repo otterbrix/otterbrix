@@ -175,6 +175,28 @@ TEST_CASE("nested column: a list offset past the element column reports data_cor
     REQUIRE(state.scan_error.type == core::error_code_t::data_corruption);
 }
 
+// A list column whose offsets could not be read has no last offset to skip its elements to.
+TEST_CASE("nested column: an unreadable offset stream is reported by a LIST scan and skip") {
+    env_t env;
+    auto& bm = env.block_manager;
+
+    auto list_type = complex_logical_type::create_list(complex_logical_type{logical_type::UBIGINT});
+    auto built = build_nested_column(env, bm, list_type, {{10, 20}, {30, 40, 50}});
+
+    column_scan_state state;
+    state.initialize(list_type);
+    built.column->initialize_scan(state);
+    state.current = nullptr; // no segment to read the offsets from
+
+    SECTION("scan") {
+        vector_t result(&env.resource, list_type, DEFAULT_VECTOR_CAPACITY);
+        REQUIRE(built.column->scan_count(state, result, 2) == 0);
+    }
+    SECTION("skip") { built.column->skip(state, 2); }
+    REQUIRE(state.has_error());
+    REQUIRE(state.scan_error.type == core::error_code_t::internal_error);
+}
+
 // (7) An unnamed struct is refused at the append gate: REACHABLE via create_variant's LIST(struct) with no alias.
 TEST_CASE("nested column: an unnamed nested struct is refused by initialize_append") {
     env_t env;

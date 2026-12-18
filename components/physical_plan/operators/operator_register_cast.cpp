@@ -45,11 +45,16 @@ namespace components::operators {
                                                       ctx->txn,
                                                       std::size_t{1});
         auto allocated = co_await std::move(oaf);
+        if (allocated.has_error()) {
+            set_error(allocated.error());
+            mark_failed();
+            co_return;
+        }
         // The identity is minted BEFORE the pg_cast row is built, and the round is checked: an unconsumed
         // round (allocate() answers INVALID_OID) would stamp a durable row with no identity, unreachable
         // and undeletable since find_cast_oid reads 0 back as "no such cast".
         catalog::oid_t cast_oid = catalog::INVALID_OID;
-        if (auto ec_oid = single_oid_from_round(resource_, std::move(allocated), "register_cast", cast_oid);
+        if (auto ec_oid = single_oid_from_round(resource_, std::move(allocated.value()), "register_cast", cast_oid);
             ec_oid.contains_error()) {
             set_error(std::move(ec_oid));
             mark_failed();

@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <components/catalog/system_table_schemas.hpp>
+#include <components/table/column_definition.hpp>
 #include <components/types/types.hpp>
 #include <components/vector/vector_builders.hpp>
 #include <core/date/date_types.hpp>
@@ -11,7 +12,7 @@
 #include <string>
 #include <vector>
 
-// pg_attribute.attdefspec and atttypspec are persisted. These tests pin today's exact text; a round trip alone
+// pg_attrdef.adbin (its value part) and atttypspec are persisted. These tests pin today's exact text; a round trip alone
 // stays green when encoder and decoder change together and old databases stop opening.
 
 using namespace components::catalog;
@@ -90,6 +91,42 @@ TEST_CASE("catalog golden: DEFAULT scalars") {
     auto text = decode_spec(complex_logical_type{logical_type::TEXT}, "V012303000000616263");
     REQUIRE(text.has_value());
     REQUIRE(text->get_value<std::string_view>(0) == "abc");
+}
+
+// adbin: the DEFAULT spec, '|', then the SQL text pg_get_expr answers (which may hold '|' itself).
+TEST_CASE("catalog golden: pg_attrdef adbin") {
+    const complex_logical_type bigint{logical_type::BIGINT};
+    components::table::column_definition_t column{"c", bigint, scalar(std::int64_t{42})};
+    SECTION("value and text") {
+        column.set_default_text("'42'::bigint");
+        auto adbin = encode_adbin(arena(), column);
+        REQUIRE_FALSE(adbin.has_error());
+        REQUIRE(adbin.value() == "V010E2A00000000000000|'42'::bigint");
+        auto back = decode_adbin(arena(), bigint, adbin.value());
+        REQUIRE_FALSE(back.has_error());
+        REQUIRE(back.value().get_value<std::int64_t>(0) == 42);
+    }
+    SECTION("text holding the separator") {
+        const complex_logical_type text{logical_type::TEXT};
+        components::table::column_definition_t piped{"c", text, scalar(std::string{"a|b"})};
+        piped.set_default_text("'a|b'::text");
+        auto adbin = encode_adbin(arena(), piped);
+        REQUIRE_FALSE(adbin.has_error());
+        REQUIRE(adbin.value() == "V012303000000617C62|'a|b'::text");
+        auto back = decode_adbin(arena(), text, adbin.value());
+        REQUIRE_FALSE(back.has_error());
+        REQUIRE(back.value().get_value<std::string_view>(0) == "a|b");
+    }
+    SECTION("a column of another type refuses it") {
+        auto back = decode_adbin(arena(), complex_logical_type{logical_type::INTEGER}, "V010E2A00000000000000|42");
+        REQUIRE(back.has_error());
+    }
+    SECTION("a DEFAULT without its text has none") { REQUIRE(encode_adbin(arena(), column).has_error()); }
+    SECTION("a NULL DEFAULT has none") {
+        components::table::column_definition_t null_default{"c", bigint, vec::make_null(arena(), bigint)};
+        null_default.set_default_text("NULL::bigint");
+        REQUIRE(encode_adbin(arena(), null_default).has_error());
+    }
 }
 
 TEST_CASE("catalog golden: DEFAULT DECIMAL carries no width/scale") {

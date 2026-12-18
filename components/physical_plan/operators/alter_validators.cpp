@@ -36,37 +36,36 @@ namespace components::operators::alter_validators {
         }
         auto& batches = batches_r.value();
 
-        // pg_attribute column layout (system_table_schemas.cpp::pg_attribute_columns):
-        //   [0]=attoid, [1]=attrelid, [2]=attname, [3]=atttypid, [4]=attnum,
-        //   [5]=attnotnull, [6]=atthasdefault, [7]=attisdropped, [8]=atttypspec,
-        //   [9]=attdefspec, [10]=added_at_commit_id, [11]=dropped_at_commit_id.
         // Keep a row only if visible to this snapshot: not tombstoned, and
         //   added_at_commit_id <= horizon AND (dropped_at == 0 OR dropped_at > horizon).
+        namespace col = components::catalog::pg_attribute_col;
         const std::uint64_t horizon = exec_ctx.txn.snapshot_horizon;
 
         std::pmr::vector<std::string> out(resource);
         for (auto& chunk : batches) {
-            if (chunk.column_count() < 12)
+            if (chunk.column_count() <= col::dropped_at_commit_id)
                 continue;
             out.reserve(out.size() + chunk.size());
             for (uint64_t i = 0; i < chunk.size(); ++i) {
                 // attname required
-                if (chunk.is_null(2, i))
+                if (chunk.is_null(col::attname, i))
                     continue;
                 // attisdropped boolean tombstone (fast reject)
-                if (!chunk.is_null(7, i) && chunk.get_value<bool>(7, i))
+                if (!chunk.is_null(col::attisdropped, i) && chunk.get_value<bool>(col::attisdropped, i))
                     continue;
-                if (!chunk.is_null(10, i)) {
-                    const auto added_at = static_cast<std::uint64_t>(chunk.get_value<std::int64_t>(10, i));
+                if (!chunk.is_null(col::added_at_commit_id, i)) {
+                    const auto added_at =
+                        static_cast<std::uint64_t>(chunk.get_value<std::int64_t>(col::added_at_commit_id, i));
                     if (added_at > horizon)
                         continue;
                 }
-                if (!chunk.is_null(11, i)) {
-                    const auto dropped_at = static_cast<std::uint64_t>(chunk.get_value<std::int64_t>(11, i));
+                if (!chunk.is_null(col::dropped_at_commit_id, i)) {
+                    const auto dropped_at =
+                        static_cast<std::uint64_t>(chunk.get_value<std::int64_t>(col::dropped_at_commit_id, i));
                     if (dropped_at != 0 && dropped_at <= horizon)
                         continue;
                 }
-                out.emplace_back(std::string(chunk.get_value<std::string_view>(2, i)));
+                out.emplace_back(std::string(chunk.get_value<std::string_view>(col::attname, i)));
             }
         }
         co_return out;

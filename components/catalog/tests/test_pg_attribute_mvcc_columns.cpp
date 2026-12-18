@@ -60,7 +60,7 @@ TEST_CASE("catalog::ddl::create_table_writes_the_mvcc_columns_of_pg_attribute") 
 
     const auto* schema = find_system_table(well_known_oid::pg_attribute_table);
     REQUIRE(schema != nullptr);
-    REQUIRE(schema->columns.size() == 14);
+    REQUIRE(schema->columns.size() == 13);
 
     bool saw_pg_attribute = false;
     for (const auto& w : writes) {

@@ -21,7 +21,7 @@
 
 namespace components::catalog {
 
-    // PostgreSQL-style system catalog schemas: 17 hardcoded relation definitions plus their
+    // PostgreSQL-style system catalog schemas: 19 hardcoded relation definitions plus their
     // bootstrap rows (deviations from PG-canonical columns are listed in system_table_schemas.cpp).
     // After bootstrap, every catalog operation is a regular insert/scan against one of these tables.
 
@@ -41,6 +41,10 @@ namespace components::catalog {
 
     // System tables are addressed by oid; nullptr means the OID isn't a system table.
     const system_table_def_t* find_system_table(oid_t relation_oid);
+
+    // The position of a system table's "oid" column, the row's identity; -1 for a table without one (or no system
+    // table).
+    [[nodiscard]] int64_t oid_column_of(oid_t relation_oid);
 
     // The system table a bare name finds in pg_catalog (name resolution only); nullptr when none is called so.
     const system_table_def_t* find_system_table_by_name(std::string_view name);
@@ -121,5 +125,17 @@ namespace components::catalog {
                                                     const types::complex_logical_type& column_type,
                                                     std::string_view spec,
                                                     std::optional<vector::vector_t>& out);
+
+    // pg_attrdef.adbin: "<value>|<SQL text>" — the value as encode_default_spec writes it (its type tag checked
+    // against the column's on read) and column.default_text(), what pg_get_expr answers. A NULL default has no row.
+    [[nodiscard]] core::result_wrapper_t<std::string> encode_adbin(std::pmr::memory_resource* resource,
+                                                                   const table::column_definition_t& column);
+    // The default `adbin` holds for a column of `column_type`; data_corruption when it is of another type.
+    [[nodiscard]] core::result_wrapper_t<vector::vector_t> decode_adbin(std::pmr::memory_resource* resource,
+                                                                        const types::complex_logical_type& column_type,
+                                                                        std::string_view adbin);
+
+    // Whether a column's DEFAULT is a pg_attrdef row: it has one and it is not NULL (PostgreSQL stores no NULL default).
+    [[nodiscard]] bool stores_attrdef(const table::column_definition_t& column);
 
 } // namespace components::catalog

@@ -193,14 +193,11 @@ namespace {
                                                          std::move(specs));
         REQUIRE(test_helpers::wait_ready(deleted));
         REQUIRE_FALSE(std::move(deleted).take_ready().has_error());
-        auto writes = catalog::build_create_function_writes(resource,
-                                                            name,
-                                                            catalog::well_known_oid::pg_catalog_namespace,
-                                                            oid,
-                                                            1,
-                                                            0,
-                                                            proargmatchers,
-                                                            prorettype);
+        catalog::proc_row_t row{resource};
+        row.signature = catalog::proc_signature_t{1, proargmatchers, prorettype};
+        auto writes = catalog::build_create_function_writes(
+            resource,
+            catalog::pg_proc_row_t{oid, name, catalog::well_known_oid::pg_catalog_namespace, 0, &row});
         auto [_a, appended] = actor_zeta::otterbrix::send(space.disk_address(),
                                                           &services::disk::manager_disk_t::append_pg_catalog_row,
                                                           ctx,

@@ -54,6 +54,17 @@ namespace components::catalog {
     };
     [[nodiscard]] std::size_t pg_catalog_view_oid_demand();
     [[nodiscard]] std::vector<pg_catalog_view_t> pg_catalog_views();
+    // The oid of the pg_catalog view `name`; INVALID_OID when there is none.
+    [[nodiscard]] oid_t pg_catalog_view_oid(std::string_view name);
+
+    // A pg_catalog view standing in for the system table that stores its rows (pg_class for pg_class_store): clients
+    // see one relation, of the view's name and columns and the store's oid; the view's own catalog rows are not shown.
+    struct catalog_stand_in_t {
+        std::string name;
+        oid_t view_oid;
+        oid_t store_oid;
+    };
+    [[nodiscard]] const std::vector<catalog_stand_in_t>& catalog_stand_ins();
     [[nodiscard]] core::result_wrapper_t<std::vector<catalog_write_t>>
     build_pg_catalog_views_writes(std::pmr::memory_resource* resource,
                                   oid_t namespace_oid,

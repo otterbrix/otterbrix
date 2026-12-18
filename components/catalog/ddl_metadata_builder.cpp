@@ -67,6 +67,23 @@ namespace components::catalog {
             vec.validity().set(row, true);
         }
 
+        void set_oid_list(vector::data_chunk_t& c,
+                          size_t col,
+                          size_t row,
+                          std::span<const oid_t> values,
+                          std::pmr::memory_resource* r) {
+            auto& vec = c.data[col];
+            auto* buffer = static_cast<vector::list_vector_buffer_t*>(vec.auxiliary().get());
+            const uint64_t offset = buffer->size();
+            if (!values.empty()) {
+                vector::vector_t elements(r, types::complex_logical_type{types::logical_type::OID}, values.size());
+                std::copy(values.begin(), values.end(), elements.template data<oid_t>());
+                buffer->append(elements, values.size());
+            }
+            vec.template data<types::list_entry_t>()[row] = types::list_entry_t{offset, values.size()};
+            vec.validity().set(row, true);
+        }
+
         struct pg_rows_t {
             std::pmr::vector<vector::data_chunk_t> chunks;
         };
@@ -191,7 +208,6 @@ namespace components::catalog {
             bool has_default{false};
             bool is_dropped{false};
             std::string typspec;
-            std::string defspec;
             std::int64_t added_at_commit_id{0};
             std::int64_t dropped_at_commit_id{0};
         };
@@ -200,28 +216,28 @@ namespace components::catalog {
                                          oid_t table_oid,
                                          std::span<const attribute_row_t> rows) {
             const auto& def = system_table(pg_attribute_oid);
-            return make_pg_row_batch(resource,
-                                     def.columns,
-                                     rows.size(),
-                                     [&](pg_rows_t& c, std::pmr::memory_resource* r) {
-                                         for (std::size_t i = 0; i < rows.size(); ++i) {
-                                             const auto& a = rows[i];
-                                             set_oid(c, 0, i, a.attoid);
-                                             set_oid(c, 1, i, table_oid);
-                                             set_str(c, 2, i, a.name, r);
-                                             set_oid(c, pg_attribute_col::atttypid, i, a.type.atttypid);
-                                             set_i32(c, 4, i, a.attnum);
-                                             set_bool(c, 5, i, a.not_null);
-                                             set_bool(c, 6, i, a.has_default);
-                                             set_bool(c, 7, i, a.is_dropped);
-                                             set_str(c, 8, i, a.typspec, r);
-                                             set_str(c, 9, i, a.defspec, r);
-                                             set_i64(c, 10, i, a.added_at_commit_id);
-                                             set_i64(c, 11, i, a.dropped_at_commit_id);
-                                             set_i32(c, pg_attribute_col::atttypmod, i, a.type.atttypmod);
-                                             set_i16(c, pg_attribute_col::attndims, i, a.type.attndims);
-                                         }
-                                     });
+            return make_pg_row_batch(
+                resource,
+                def.columns,
+                rows.size(),
+                [&](pg_rows_t& c, std::pmr::memory_resource* r) {
+                    for (std::size_t i = 0; i < rows.size(); ++i) {
+                        const auto& a = rows[i];
+                        set_oid(c, pg_attribute_col::attoid, i, a.attoid);
+                        set_oid(c, pg_attribute_col::attrelid, i, table_oid);
+                        set_str(c, pg_attribute_col::attname, i, a.name, r);
+                        set_oid(c, pg_attribute_col::atttypid, i, a.type.atttypid);
+                        set_i32(c, pg_attribute_col::attnum, i, a.attnum);
+                        set_bool(c, pg_attribute_col::attnotnull, i, a.not_null);
+                        set_bool(c, pg_attribute_col::atthasdefault, i, a.has_default);
+                        set_bool(c, pg_attribute_col::attisdropped, i, a.is_dropped);
+                        set_str(c, pg_attribute_col::atttypspec, i, a.typspec, r);
+                        set_i64(c, pg_attribute_col::added_at_commit_id, i, a.added_at_commit_id);
+                        set_i64(c, pg_attribute_col::dropped_at_commit_id, i, a.dropped_at_commit_id);
+                        set_i32(c, pg_attribute_col::atttypmod, i, a.type.atttypmod);
+                        set_i16(c, pg_attribute_col::attndims, i, a.type.attndims);
+                    }
+                });
         }
 
         // Every relation is disk-backed, so relstoragemode is a write-only column, always 'd'.
@@ -323,6 +339,7 @@ namespace components::catalog {
 
         std::vector<attribute_row_t> attrs;
         attrs.reserve(columns.size());
+        std::vector<catalog_write_t> attrdef_writes;
         {
             std::int32_t attnum = 0;
             for (auto& col : columns) {
@@ -335,15 +352,24 @@ namespace components::catalog {
                 a.name = col.name();
                 a.attnum = attnum;
                 a.not_null = col.is_not_null();
-                a.has_default = col.has_default_value();
+                a.has_default = stores_attrdef(col);
                 a.typspec = encode_type_spec(col.type());
-                if (col.has_default_value()) {
+                if (a.has_default) {
                     // A DEFAULT the codec can't carry is rejected upstream; failing here means that gate was bypassed.
-                    auto encoded = encode_default_spec(resource, col.default_value(), a.defspec);
-                    assert(!encoded.contains_error() && "ungated DEFAULT reached build_create_table_writes");
-                    if (encoded.contains_error()) {
-                        a.defspec.clear();
+                    auto adbin = encode_adbin(resource, col);
+                    assert(!adbin.has_error() && "ungated DEFAULT reached build_create_table_writes");
+                    if (adbin.has_error()) {
                         a.has_default = false;
+                    } else {
+                        auto writes = build_attrdef_writes(resource,
+                                                           oid_batch.allocate(),
+                                                           table_oid,
+                                                           a.attoid,
+                                                           attnum,
+                                                           adbin.value());
+                        attrdef_writes.insert(attrdef_writes.end(),
+                                              std::make_move_iterator(writes.begin()),
+                                              std::make_move_iterator(writes.end()));
                     }
                 }
                 attrs.push_back(std::move(a));
@@ -353,6 +379,9 @@ namespace components::catalog {
         if (!attrs.empty()) {
             append_writes(result, pg_attribute_oid, make_pg_attribute_rows(resource, table_oid, attrs));
         }
+        result.insert(result.end(),
+                      std::make_move_iterator(attrdef_writes.begin()),
+                      std::make_move_iterator(attrdef_writes.end()));
 
         {
             const auto& dep_def = system_table(pg_depend_oid);
@@ -719,6 +748,31 @@ namespace components::catalog {
         return result;
     }
 
+    vector::data_chunk_t make_pg_authid_row(std::pmr::memory_resource* resource,
+                                            oid_t role_oid,
+                                            std::string_view role_name,
+                                            const role_attributes_t& attributes) {
+        const auto& def = system_table(well_known_oid::pg_authid_table);
+        return make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
+            if (role_oid == INVALID_OID) {
+                c.data[pg_authid_col::oid].set_null(0, true);
+            } else {
+                set_oid(c, pg_authid_col::oid, 0, role_oid);
+            }
+            set_str(c, pg_authid_col::rolname, 0, role_name, r);
+            set_bool(c, pg_authid_col::rolsuper, 0, attributes.superuser);
+            set_bool(c, pg_authid_col::rolinherit, 0, attributes.inherit);
+            set_bool(c, pg_authid_col::rolcreaterole, 0, attributes.create_role);
+            set_bool(c, pg_authid_col::rolcreatedb, 0, attributes.create_db);
+            set_bool(c, pg_authid_col::rolcanlogin, 0, attributes.can_login);
+            set_bool(c, pg_authid_col::rolreplication, 0, attributes.replication);
+            set_bool(c, pg_authid_col::rolbypassrls, 0, attributes.bypass_rls);
+            set_i32(c, pg_authid_col::rolconnlimit, 0, attributes.connection_limit);
+            c.data[pg_authid_col::rolpassword].set_null(0, true);
+            c.data[pg_authid_col::rolvaliduntil].set_null(0, true);
+        });
+    }
+
     vector::data_chunk_t make_pg_type_row(std::pmr::memory_resource* resource,
                                           oid_t type_oid,
                                           std::string_view type_name,
@@ -815,30 +869,32 @@ namespace components::catalog {
         return result;
     }
 
-    std::vector<catalog_write_t> build_create_function_writes(std::pmr::memory_resource* resource,
-                                                              const std::string& function_name,
-                                                              oid_t namespace_oid,
-                                                              oid_t fn_oid,
-                                                              std::int32_t pronargs,
-                                                              std::int64_t prouid,
-                                                              const std::string& proargmatchers,
-                                                              const std::string& prorettype) {
-        std::vector<catalog_write_t> result;
+    vector::data_chunk_t make_pg_proc_row(std::pmr::memory_resource* resource, const pg_proc_row_t& proc) {
+        const auto& def = system_table(pg_proc_oid);
+        return make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
+            const auto& row = *proc.row;
+            set_oid(c, pg_proc_col::oid, 0, proc.oid);
+            set_str(c, pg_proc_col::proname, 0, proc.name, r);
+            set_oid(c, pg_proc_col::pronamespace, 0, proc.namespace_oid);
+            set_i32(c, pg_proc_col::pronargs, 0, row.signature.pronargs);
+            if (proc.prouid < 0) {
+                c.data[pg_proc_col::prouid].set_null(0, true);
+            } else {
+                set_i64(c, pg_proc_col::prouid, 0, proc.prouid);
+            }
+            set_str(c, pg_proc_col::proargmatchers, 0, row.signature.proargmatchers, r);
+            set_str(c, pg_proc_col::prorettype, 0, row.signature.prorettype, r);
+            set_oid_list(c, pg_proc_col::proargtypes, 0, row.arguments.proargtypes, r);
+            set_oid(c, pg_proc_col::provariadic, 0, row.arguments.provariadic);
+        });
+    }
 
-        {
-            const auto& def = system_table(pg_proc_oid);
-            auto chunk =
-                make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
-                    set_oid(c, 0, 0, fn_oid);
-                    set_str(c, 1, 0, function_name, r);
-                    set_oid(c, 2, 0, namespace_oid);
-                    set_i32(c, 3, 0, pronargs);
-                    set_i64(c, 4, 0, prouid);
-                    set_str(c, 5, 0, proargmatchers, r);
-                    set_str(c, 6, 0, prorettype, r);
-                });
-            result.push_back(make_write(pg_proc_oid, std::move(chunk)));
-        }
+    std::vector<catalog_write_t> build_create_function_writes(std::pmr::memory_resource* resource,
+                                                              const pg_proc_row_t& proc) {
+        std::vector<catalog_write_t> result;
+        result.push_back(make_write(pg_proc_oid, make_pg_proc_row(resource, proc)));
+        const oid_t fn_oid = proc.oid;
+        const oid_t namespace_oid = proc.namespace_oid;
 
         {
             const auto& def = system_table(pg_depend_oid);
@@ -1032,7 +1088,6 @@ namespace components::catalog {
                                                 bool has_default,
                                                 bool is_dropped,
                                                 const std::string& typspec,
-                                                const std::string& defspec,
                                                 std::int64_t added_at_commit_id,
                                                 std::int64_t dropped_at_commit_id) {
         const attribute_row_t row{attoid,
@@ -1043,11 +1098,43 @@ namespace components::catalog {
                                   has_default,
                                   is_dropped,
                                   typspec,
-                                  defspec,
                                   added_at_commit_id,
                                   dropped_at_commit_id};
         return std::move(
             make_pg_attribute_rows(resource, table_oid, std::span<const attribute_row_t>{&row, 1}).chunks.front());
+    }
+
+    std::vector<catalog_write_t> build_attrdef_writes(std::pmr::memory_resource* resource,
+                                                      oid_t attrdef_oid,
+                                                      oid_t table_oid,
+                                                      oid_t attoid,
+                                                      std::int32_t attnum,
+                                                      const std::string& adbin) {
+        std::vector<catalog_write_t> result;
+        const auto& def = system_table(well_known_oid::pg_attrdef_table);
+        result.push_back(make_write(
+            well_known_oid::pg_attrdef_table,
+            make_pg_rows(resource, def.columns, 1, [&](vector::data_chunk_t& c, std::pmr::memory_resource* r) {
+                set_oid(c, pg_attrdef_col::oid, 0, attrdef_oid);
+                set_oid(c, pg_attrdef_col::adrelid, 0, table_oid);
+                set_i32(c, pg_attrdef_col::adnum, 0, attnum);
+                set_str(c, pg_attrdef_col::adbin, 0, adbin, r);
+            })));
+        result.push_back(make_write(pg_depend_oid,
+                                    build_pg_depend_row(resource,
+                                                        well_known_oid::pg_attrdef_table,
+                                                        attrdef_oid,
+                                                        well_known_oid::pg_attribute_table,
+                                                        attoid,
+                                                        deptype::auto_dep)));
+        result.push_back(make_write(pg_depend_oid,
+                                    build_pg_depend_row(resource,
+                                                        well_known_oid::pg_attrdef_table,
+                                                        attrdef_oid,
+                                                        well_known_oid::pg_class_table,
+                                                        table_oid,
+                                                        deptype::auto_dep)));
+        return result;
     }
 
     vector::data_chunk_t build_pg_index_row(std::pmr::memory_resource* resource,

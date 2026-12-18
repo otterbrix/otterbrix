@@ -33,7 +33,7 @@ namespace components::catalog {
         // Positions of the key columns among the table's live columns in attnum order
         std::vector<std::size_t> child_col_indices;
         std::vector<std::size_t> parent_col_indices;
-        // attdefspec strings for each FK column (parallel to child_col_names).
+        // pg_attrdef.adbin of each FK column (parallel to child_col_names).
         // Empty string = column has no default (NULL will be used for SET DEFAULT).
         std::vector<std::string> child_col_default_specs;
         // Parallel to child_col_names.

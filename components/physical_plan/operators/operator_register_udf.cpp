@@ -40,14 +40,21 @@ namespace components::operators {
         }
 
         const std::string func_name{function_->name()};
-        const auto signatures = proc_signatures(resource_, *function_);
+        auto expanded = catalog::proc_rows(resource_, *function_);
+        if (expanded.has_error()) {
+            set_error(expanded.error());
+            mark_failed();
+            co_return;
+        }
+        const auto& signatures = expanded.value();
 
         components::execution_context_t exec_ctx{ctx->session, ctx->txn, {}};
 
-        // 1. PostgreSQL 18 ProcedureCreate, one pg_proc row per kernel signature: a row with this name and these
-        //    inputs is kept (oid, and the edges of what depends on it) and rewritten, because prouid belongs to this
-        //    process; other inputs are another function, a row of its own next to the old ones. A name the engine
-        //    seeded (pg_catalog) is not taken. A signature the statement's registry holds was refused before this runs.
+        // 1. PostgreSQL 18 ProcedureCreate, one pg_proc row per argument list of each kernel signature: a row with
+        //    this name and these inputs is kept (oid, and the edges of what depends on it) and rewritten, because
+        //    prouid belongs to this process; other inputs are another function, a row of its own next to the old
+        //    ones. A built-in of the name is another schema's function. A signature the statement's registry holds
+        //    was refused before this runs.
         std::pmr::vector<catalog::oid_t> row_oids(signatures.size(), catalog::INVALID_OID, resource_);
         std::pmr::vector<catalog::oid_t> rewritten(resource_);
         if (ctx->disk_address != actor_zeta::address_t::empty_address()) {
@@ -64,24 +71,20 @@ namespace components::operators {
                 co_return;
             }
             const auto& matches = matches_r.value();
-            if (std::any_of(matches.begin(), matches.end(), [](const auto& m) {
-                    return m.namespace_oid == catalog::well_known_oid::pg_catalog_namespace;
-                })) {
-                set_error(core::error_t{
-                    core::error_code_t::duplicate_function,
-                    std::pmr::string{"register_udf: a function named '" + func_name + "' already exists in the catalog",
-                                     resource_}});
-                mark_failed();
-                co_return;
-            }
             for (std::size_t i = 0; i < signatures.size(); ++i) {
+                const auto& wanted = signatures[i];
                 const auto existing = std::find_if(matches.begin(), matches.end(), [&](const auto& m) {
-                    return m.namespace_oid == schema_oid_ && m.signature.proargmatchers == signatures[i].proargmatchers;
+                    return m.namespace_oid == schema_oid_ &&
+                           m.signature.proargmatchers == wanted.signature.proargmatchers &&
+                           std::equal(m.proargtypes.begin(),
+                                      m.proargtypes.end(),
+                                      wanted.arguments.proargtypes.begin(),
+                                      wanted.arguments.proargtypes.end());
                 });
                 if (existing == matches.end()) {
                     continue;
                 }
-                if (existing->signature != signatures[i]) {
+                if (existing->signature != wanted.signature) {
                     set_error(core::error_t{core::error_code_t::invalid_function_definition,
                                             std::pmr::string{"register_udf: cannot change return type of existing "
                                                              "function \"" +
@@ -97,20 +100,32 @@ namespace components::operators {
 
         // 2. The oid of each new row.
         if (ctx->disk_address != actor_zeta::address_t::empty_address()) {
-            for (auto& oid : row_oids) {
-                if (oid != catalog::INVALID_OID) {
-                    continue;
-                }
+            const auto missing =
+                static_cast<std::size_t>(std::count(row_oids.begin(), row_oids.end(), catalog::INVALID_OID));
+            if (missing > 0) {
                 auto [_oa, oaf] = actor_zeta::otterbrix::send(ctx->disk_address,
                                                               &services::disk::manager_disk_t::allocate_oids_batch,
                                                               ctx->txn,
-                                                              std::size_t{1});
+                                                              missing);
                 auto allocated = co_await std::move(oaf);
-                if (auto ec_oid = single_oid_from_round(resource_, std::move(allocated), "register_udf", oid);
+                if (allocated.has_error()) {
+                    set_error(allocated.error());
+                    mark_failed();
+                    co_return;
+                }
+                std::pmr::vector<catalog::oid_t> minted{resource_};
+                if (auto ec_oid =
+                        oids_from_round(resource_, std::move(allocated.value()), missing, "register_udf", &minted);
                     ec_oid.contains_error()) {
                     set_error(std::move(ec_oid));
                     mark_failed();
                     co_return;
+                }
+                auto next = minted.begin();
+                for (auto& oid : row_oids) {
+                    if (oid == catalog::INVALID_OID) {
+                        oid = *next++;
+                    }
                 }
             }
 
@@ -134,14 +149,8 @@ namespace components::operators {
 
             std::vector<catalog::catalog_write_t> fn_writes;
             for (std::size_t i = 0; i < signatures.size(); ++i) {
-                for (auto& w : catalog::build_create_function_writes(resource_,
-                                                                     func_name,
-                                                                     target_ns,
-                                                                     row_oids[i],
-                                                                     signatures[i].pronargs,
-                                                                     prouid,
-                                                                     signatures[i].proargmatchers,
-                                                                     signatures[i].prorettype)) {
+                const catalog::pg_proc_row_t proc{row_oids[i], func_name, target_ns, prouid, &signatures[i]};
+                for (auto& w : catalog::build_create_function_writes(resource_, proc)) {
                     fn_writes.push_back(std::move(w));
                 }
             }

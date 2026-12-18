@@ -324,11 +324,11 @@ namespace {
         auto oids = test.disk_invoke(&manager_disk_t::allocate_oids_batch,
                                      components::table::transaction_data::committed(),
                                      std::size_t{1});
-        REQUIRE_FALSE(oids.empty());
+        REQUIRE_FALSE(oids.has_error());
         auto writes_r = components::catalog::build_create_constraint_writes(resource,
                                                                             con_name,
                                                                             table_oid,
-                                                                            oids.front(),
+                                                                            oids.value().front(),
                                                                             /*contype=*/'u',
                                                                             components::catalog::INVALID_OID,
                                                                             key_attoids,

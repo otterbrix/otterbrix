@@ -150,9 +150,9 @@ namespace components::casts::kernels {
             }
             if (std::isinf(value)) {
                 vector::set_decimal_raw(result,
-                                          row,
-                                          std::signbit(value) ? types::decimal_special::negative_infinity(physical)
-                                                              : types::decimal_special::positive_infinity(physical));
+                                        row,
+                                        std::signbit(value) ? types::decimal_special::negative_infinity(physical)
+                                                            : types::decimal_special::positive_infinity(physical));
                 continue;
             }
             double scaled = std::round(static_cast<double>(value) * types::DOUBLE_POWERS_OF_TEN[scale]);
@@ -186,9 +186,9 @@ namespace components::casts::kernels {
             }
             if (std::isinf(value)) {
                 vector::set_decimal_raw(result,
-                                          row,
-                                          std::signbit(value) ? types::decimal_special::negative_infinity(physical)
-                                                              : types::decimal_special::positive_infinity(physical));
+                                        row,
+                                        std::signbit(value) ? types::decimal_special::negative_infinity(physical)
+                                                            : types::decimal_special::positive_infinity(physical));
                 continue;
             }
             double scaled = std::round(static_cast<double>(value) * types::DOUBLE_POWERS_OF_TEN[scale]);
@@ -313,8 +313,8 @@ namespace components::casts::kernels {
                                      std::pmr::string{"out of range", result->resource()}};
             }
             vector::set_decimal_raw(result,
-                                      row,
-                                      detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
+                                    row,
+                                    detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
         }
         return core::error_t::no_error();
     }
@@ -339,8 +339,8 @@ namespace components::casts::kernels {
                 continue;
             }
             vector::set_decimal_raw(result,
-                                      row,
-                                      detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
+                                    row,
+                                    detail::numeric_convert<types::int128_t>(value) * types::POWERS_OF_TEN[scale]);
         }
     }
 
@@ -362,8 +362,8 @@ namespace components::casts::kernels {
             types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(source_physical, raw)) {
                 vector::set_decimal_raw(result,
-                                          row,
-                                          detail::map_decimal_special(source_physical, result_physical, raw));
+                                        row,
+                                        detail::map_decimal_special(source_physical, result_physical, raw));
                 continue;
             }
             auto out = types::rescale_decimal(raw, source_scale, result_scale, result_width);
@@ -394,8 +394,8 @@ namespace components::casts::kernels {
             types::int128_t raw = vector::get_decimal_raw(source, row);
             if (types::decimal_special::is_special(source_physical, raw)) {
                 vector::set_decimal_raw(result,
-                                          row,
-                                          detail::map_decimal_special(source_physical, result_physical, raw));
+                                        row,
+                                        detail::map_decimal_special(source_physical, result_physical, raw));
                 continue;
             }
             auto out = types::rescale_decimal(raw, source_scale, result_scale, result_width);

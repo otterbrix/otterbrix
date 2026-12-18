@@ -144,4 +144,11 @@ namespace services::index {
         }
     }
 
+    std::filesystem::path index_directory(const std::filesystem::path& path_db,
+                                          components::catalog::oid_t table_oid,
+                                          components::catalog::oid_t index_oid) {
+        return path_db / std::to_string(static_cast<unsigned>(table_oid)) /
+               std::to_string(static_cast<unsigned>(index_oid));
+    }
+
 } // namespace services::index

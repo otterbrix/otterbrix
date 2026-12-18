@@ -51,7 +51,7 @@ namespace services::disk {
     manager_disk_t::unique_future<core::result_wrapper_t<std::pmr::vector<resolve_function_result_t>>>
     manager_disk_t::resolve_function_by_name(execution_context_t ctx, std::string name) {
         std::pmr::vector<resolve_function_result_t> out(resource());
-        auto batches_r = co_await scan_table(pg_proc_oid, std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6}, ctx.txn);
+        auto batches_r = co_await scan_table(pg_proc_oid, std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}, ctx.txn);
         if (batches_r.has_error()) {
             co_return batches_r.convert_error<std::pmr::vector<resolve_function_result_t>>();
         }
@@ -100,7 +100,7 @@ namespace services::disk {
 
     // Direct replay methods: synchronous, no MVCC, for physical WAL replay.
 
-    manager_disk_t::unique_future<std::vector<components::catalog::oid_t>>
+    manager_disk_t::unique_future<core::result_wrapper_t<std::vector<components::catalog::oid_t>>>
     manager_disk_t::allocate_oids_batch(components::table::transaction_data txn, std::size_t count) {
         std::vector<components::catalog::oid_t> batch;
         batch.reserve(count);
@@ -113,7 +113,7 @@ namespace services::disk {
                 if (auto persisted = persist_oid_free_set(resource(), config_.path, next.spans());
                     persisted.contains_error()) {
                     error(log_, "manager_disk_t::allocate_oids_batch: no oid is handed out: {}", persisted.what);
-                    co_return std::vector<components::catalog::oid_t>{};
+                    co_return persisted;
                 }
                 oid_free_ = std::move(next);
                 oid_claimed_.assign(taken.rbegin(), taken.rend());
@@ -124,12 +124,21 @@ namespace services::disk {
                 oid_claimed_.pop_back();
             } else {
                 oid = oid_gen_.allocate();
+                if (oid == components::catalog::INVALID_OID) {
+                    error(log_, "manager_disk_t::allocate_oids_batch: the oid space is exhausted");
+                    co_return core::error_t{
+                        core::error_code_t::program_limit_exceeded,
+                        std::pmr::string{"the database has run out of object identifiers (OIDs)\n"
+                                         "HINT: Drop objects that are no longer needed and run VACUUM; the OIDs it "
+                                         "frees become usable after later VACUUM or CHECKPOINT rounds.",
+                                         resource()}};
+                }
                 if (oid >= oid_reserved_until_) {
                     const components::catalog::oid_t bound{static_cast<unsigned>(oid) + OID_RESERVATION_BLOCK};
                     if (auto persisted = persist_oid_reservation(resource(), config_.path, bound);
                         persisted.contains_error()) {
                         error(log_, "manager_disk_t::allocate_oids_batch: no oid is handed out: {}", persisted.what);
-                        co_return std::vector<components::catalog::oid_t>{};
+                        co_return persisted;
                     }
                     oid_reserved_until_ = bound;
                 }
@@ -224,6 +233,18 @@ namespace services::disk {
             scheduler_disk_->enqueue(agent.get());
         }
         co_return co_await std::move(fut);
+    }
+
+    // A catalog table only: a user table's rows are read through its scan blocks.
+    manager_disk_t::unique_future<core::result_wrapper_t<std::pmr::vector<components::vector::data_chunk_t>>>
+    manager_disk_t::read_catalog_table(execution_context_t ctx,
+                                       components::catalog::oid_t table_oid,
+                                       std::vector<std::size_t> projected_cols) {
+        if (catalog::find_system_table(table_oid) == nullptr) {
+            co_return core::error_t{core::error_code_t::internal_error,
+                                    std::pmr::string{"read_catalog_table: not a system table", resource()}};
+        }
+        co_return co_await scan_table(table_oid, std::move(projected_cols), ctx.txn);
     }
 
     manager_disk_t::unique_future<

@@ -652,6 +652,8 @@ namespace {
         vector_kernel k(std::move(sig), vector_place_name);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
         assert(!added.contains_error() && "string kernel must fit the declared slots and arity");
+        // The place's name, which the executor binds.
+        fn->set_bound_arguments(1);
         return fn;
     }
 
@@ -1609,46 +1611,6 @@ namespace {
         return core::error_t::no_error();
     }
 
-    // PostgreSQL's quote_identifier: lower-case letters, digits and underscores need no quotes, unless they spell a
-    // keyword that is reserved to some extent.
-    bool is_quoted_keyword(std::string_view name) {
-        constexpr int UNRESERVED_KEYWORD = 0;
-        constexpr int COL_NAME_KEYWORD = 1;
-        constexpr int TYPE_FUNC_NAME_KEYWORD = 2;
-        constexpr int RESERVED_KEYWORD = 3;
-        struct keyword_t {
-            std::string_view name;
-            int category;
-        };
-        static constexpr keyword_t keywords[] = {
-#define PG_KEYWORD(word, value, category) {word, category},
-#include <components/sql/parser/kwlist.h>
-#undef PG_KEYWORD
-        };
-        return std::any_of(std::begin(keywords), std::end(keywords), [name](const keyword_t& keyword) {
-            return keyword.category != UNRESERVED_KEYWORD && keyword.name == name;
-        });
-    }
-
-    void append_identifier(std::string_view name, std::pmr::string* text) {
-        bool safe = !name.empty() && ((name.front() >= 'a' && name.front() <= 'z') || name.front() == '_');
-        for (const char symbol : name) {
-            safe = safe && ((symbol >= 'a' && symbol <= 'z') || (symbol >= '0' && symbol <= '9') || symbol == '_');
-        }
-        if (safe && !is_quoted_keyword(name)) {
-            text->append(name);
-            return;
-        }
-        text->push_back('"');
-        for (const char symbol : name) {
-            if (symbol == '"') {
-                text->push_back(symbol);
-            }
-            text->push_back(symbol);
-        }
-        text->push_back('"');
-    }
-
     core::error_t vector_quote_ident(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
         const auto* source = inputs.data[0].data<std::string_view>();
         std::pmr::string quoted{ctx.exec_context().resource()};
@@ -2328,14 +2290,22 @@ namespace {
         return core::error_t::no_error();
     }
 
-    // pg_get_expr deparses a stored expression tree. The engine keeps no such tree and no
-    // expression text: the catalogs PostgreSQL would deparse here (pg_attrdef, a partial
-    // index's indpred) have nothing to answer with, so the answer is NULL for every row.
-    core::error_t vector_pg_get_expr(kernel_context&, const data_chunk_t& inputs, vector_t& output) {
-        for (uint64_t row = 0; row < inputs.size(); ++row) {
-            output.set_null(row, true);
-        }
-        return core::error_t::no_error();
+    // pg_get_expr answers the SQL text a stored expression carries. pg_attrdef.adbin is "<value>|<SQL text>"
+    // (catalog::encode_adbin), the text rendered when the DEFAULT was set; relid names no column here, since a
+    // DEFAULT is a constant. Text in no such form is not a stored expression and is refused.
+    core::error_t vector_pg_get_expr(kernel_context& ctx, const data_chunk_t& inputs, vector_t& output) {
+        const auto& stored = inputs.data[0];
+        return for_each_strict(inputs, output, [&](uint64_t row) -> core::error_t {
+            const auto adbin = stored.data<std::string_view>()[row];
+            const auto separator = adbin.find('|');
+            if (separator == std::string_view::npos) {
+                return core::error_t(core::error_code_t::invalid_parameter,
+                                     std::pmr::string{"pg_get_expr: the argument is not a stored expression",
+                                                      ctx.exec_context().resource()});
+            }
+            output.set_value(row, adbin.substr(separator + 1));
+            return core::error_t::no_error();
+        });
     }
 
     core::pmr::polymorphic_unique_ptr<vector_function> make_current_user_func(std::pmr::memory_resource* resource) {
@@ -2384,7 +2354,7 @@ namespace {
     core::pmr::polymorphic_unique_ptr<vector_function> make_pg_get_expr_func(std::pmr::memory_resource* resource) {
         function_doc doc{resource,
                          "pg_get_expr",
-                         "pg_get_expr(expr, relid) -> text; NULL: the engine stores no expression text",
+                         "pg_get_expr(expr, relid) -> text; the SQL text of a stored expression",
                          {"expr", "relid"},
                          false};
         auto fn = core::pmr::make_polymorphic_unique<vector_function>(resource,
@@ -2394,7 +2364,7 @@ namespace {
                                                                       /*available_kernel_slots=*/size_t{1},
                                                                       volatility_t::stable);
         kernel_signature_t sig(function_type_t::vector,
-                               {parameter_type::variable(1), parameter_type::variable(2)},
+                               {parameter_type::exact(logical_type::TEXT), parameter_type::variable(1)},
                                {output_type::fixed(logical_type::TEXT)});
         vector_kernel k(std::move(sig), vector_pg_get_expr);
         [[maybe_unused]] const auto added = fn->add_kernel(resource, std::move(k));
@@ -2815,7 +2785,7 @@ namespace components::compute {
     }
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries current_user (211) .. pg_get_expr (215);
-    // this stage runs last, after register_array_construct.
+    // this stage runs after register_array_construct.
     void register_pg_compat_functions(function_registry_t& r) {
         r.add_builtin(make_current_user_func(r.resource()));
         r.add_builtin(make_privilege_func(r.resource(), "has_schema_privilege"));

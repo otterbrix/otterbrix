@@ -526,6 +526,8 @@ TEST_CASE("components::compute::errors") {
         vector_kernel k(std::move(sig), vector_exec_fail, vector_init, vector_finalize);
         REQUIRE_FALSE(fn->add_kernel(&resource, std::move(k)).contains_error());
 
+        chunk.set_value(0, 0, 1);
+        chunk.set_cardinality(1);
         auto status = fn->execute(chunk, &opts, ctx).error().type;
         REQUIRE(status == core::error_code_t::internal_error);
     }

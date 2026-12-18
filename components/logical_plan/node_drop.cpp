@@ -50,6 +50,9 @@ namespace components::logical_plan {
                 boost::hash_combine(hash_value, static_cast<hash_t>(static_cast<unsigned>(index_oid_)));
                 boost::hash_combine(hash_value, static_cast<hash_t>(static_cast<unsigned>(table_oid())));
                 break;
+            case drop_target_kind::role:
+                boost::hash_combine(hash_value, static_cast<hash_t>(static_cast<unsigned>(role_oid_)));
+                break;
         }
         return hash_value;
     }
@@ -83,6 +86,9 @@ namespace components::logical_plan {
                 break;
             case drop_target_kind::index:
                 stream << "$drop_index: <oid:" << static_cast<unsigned>(index_oid_) << ">";
+                break;
+            case drop_target_kind::role:
+                stream << "$drop_role: <oid:" << static_cast<unsigned>(role_oid_) << ">";
                 break;
         }
         return stream.str();

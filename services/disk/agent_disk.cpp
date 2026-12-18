@@ -452,6 +452,10 @@ namespace services::disk {
                 co_await actor_zeta::dispatch(this, &agent_disk_t::storage_drop_aborted_inner, msg);
                 break;
             }
+            case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::storage_usage_inner>: {
+                co_await actor_zeta::dispatch(this, &agent_disk_t::storage_usage_inner, msg);
+                break;
+            }
             case actor_zeta::msg_id<agent_disk_t, &agent_disk_t::drop_storage_many_inner>: {
                 co_await actor_zeta::dispatch(this, &agent_disk_t::drop_storage_many_inner, msg);
                 break;
@@ -2155,6 +2159,21 @@ namespace services::disk {
         co_return entry->storage->total_rows();
     }
 
+    agent_disk_t::unique_future<std::pmr::vector<storage_usage_t>> agent_disk_t::storage_usage_inner() {
+        std::pmr::vector<storage_usage_t> usage{resource()};
+        usage.reserve(storages_.size());
+        for (auto& [oid, entry] : storages_) {
+            if (entry == nullptr || entry->table_storage.construction_failed()) {
+                continue;
+            }
+            auto collection = entry->table_storage.table().row_group();
+            const uint64_t total = collection->total_rows();
+            const uint64_t live = collection->committed_row_count();
+            usage.push_back(storage_usage_t{oid, entry->table_storage.allocated_bytes(), live, total - live});
+        }
+        co_return usage;
+    }
+
     // Staged (write+fsync) before write_header commits — a crash mid-write risks a zero-length sidecar.
     namespace {
         std::filesystem::path checkpoint_sidecar_path(const std::filesystem::path& otbx_path) {
@@ -2691,8 +2710,8 @@ namespace services::disk {
             bool text_scope{false};
             // The name column is an oid (pg_cast.castsource), not text.
             bool oid_name{false};
-            // A text column that tells apart rows of one name and scope (pg_proc.proargmatchers: one row per argument
-            // list); -1 when the key has none.
+            // A text or oid-list column that tells apart rows of one name and scope (pg_proc.proargtypes: one row per
+            // argument list); -1 when the key has none.
             int64_t match_col{-1};
             const char* match_alias{nullptr};
         };
@@ -2749,8 +2768,8 @@ namespace services::disk {
                                                             int64_t{-1},
                                                             false,
                                                             false,
-                                                            static_cast<int64_t>(cat::pg_proc_col::proargmatchers),
-                                                            "proargmatchers"};
+                                                            static_cast<int64_t>(cat::pg_proc_col::proargtypes),
+                                                            "proargtypes"};
             static constexpr catalog_name_key_t pg_cast_key{cat::pg_cast_col::castsource,
                                                             static_cast<int64_t>(cat::pg_cast_col::casttarget),
                                                             "castsource",
@@ -2760,6 +2779,14 @@ namespace services::disk {
                                                             int64_t{-1},
                                                             false,
                                                             true};
+            // PostgreSQL 18 pg_authid_rolname_index: a role name is unique in the whole catalog, no scope.
+            static constexpr catalog_name_key_t pg_authid_key{cat::pg_authid_col::rolname,
+                                                              int64_t{-1},
+                                                              "rolname",
+                                                              nullptr,
+                                                              core::error_code_t::duplicate_object,
+                                                              "role",
+                                                              int64_t{-1}};
             switch (static_cast<unsigned>(table_oid)) {
                 case static_cast<unsigned>(cat::well_known_oid::pg_class_table):
                     return &pg_class_key;
@@ -2775,6 +2802,8 @@ namespace services::disk {
                     return &pg_proc_key;
                 case static_cast<unsigned>(cat::well_known_oid::pg_cast_table):
                     return &pg_cast_key;
+                case static_cast<unsigned>(cat::well_known_oid::pg_authid_table):
+                    return &pg_authid_key;
                 default:
                     return nullptr;
             }
@@ -2870,10 +2899,19 @@ namespace services::disk {
                 return key.oid_name ? rows.get_value<components::catalog::oid_t>(column, i)
                                     : components::catalog::INVALID_OID;
             };
+            // Text as it is; a list of oids (pg_proc.proargtypes) as the bytes of its oids, equal when the lists are.
             const auto match_of = [](const components::vector::data_chunk_t& rows, int64_t column, uint64_t i) {
-                return column < 0 || rows.is_null(static_cast<uint64_t>(column), i)
-                           ? std::string_view{}
-                           : rows.get_value<std::string_view>(static_cast<uint64_t>(column), i);
+                if (column < 0 || rows.is_null(static_cast<uint64_t>(column), i)) {
+                    return std::string_view{};
+                }
+                const auto& values = rows.data[static_cast<uint64_t>(column)];
+                if (values.type().type() != components::types::logical_type::LIST) {
+                    return rows.get_value<std::string_view>(static_cast<uint64_t>(column), i);
+                }
+                const auto entry = values.data<components::types::list_entry_t>()[i];
+                const auto* oids = values.entry().data<components::catalog::oid_t>() + entry.offset;
+                return std::string_view{reinterpret_cast<const char*>(oids),
+                                        entry.length * sizeof(components::catalog::oid_t)};
             };
             const auto oid_scope = [&key](const components::vector::data_chunk_t& rows, uint64_t column, uint64_t i) {
                 return key.text_scope ? components::catalog::INVALID_OID
@@ -3256,9 +3294,9 @@ namespace services::disk {
             all_col_indices.push_back(static_cast<std::int64_t>(i));
         }
 
-        // Patch the target column: 10 = added_at_commit_id, 11 = dropped_at_commit_id.
-        const std::size_t patch_col_idx =
-            (kind == components::pg_attribute_commit_id_backfill_t::kind_t::added_at) ? 10u : 11u;
+        const std::size_t patch_col_idx = (kind == components::pg_attribute_commit_id_backfill_t::kind_t::added_at)
+                                              ? components::catalog::pg_attribute_col::added_at_commit_id
+                                              : components::catalog::pg_attribute_col::dropped_at_commit_id;
         if (patch_col_idx >= col_count) {
             std::pmr::string what{"update_pg_attribute_commit_id_field: pg_attribute row for attoid ", resource()};
             what.append(std::to_string(static_cast<unsigned>(attoid)).c_str());

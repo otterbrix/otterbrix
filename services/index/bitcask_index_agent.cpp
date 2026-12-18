@@ -14,14 +14,6 @@ namespace services::index {
         // Byte equality, not value equality, so -0.0 and +0.0 don't collide across halves.
         bool key_satisfies(std::string_view stored, std::string_view probe) { return stored == probe; }
 
-        // ${path_db}/${table_oid}/${index_oid}, oid-keyed (never name-keyed).
-        std::filesystem::path index_directory(const std::filesystem::path& path_db,
-                                              components::catalog::oid_t table_oid,
-                                              components::catalog::oid_t index_oid) {
-            return path_db / std::to_string(static_cast<unsigned>(table_oid)) /
-                   std::to_string(static_cast<unsigned>(index_oid));
-        }
-
     } // namespace
 
     core::result_wrapper_t<bitcask_index_agent_t::agent_ptr_t>

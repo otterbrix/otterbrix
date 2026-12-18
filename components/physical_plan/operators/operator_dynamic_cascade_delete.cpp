@@ -60,6 +60,10 @@ namespace components::operators {
                 out.push_back({pg_constraint_table, 0});
                 out.push_back({pg_depend_table, 1});
                 out.push_back({pg_depend_table, 3});
+            } else if (classid == pg_attrdef_table) {
+                out.push_back({pg_attrdef_table, 0});
+                out.push_back({pg_depend_table, 1});
+                out.push_back({pg_depend_table, 3});
             } else if (classid == pg_type_table) {
                 out.push_back({pg_enum_table, 1}); // pg_enum.enumtypid: an enum's labels, which pg_depend does not list
                 out.push_back({pg_type_table, 0});
@@ -71,6 +75,10 @@ namespace components::operators {
                 out.push_back({pg_depend_table, 3});
             } else if (classid == pg_namespace_table) {
                 out.push_back({pg_namespace_table, 0});
+                out.push_back({pg_depend_table, 1});
+                out.push_back({pg_depend_table, 3});
+            } else if (classid == pg_authid_table) {
+                out.push_back({pg_authid_table, 0});
                 out.push_back({pg_depend_table, 1});
                 out.push_back({pg_depend_table, 3});
             } else if (classid == pg_database_table) {
@@ -851,11 +859,9 @@ namespace components::operators {
         bool found = false;
         std::string attname;
         std::string typspec;
-        std::string defspec;
         catalog::pg_attribute_type_t att_type;
         std::int32_t attnum = 0;
         bool not_null = false;
-        bool has_default = false;
         for (const auto& chunk : rows.value()) {
             for (std::uint64_t i = 0; i < chunk.size() && !found; ++i) {
                 if (chunk.column_count() <= col::attndims || chunk.is_null(col::attname, i) ||
@@ -867,12 +873,8 @@ namespace components::operators {
                 att_type = catalog::pg_attribute_type_in(chunk, i);
                 attnum = chunk.is_null(col::attnum, i) ? 0 : chunk.get_value<std::int32_t>(col::attnum, i);
                 not_null = !chunk.is_null(col::attnotnull, i) && chunk.get_value<bool>(col::attnotnull, i);
-                has_default = !chunk.is_null(col::atthasdefault, i) && chunk.get_value<bool>(col::atthasdefault, i);
                 if (!chunk.is_null(col::atttypspec, i)) {
                     typspec.assign(chunk.get_value<std::string_view>(col::atttypspec, i));
-                }
-                if (!chunk.is_null(col::attdefspec, i)) {
-                    defspec.assign(chunk.get_value<std::string_view>(col::attdefspec, i));
                 }
             }
         }
@@ -939,10 +941,10 @@ namespace components::operators {
                                                          att_type,
                                                          attnum,
                                                          not_null,
-                                                         has_default,
+                                                         // its pg_attrdef row goes with the column
+                                                         /*has_default=*/false,
                                                          /*is_dropped=*/true,
                                                          typspec,
-                                                         defspec,
                                                          /*added_at_commit_id=*/0,
                                                          /*dropped_at_commit_id=*/0);
         auto [_w, wf] = actor_zeta::otterbrix::send(ctx->disk_address,
@@ -966,8 +968,7 @@ namespace components::operators {
             components::pg_attribute_commit_id_backfill_t::kind_t::dropped_at,
             table_oid,
             attname,
-            std::string{},
-            components::types::complex_logical_type{}});
+            std::string{}});
         co_return core::error_t::no_error();
     }
 

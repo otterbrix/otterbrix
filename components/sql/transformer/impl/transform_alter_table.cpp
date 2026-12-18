@@ -320,6 +320,7 @@ namespace components::sql::transform {
         // IF EXISTS (AlterTableStmt.missing_ok) and register the lookup once.
         auto wrap_primary = [&](logical_plan::node_ptr n) {
             qualified_name_t target = qn;
+            auto constraints = constraint_resolve_kind::none;
             if (n && n->type() == logical_plan::node_type::alter_table_t) {
                 auto* alter = static_cast<logical_plan::node_alter_table_t*>(n.get());
                 if (node.relkind == OBJECT_TYPE) {
@@ -328,9 +329,14 @@ namespace components::sql::transform {
                 alter->set_if_exists(node.missing_ok);
                 target = set_target(*alter, qn, target_slots::relation);
             } else if (n && n->type() == logical_plan::node_type::create_constraint_t) {
-                static_cast<logical_plan::node_create_constraint_t*>(n.get())->set_if_exists(node.missing_ok);
+                auto* constraint = static_cast<logical_plan::node_create_constraint_t*>(n.get());
+                constraint->set_if_exists(node.missing_ok);
+                // Enrich names an unnamed one apart from the table's existing constraints.
+                if (constraint->name().t.empty()) {
+                    constraints = constraint_resolve_kind::names_only;
+                }
             }
-            register_table(target, constraint_resolve_kind::none);
+            register_table(target, constraints);
             return n;
         };
         if (!node.cmds || node.cmds->lst.empty()) {
@@ -475,6 +481,10 @@ namespace components::sql::transform {
                             if (!ref_rel.empty()) {
                                 register_table(ref, gather);
                             }
+                        }
+                        // Enrich names an unnamed one apart from the table's existing constraints.
+                        if (fk_node->name().t.empty()) {
+                            register_table(qn, constraint_resolve_kind::names_only);
                         }
                         return logical_plan::node_ptr{std::move(fk_node)};
                     }

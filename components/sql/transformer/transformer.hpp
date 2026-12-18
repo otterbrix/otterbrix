@@ -14,6 +14,7 @@
 #include <components/logical_plan/param_storage.hpp>
 #include <components/sql/parser/nodes/parsenodes.h>
 
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_set>
@@ -86,6 +87,8 @@ namespace components::sql::transform {
     private:
         core::result_wrapper_t<logical_plan::node_ptr> transform_create_database(CreatedbStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_drop_database(DropdbStmt& node);
+        core::result_wrapper_t<logical_plan::node_ptr> transform_create_role(CreateRoleStmt& node);
+        core::result_wrapper_t<logical_plan::node_ptr> transform_drop_role(DropRoleStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_create_schema(CreateSchemaStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_checkpoint(CheckPointStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_declare_cursor(DeclareCursorStmt& node,
@@ -93,7 +96,8 @@ namespace components::sql::transform {
         core::result_wrapper_t<logical_plan::node_ptr> transform_fetch(FetchStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_close_cursor(ClosePortalStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_vacuum(VacuumStmt& node);
-        core::result_wrapper_t<logical_plan::node_ptr> transform_create_table(CreateStmt& node);
+        core::result_wrapper_t<logical_plan::node_ptr> transform_create_table(CreateStmt& node,
+                                                                              logical_plan::execution_plan_t* plan);
         core::result_wrapper_t<logical_plan::node_ptr> transform_drop(DropStmt& node);
         core::result_wrapper_t<logical_plan::node_ptr> transform_select(SelectStmt& node,
                                                                         logical_plan::execution_plan_t* plan);
@@ -123,6 +127,22 @@ namespace components::sql::transform {
             transformer* owner_;
             std::pmr::vector<std::string_view> names_;
         };
+        // The ORDER BY the aggregates of one SELECT level read their rows in, from the first ordered aggregate
+        // found; the enclosing level's is put back when the scope ends.
+        class aggregate_order_scope_t {
+        public:
+            explicit aggregate_order_scope_t(transformer* owner);
+            aggregate_order_scope_t(const aggregate_order_scope_t&) = delete;
+            aggregate_order_scope_t& operator=(const aggregate_order_scope_t&) = delete;
+            ~aggregate_order_scope_t();
+
+        private:
+            transformer* owner_;
+            std::vector<expressions::expression_ptr> saved_;
+        };
+        // A SELECT whose aggregates are ordered reads its source through a sort: the children ahead of the group
+        // (the source and WHERE) move under a node of their own that ends in that sort.
+        void sort_aggregate_input(logical_plan::node_aggregate_t& agg);
         // Register a statement's WITH (CTE) definitions into cte_queries_ / recursive_cte_queries_ so the
         // body can reference them, for as long as `scope` lives. Shared by SELECT (simple + UNION) and DML
         // (DELETE/UPDATE/INSERT). A data-modifying CTE (ctequery not a SELECT) is rejected cleanly (deferred).
@@ -260,18 +280,24 @@ namespace components::sql::transform {
         core::result_wrapper_t<expressions::expression_ptr>
         lower_current_schemas_first(A_Indirection* node, logical_plan::execution_plan_t* plan);
 
-        // Lower an aggregate FILTER (WHERE p) clause by wrapping each aggregate argument in a CASE:
-        //   agg(x)   FILTER (WHERE p)  ->  agg(CASE WHEN p THEN x END)
-        //   count(*) FILTER (WHERE p)  ->  count(CASE WHEN p THEN 1 END)
-        // Every supported aggregate skips NULLs, so rows where p is not TRUE (the CASE yields NULL)
-        // are excluded -- exactly FILTER semantics -- and the predicate reuses the three-valued
-        // CASE-WHEN evaluator (UNKNOWN excludes the row). `agg_filter` is FuncCall.agg_filter; a null
-        // one returns `args` unchanged.
+        // An aggregate FILTER (WHERE p) clause becomes the call's trailing aggregate_filter argument: the aggregate
+        // folds only the rows where p is TRUE (UNKNOWN excludes the row). `agg_filter` is FuncCall.agg_filter; a
+        // null one returns `args` unchanged.
         core::result_wrapper_t<std::pmr::vector<expressions::param_storage>>
         apply_aggregate_filter(Node* agg_filter,
                                std::pmr::vector<expressions::param_storage> args,
                                const name_collection_t& names,
                                logical_plan::execution_plan_t* plan);
+
+        // An aggregate's ORDER BY (FuncCall.agg_order): its keys, read by `transform`, become the sort the SELECT's
+        // rows pass through before they are grouped (aggregate_input_order_). Refused: ORDER BY ... USING, DISTINCT
+        // with ORDER BY, and an ORDER BY other than the one an earlier aggregate of the SELECT gave.
+        // Unlike PostgreSQL, ORDER BY on a call that turns out not to be an aggregate (upper(s ORDER BY n)) is not
+        // refused: only validation knows the function's kind, and the call carries no trace of its ORDER BY. The
+        // rows are sorted and the call runs per row. DISTINCT on such a call is likewise ignored.
+        core::error_t record_aggregate_order(
+            const FuncCall& call,
+            const std::function<core::result_wrapper_t<expressions::param_storage>(Node*)>& transform);
 
         // HAVING clause: resolve aggregate references to aliases from group node
         core::result_wrapper_t<expressions::expression_ptr>
@@ -437,6 +463,8 @@ namespace components::sql::transform {
         size_t aggregate_counter_{0};
         expressions::source_element_id_t source_element_counter_{expressions::NO_SOURCE_ELEMENT};
         std::pmr::vector<expressions::expression_ptr> pending_internal_aggs_{resource_};
+        // Sort keys of the current SELECT level's ordered aggregates; see aggregate_order_scope_t.
+        std::vector<expressions::expression_ptr> aggregate_input_order_;
         // A non-recursive CTE sees only the siblings before it (PostgreSQL 18 parse_cte.c).
         struct cte_definition_t {
             SelectStmt* body;

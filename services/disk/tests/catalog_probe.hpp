@@ -42,7 +42,6 @@ namespace services::disk::test_probe {
     struct probe_column_info_t {
         std::string attname;
         std::string atttypspec;
-        std::string attdefspec;
         catalog::oid_t atttypid{catalog::INVALID_OID};
         catalog::oid_t attoid{catalog::INVALID_OID};
         std::int32_t attnum{0};
@@ -156,9 +155,7 @@ namespace services::disk::test_probe {
 
     // --- probe_table ---------------------------------------------------------
     // pg_class layout: oid(0), relname(1), relnamespace(2), relkind(3).
-    // pg_attribute layout: attoid(0), attrelid(1), attname(2), atttypid(3),
-    //   attnum(4), attnotnull(5), atthasdefault(6), attisdropped(7), atttypspec(8),
-    //   attdefspec(9), added_at_commit_id(10), dropped_at_commit_id(11).
+    // pg_attribute layout: catalog::pg_attribute_col.
     // pg_computed_column layout: relid(0), attoid(1), attname(2), atttypid(3),
     //   atttypspec(4), attversion(5), attrefcount(6).
     template<typename Fx>
@@ -290,38 +287,40 @@ namespace services::disk::test_probe {
                                       std::move(keys),
                                       test_key_chunk(&fx.resource, out.oid),
                                       committed_scan);
+            namespace col = catalog::pg_attribute_col;
             for (const auto& chunk : batches) {
                 for (std::uint64_t i = 0; i < chunk.size(); ++i) {
-                    if (!chunk.data[7].is_null(i) && chunk.data[7].template get_value<bool>(i))
+                    if (!chunk.data[col::attisdropped].is_null(i) &&
+                        chunk.data[col::attisdropped].template get_value<bool>(i))
                         continue;
-                    if (!chunk.data[10].is_null(i)) {
-                        const auto added_at =
-                            static_cast<std::uint64_t>(chunk.data[10].template get_value<std::int64_t>(i));
+                    if (!chunk.data[col::added_at_commit_id].is_null(i)) {
+                        const auto added_at = static_cast<std::uint64_t>(
+                            chunk.data[col::added_at_commit_id].template get_value<std::int64_t>(i));
                         if (added_at > snapshot_start_time)
                             continue;
                     }
-                    if (!chunk.data[11].is_null(i)) {
-                        const auto dropped_at =
-                            static_cast<std::uint64_t>(chunk.data[11].template get_value<std::int64_t>(i));
+                    if (!chunk.data[col::dropped_at_commit_id].is_null(i)) {
+                        const auto dropped_at = static_cast<std::uint64_t>(
+                            chunk.data[col::dropped_at_commit_id].template get_value<std::int64_t>(i));
                         if (dropped_at != 0 && dropped_at <= snapshot_start_time)
                             continue;
                     }
                     probe_column_info_t info;
-                    info.attoid = chunk.data[0].template get_value<catalog::oid_t>(i);
-                    if (!chunk.data[2].is_null(i)) {
-                        info.attname = std::string(chunk.data[2].template get_value<std::string_view>(i));
+                    info.attoid = chunk.data[col::attoid].template get_value<catalog::oid_t>(i);
+                    if (!chunk.data[col::attname].is_null(i)) {
+                        info.attname = std::string(chunk.data[col::attname].template get_value<std::string_view>(i));
                     }
-                    if (!chunk.data[3].is_null(i))
-                        info.atttypid = chunk.data[3].template get_value<catalog::oid_t>(i);
-                    info.attnum = chunk.data[4].template get_value<std::int32_t>(i);
-                    info.attnotnull = !chunk.data[5].is_null(i) && chunk.data[5].template get_value<bool>(i);
-                    info.atthasdefault = !chunk.data[6].is_null(i) && chunk.data[6].template get_value<bool>(i);
+                    if (!chunk.data[col::atttypid].is_null(i))
+                        info.atttypid = chunk.data[col::atttypid].template get_value<catalog::oid_t>(i);
+                    info.attnum = chunk.data[col::attnum].template get_value<std::int32_t>(i);
+                    info.attnotnull = !chunk.data[col::attnotnull].is_null(i) &&
+                                      chunk.data[col::attnotnull].template get_value<bool>(i);
+                    info.atthasdefault = !chunk.data[col::atthasdefault].is_null(i) &&
+                                         chunk.data[col::atthasdefault].template get_value<bool>(i);
                     info.attisdropped = false;
-                    if (!chunk.data[8].is_null(i)) {
-                        info.atttypspec = std::string(chunk.data[8].template get_value<std::string_view>(i));
-                    }
-                    if (!chunk.data[9].is_null(i)) {
-                        info.attdefspec = std::string(chunk.data[9].template get_value<std::string_view>(i));
+                    if (!chunk.data[col::atttypspec].is_null(i)) {
+                        info.atttypspec =
+                            std::string(chunk.data[col::atttypspec].template get_value<std::string_view>(i));
                     }
                     rows.push_back(std::move(info));
                 }

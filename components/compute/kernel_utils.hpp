@@ -6,6 +6,8 @@
 #include <core/result_wrapper.hpp>
 #include <memory_resource>
 #include <random>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -19,6 +21,10 @@ namespace components::compute {
     bool column_all_valid(const vector::vector_t& column);
     bool all_inputs_valid(const vector::data_chunk_t& inputs);
     bool row_contains_null(const vector::data_chunk_t& inputs, uint64_t row);
+
+    // PostgreSQL's quote_identifier: lower-case letters, digits and underscores need no quotes, unless they spell a
+    // keyword that is reserved to some extent.
+    void append_identifier(std::string_view name, std::pmr::string* text);
 
     // The engine of the volatile functions that draw at random, one per thread.
     std::mt19937_64& random_engine();

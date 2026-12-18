@@ -41,6 +41,7 @@ set(SOURCE_${PROJECT_NAME}
     transformer/copy_format.cpp
 
     transformer/impl/transform_database.cpp
+    transformer/impl/transform_role.cpp
     transformer/impl/transform_table.cpp
     transformer/impl/transform_select.cpp
     transformer/impl/pull_up_sublinks.cpp

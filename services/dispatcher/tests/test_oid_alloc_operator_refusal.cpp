@@ -39,8 +39,8 @@
 
 // operator_register_udf_t (pg_proc), operator_register_cast_t (pg_cast) and
 // operator_alter_column_add_t (pg_attribute) each run their own one-OID round at execute time.
-// allocate_oids_batch has no error channel — a failed round returns empty and allocate() answers
-// INVALID_OID (0), so spending it unchecked reports success with a row stamped 0. The round is
+// A short round makes allocate() answer INVALID_OID (0), so spending it unchecked reports success
+// with a row stamped 0. The round is
 // in-memory, reachable only through its own DEV_MODE seam; each test runs a CONTROL statement and
 // the faulted one through it, asserting both the round counters and the catalog's content.
 

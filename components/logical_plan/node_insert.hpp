@@ -29,7 +29,7 @@ namespace components::logical_plan {
 
     // A column the statement omitted. operator_insert materialises it into the chunk
     // before the append, so storage, the WAL record and the constraint operators all
-    // see a full-width row from pg_attribute.attdefspec, not an absent column.
+    // see a full-width row from pg_attrdef.adbin, not an absent column.
     struct insert_fill_column_t {
         size_t target_index{0};           // the column's position among those the writer sees
         std::pmr::string name;            // catalog column name
@@ -76,6 +76,10 @@ namespace components::logical_plan {
     class node_insert_t final : public node_t {
     public:
         explicit node_insert_t(std::pmr::memory_resource* resource);
+
+        // Catalog rows the engine or its host built: a system table addressed by oid, never by a written name (SQL
+        // DML naming pg_catalog is refused). An "oid" cell left NULL gets its oid in the statement's oid round.
+        [[nodiscard]] bool is_catalog_write() const noexcept;
 
         std::pmr::vector<expressions::key_t>& key_translation();
         const std::pmr::vector<expressions::key_t>& key_translation() const;

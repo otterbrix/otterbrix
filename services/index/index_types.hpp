@@ -3,8 +3,11 @@
 #include <components/vector/vector.hpp>
 #include <core/result_wrapper.hpp>
 
+#include <components/catalog/catalog_oids.hpp>
+
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -135,5 +138,10 @@ namespace services::index {
                                      std::pmr::string{"index: the key type has no encoding", keys.resource()}};
         }
     }
+
+    // ${path_db}/${table_oid}/${index_oid}, oid-keyed (never name-keyed): the files of one index.
+    std::filesystem::path index_directory(const std::filesystem::path& path_db,
+                                          components::catalog::oid_t table_oid,
+                                          components::catalog::oid_t index_oid);
 
 } // namespace services::index

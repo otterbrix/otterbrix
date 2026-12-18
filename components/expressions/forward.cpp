@@ -87,6 +87,8 @@ namespace components::expressions {
                 return "jsonb_expand";
             case scalar_type::jsonb_delete:
                 return "jsonb_delete";
+            case scalar_type::aggregate_filter:
+                return "aggregate_filter";
             default:
                 return "invalid";
         }

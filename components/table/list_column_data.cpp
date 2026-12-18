@@ -96,6 +96,10 @@ namespace components::table {
         state.result_offset = 0;
         vector::vector_t offset_vector(result.resource(), types::logical_type::UBIGINT, count);
         uint64_t scan_count = scan_vector(state, offset_vector, count, scan_vector_type::SCAN_FLAT_VECTOR);
+        if (state.has_error()) {
+            state.result_offset = prev_state_result_offset;
+            return 0;
+        }
         assert(scan_count > 0);
         // Targets the REAL result base, not the temporary 0: without this a scan spanning
         // multiple vectors folded whole-list NULL bits to offset 0.
@@ -159,6 +163,9 @@ namespace components::table {
         state.result_offset = 0;
         uint64_t scan_count = scan_vector(state, offset_vector, count, scan_vector_type::SCAN_FLAT_VECTOR);
         state.result_offset = prev_offset;
+        if (state.has_error()) {
+            return;
+        }
         assert(scan_count > 0);
 
         vector::unified_vector_format offsets(resource_, count);

@@ -172,14 +172,12 @@ namespace components::operators {
                                                           ctx->txn,
                                                           std::size_t{1});
             auto oid_batch = co_await std::move(oaf);
-            if (oid_batch.empty()) {
-                set_error(core::error_t{
-                    core::error_code_t::internal_error,
-                    std::pmr::string{"computed_field_register: oid allocation returned empty batch", resource_}});
-                mark_executed();
+            if (oid_batch.has_error()) {
+                set_error(oid_batch.error());
+                mark_failed();
                 co_return;
             }
-            const catalog::oid_t attoid = oid_batch[0];
+            const catalog::oid_t attoid = oid_batch.value().front();
 
             // Always bump above the existing max (0 only when no prior rows exist). A re-register after
             // a tombstone must write a version higher than the tombstone, or readers picking

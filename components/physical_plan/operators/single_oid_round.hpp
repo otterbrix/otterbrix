@@ -17,10 +17,10 @@
 namespace components::operators {
 
     // Shared by operators that mint one OID at execute time outside the planner's DDL allocation round
-    // (register_udf/pg_proc, register_cast/pg_cast, alter_column_add/pg_attribute). allocate_oids_batch has
-    // no error channel — an exhausted batch answers INVALID_OID and only latches overrun() — so this checks
-    // that flag before use. Error code is io_error (oid_batch_t::make()'s name for this exact
-    // shortfall), distinct from internal_error (a demand/rewrite mismatch, not an exhausted round).
+    // (register_udf/pg_proc, register_cast/pg_cast, alter_column_add/pg_attribute). The caller has already
+    // returned a round that failed; this refuses a short one. An exhausted batch answers INVALID_OID and only
+    // latches overrun(), so the flag is checked before use. Error code is io_error (oid_batch_t::make()'s name for
+    // this exact shortfall), distinct from internal_error (a demand/rewrite mismatch, not an exhausted round).
     // `count` OIDs of one round, in order, into `out`.
     [[nodiscard]] inline core::error_t oids_from_round(std::pmr::memory_resource* resource,
                                                        std::vector<components::catalog::oid_t> oids,

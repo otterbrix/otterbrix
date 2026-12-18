@@ -211,11 +211,11 @@ struct admin_fixture : actor_zeta::actor::actor_mixin<admin_fixture> {
     // function exists, no executor registry holds it.
     void seed_pg_proc_row(const std::string& fname) {
         auto ctx = read_ctx();
-        components::catalog::oid_batch_t batch;
-        batch.oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
-                                 components::table::transaction_data::committed(),
-                                 std::size_t{1});
-        const auto fn_oid = batch.allocate();
+        auto oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
+                                components::table::transaction_data::committed(),
+                                std::size_t{1});
+        REQUIRE_FALSE(oids.has_error());
+        const auto fn_oid = oids.value().front();
         components::catalog::proc_row_t row{resource_};
         row.signature.pronargs = 1;
         auto writes = components::catalog::build_create_function_writes(

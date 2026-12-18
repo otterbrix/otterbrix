@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 
 namespace components::catalog {
 
@@ -174,12 +173,8 @@ namespace components::catalog {
     // Thread-safe monotonic OID allocator. Single global instance lives in manager_disk_t
     // (one disk actor → one writer); seed() rebases the counter from on-disk max+1 at startup.
     //
-    // Overflow: an oid is 32 bits → 4 billion objects per process lifetime.  Restart
-    // reseeds from max(oid)+1, so the bound is per-process, not persistent lifetime.
-    // Wraparound is undetected: if a workload creates >2^32 objects between restarts,
-    // OIDs collide silently.  Near-limit, allocate() aborts to prevent silent corruption
-    // (see OID_HARD_LIMIT below).  Most installations restart at least monthly; 4B
-    // allocations between restarts is not a realistic concern for typical workloads.
+    // The counter never wraps: at OID_HARD_LIMIT it stops and allocate() answers INVALID_OID. A restart does not
+    // lower it; only VACUUM gives unused oids back, through the free set of manager_disk_t.
     static constexpr oid_t OID_HARD_LIMIT{0xFFFF0000u}; // ~4.29B - 64k headroom
 
     class oid_generator {
@@ -188,15 +183,15 @@ namespace components::catalog {
             : next_(static_cast<unsigned>(start)) {}
 
         // Allocate a fresh OID. Lock-free; safe under concurrent allocate() callers.
-        // Aborts if the counter approaches wraparound — see OID_HARD_LIMIT.
-        oid_t allocate() noexcept {
-            const oid_t oid{next_.fetch_add(1, std::memory_order_relaxed)};
-            if (oid >= OID_HARD_LIMIT) [[unlikely]] {
-                // OID space exhausted — cannot safely continue.
-                // Restart the process to reseed from the on-disk max.
-                std::abort();
+        // INVALID_OID once the space is exhausted; the counter then stays where it is.
+        [[nodiscard]] oid_t allocate() noexcept {
+            std::uint32_t current = next_.load(std::memory_order_relaxed);
+            while (current < static_cast<std::uint32_t>(OID_HARD_LIMIT)) {
+                if (next_.compare_exchange_weak(current, current + 1, std::memory_order_relaxed)) {
+                    return oid_t{current};
+                }
             }
-            return oid;
+            return INVALID_OID;
         }
 
         // Reset the counter to high_water + 1 (called at startup after scanning pg_class /

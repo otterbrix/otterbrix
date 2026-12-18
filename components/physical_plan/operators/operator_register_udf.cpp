@@ -108,8 +108,14 @@ namespace components::operators {
                                                               ctx->txn,
                                                               missing);
                 auto allocated = co_await std::move(oaf);
+                if (allocated.has_error()) {
+                    set_error(allocated.error());
+                    mark_failed();
+                    co_return;
+                }
                 std::pmr::vector<catalog::oid_t> minted{resource_};
-                if (auto ec_oid = oids_from_round(resource_, std::move(allocated), missing, "register_udf", &minted);
+                if (auto ec_oid =
+                        oids_from_round(resource_, std::move(allocated.value()), missing, "register_udf", &minted);
                     ec_oid.contains_error()) {
                     set_error(std::move(ec_oid));
                     mark_failed();

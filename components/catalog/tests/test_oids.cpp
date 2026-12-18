@@ -169,6 +169,16 @@ TEST_CASE("catalog::oid::seed_below_first_user_clamps") {
     REQUIRE(next == FIRST_USER_OID);
 }
 
+// A refusal that advanced the counter would wrap it onto oids in use.
+TEST_CASE("catalog::oid::exhausted_space") {
+    oid_generator gen{oid_t{static_cast<unsigned>(OID_HARD_LIMIT) - 1}};
+    REQUIRE(gen.allocate() == oid_t{static_cast<unsigned>(OID_HARD_LIMIT) - 1});
+    for (int attempt = 0; attempt < 100000; ++attempt) {
+        REQUIRE(gen.allocate() == INVALID_OID);
+    }
+    REQUIRE(gen.peek() == OID_HARD_LIMIT);
+}
+
 // 8. column_definition_t::attoid is independent of storage_oid()/oid() (which are storage block ids).
 //    Doc test alias: test_column_oid_assignment.
 TEST_CASE("test_column_oid_assignment") {

@@ -1247,20 +1247,35 @@ namespace services::disk {
                     continue;
                 }
             }
-            const auto demand = catalog::information_schema_oid_demand();
-            std::vector<catalog::oid_t> oids;
-            oids.reserve(demand);
-            for (std::size_t index = 0; index < demand; ++index) {
-                oids.push_back(oid_gen_.allocate());
+            std::vector<catalog::catalog_write_t> writes;
+            if (any_missing) {
+                const auto demand = catalog::information_schema_oid_demand();
+                std::vector<catalog::oid_t> oids;
+                oids.reserve(demand);
+                while (oids.size() < demand) {
+                    const auto oid = oid_gen_.allocate();
+                    if (oid == catalog::INVALID_OID) {
+                        break;
+                    }
+                    oids.push_back(oid);
+                }
+                if (oids.size() < demand) {
+                    // Refusing the start would leave no way to run the VACUUM that frees oids.
+                    warn(log_,
+                         "bootstrap , missing information_schema views of database {} not added , the oid space is "
+                         "exhausted",
+                         database.name);
+                } else {
+                    VALUE_OR_RETURN(auto batch, catalog::oid_batch_t::make(resource(), std::move(oids), demand));
+                    VALUE_OR_RETURN(writes,
+                                    catalog::build_information_schema_writes(resource(),
+                                                                             database.name,
+                                                                             database.oid,
+                                                                             namespace_oid,
+                                                                             batch,
+                                                                             include));
+                }
             }
-            VALUE_OR_RETURN(auto batch, catalog::oid_batch_t::make(resource(), std::move(oids), demand));
-            VALUE_OR_RETURN(auto writes,
-                            catalog::build_information_schema_writes(resource(),
-                                                                     database.name,
-                                                                     database.oid,
-                                                                     namespace_oid,
-                                                                     batch,
-                                                                     include));
             std::unordered_map<catalog::oid_t, bool> touched;
             if (touched_rewrite) {
                 touched[wk::pg_rewrite_table] = true;

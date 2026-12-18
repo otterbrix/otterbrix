@@ -230,11 +230,11 @@ struct dispatcher_fixture : actor_zeta::actor::actor_mixin<dispatcher_fixture> {
     void seed_pg_proc_row_returning_another_type(const components::compute::function& function,
                                                  components::catalog::oid_t schema) {
         auto ctx = read_ctx();
-        components::catalog::oid_batch_t batch;
-        batch.oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
-                                 components::table::transaction_data::committed(),
-                                 std::size_t{1});
-        const auto fn_oid = batch.allocate();
+        auto oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
+                                components::table::transaction_data::committed(),
+                                std::size_t{1});
+        REQUIRE_FALSE(oids.has_error());
+        const auto fn_oid = oids.value().front();
         auto rows = components::catalog::proc_rows(resource_, function);
         REQUIRE_FALSE(rows.has_error());
         REQUIRE(rows.value().size() == 1);

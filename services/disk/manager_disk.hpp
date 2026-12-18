@@ -396,7 +396,7 @@ namespace services::disk {
                       components::catalog::oid_t source_oid,
                       components::catalog::oid_t target_oid);
 
-        unique_future<std::vector<components::catalog::oid_t>>
+        unique_future<core::result_wrapper_t<std::vector<components::catalog::oid_t>>>
         allocate_oids_batch(components::table::transaction_data txn, std::size_t count);
 
         unique_future<core::result_wrapper_t<components::pg_catalog_append_range_t>>

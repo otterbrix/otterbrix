@@ -26,7 +26,12 @@ namespace components::operators {
                                                     ctx->txn,
                                                     count_);
         auto batch = co_await std::move(af);
-        target_node_->set_oids(std::move(batch));
+        if (batch.has_error()) {
+            set_error(batch.error());
+            mark_failed();
+            co_return;
+        }
+        target_node_->set_oids(std::move(batch.value()));
         mark_executed();
         co_return;
     }

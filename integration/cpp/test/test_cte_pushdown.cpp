@@ -237,20 +237,26 @@ TEST_CASE("integration::cte_pushdown::reordered_body_over_a_join") {
         auto cur = run("SELECT d, b FROM (SELECT y.d, x.b, x.a FROM TestDatabase.big x JOIN TestDatabase.small y ON "
                        "y.a = x.a) q WHERE a = 6;");
         REQUIRE(cur->size() == 1);
-        CHECK(cur->get<int32_t>(1, 0).value() == 60);
+        auto cell = cur->get<int32_t>(1, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 60);
     }
     SECTION("left join keeps the unmatched row") {
         auto cur = run("SELECT d, b FROM (SELECT y.d, x.b, x.a FROM TestDatabase.big x LEFT JOIN TestDatabase.small y "
                        "ON y.a = x.a) q WHERE a = 7;");
         REQUIRE(cur->size() == 1);
-        CHECK(cur->get<int32_t>(1, 0).value() == 70);
+        auto cell = cur->get<int32_t>(1, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 70);
     }
     SECTION("a view") {
         run("CREATE VIEW TestDatabase.joined AS SELECT y.d, x.c, x.a FROM TestDatabase.big x LEFT JOIN "
             "TestDatabase.small y ON y.a = x.a;");
         auto cur = run("SELECT c FROM TestDatabase.joined WHERE a = 8 AND d = 3;");
         REQUIRE(cur->size() == 1);
-        CHECK(cur->get<int32_t>(0, 0).value() == 800);
+        auto cell = cur->get<int32_t>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 800);
     }
     SECTION("a table's columns out of order, the body filtered too") {
         auto cur = run("SELECT c FROM (SELECT c, a FROM TestDatabase.big WHERE b > 20) q WHERE a < 7;");
@@ -259,7 +265,9 @@ TEST_CASE("integration::cte_pushdown::reordered_body_over_a_join") {
     SECTION("a table's columns out of order under ORDER BY") {
         auto cur = run("SELECT c FROM (SELECT c, a FROM TestDatabase.big ORDER BY b) q WHERE a < 3;");
         REQUIRE(cur->size() == 2);
-        CHECK(cur->get<int32_t>(0, 0).value() == 100);
+        auto cell = cur->get<int32_t>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 100);
     }
     SECTION("a table's columns out of order under GROUP BY") {
         auto cur = run("SELECT c FROM (SELECT c, a FROM TestDatabase.big GROUP BY c, a) q WHERE a < 3;");

@@ -5,6 +5,7 @@
 #include <components/casts/default_casts.hpp>
 #include <components/catalog/ddl_metadata_builder.hpp>
 #include <components/catalog/information_schema.hpp>
+#include <components/vector/vector_operations.hpp>
 #include <core/file/list_dir.hpp>
 #include <core/file/local_file_system.hpp>
 #include <core/tracy/tracy.hpp>
@@ -348,25 +349,52 @@ namespace services::disk {
             return needs_seeding;
         };
 
+        // Builtin rows gather here per table and land a chunk at a time: an append costs far more than a row.
+        std::pmr::unordered_map<catalog::oid_t, data_chunk_t> pending_seeds{resource()};
+
         // txn 0: a builtin row is committed the moment it lands, so it needs no commit stamp.
-        auto seed_row = [&](catalog::oid_t tbl_oid, std::string_view tbl_name, components::vector::data_chunk_t& row) {
+        auto append_pending = [&](catalog::oid_t tbl_oid, std::string_view tbl_name) {
+            auto pending = pending_seeds.find(tbl_oid);
+            if (pending == pending_seeds.end()) {
+                return;
+            }
             if (auto seeded = apply_journalled_append(resource(),
                                                       boot_entry(boot, tbl_oid),
                                                       tbl_oid,
                                                       catalog::system_column_attoids(resource(), tbl_oid),
-                                                      row,
+                                                      pending->second,
                                                       components::table::transaction_data::committed());
                 seeded.has_error()) {
                 error(log_,
-                      "bootstrap , builtin row for system table {} oid={} was not written: {}",
+                      "bootstrap , builtin rows for system table {} oid={} were not written: {}",
                       std::string(tbl_name),
                       static_cast<unsigned>(tbl_oid),
                       seeded.error().what.c_str());
             }
+            pending_seeds.erase(pending);
+        };
+
+        // The rows reach the table by the require_seeded that counts them.
+        auto seed_row = [&](catalog::oid_t tbl_oid, std::string_view tbl_name, const data_chunk_t& rows) {
+            constexpr auto capacity = components::vector::DEFAULT_VECTOR_CAPACITY;
+            if (auto full = pending_seeds.find(tbl_oid);
+                full != pending_seeds.end() && full->second.size() + rows.size() > capacity) {
+                append_pending(tbl_oid, tbl_name);
+            }
+            auto& pending = pending_seeds.try_emplace(tbl_oid, resource(), rows.types(), capacity).first->second;
+            for (uint64_t column = 0; column < rows.column_count(); ++column) {
+                components::vector::vector_ops::copy(rows.data[column],
+                                                     pending.data[column],
+                                                     rows.size(),
+                                                     0,
+                                                     pending.size());
+            }
+            pending.set_cardinality(pending.size() + rows.size());
         };
 
         auto require_seeded =
             [&](catalog::oid_t tbl_oid, std::string_view tbl_name, std::uint64_t expected) -> core::error_t {
+            append_pending(tbl_oid, tbl_name);
             const auto seeded = rows_in_sync(tbl_oid);
             if (seeded != expected) {
                 error(log_,

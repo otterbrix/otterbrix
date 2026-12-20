@@ -54,7 +54,7 @@
       "name": "asan",
       "inherits": "test-base",
       "configurePreset": "asan",
-      "environment": { "ASAN_OPTIONS": "fast_unwind_on_malloc=0" }
+      "environment": { "ASAN_OPTIONS": "fast_unwind_on_malloc=1" }
     },
     {
       "name": "tsan",

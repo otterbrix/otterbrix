@@ -17,6 +17,7 @@ set(${PROJECT_NAME}_SOURCES
 
     # disk
         disk/agent_disk.cpp
+        disk/catalog_template.cpp
         disk/manager_disk.cpp
         disk/manager_disk_io.cpp
         disk/manager_disk_bootstrap.cpp

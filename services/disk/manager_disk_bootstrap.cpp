@@ -1,3 +1,4 @@
+#include "catalog_template.hpp"
 #include "manager_disk_impl.hpp"
 #include "oid_reservation.hpp"
 
@@ -239,6 +240,12 @@ namespace services::disk {
             warn(log_, "bootstrap: the creation of {} was interrupted; creating the catalog again", sys_dir.string());
             std::filesystem::remove_all(sys_dir, probe_ec);
         }
+#ifdef DEV_MODE
+        if (!probe_ec && !std::filesystem::exists(sys_dir, probe_ec) && !probe_ec &&
+            restore_catalog_template(sys_dir)) {
+            trace(log_, "bootstrap: {} copied from the catalog template", sys_dir.string());
+        }
+#endif
         // A fresh catalog is written with its syncs deferred: every file once, then one fsync each.
         const bool fresh = !probe_ec && !std::filesystem::exists(sys_dir, probe_ec) && !probe_ec;
         if (probe_ec) {
@@ -945,6 +952,9 @@ namespace services::disk {
                                      resource()});
             }
             RETURN_IF_ERROR(sync_directory(resource(), sys_dir));
+#ifdef DEV_MODE
+            publish_catalog_template(sys_dir);
+#endif
         }
         return core::error_t::no_error();
     }

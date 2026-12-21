@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -48,7 +49,8 @@ namespace services::disk {
             if (ec) {
                 return location;
             }
-            const std::string build = std::to_string(size) + ":" + std::to_string(mtime.time_since_epoch().count());
+            const auto mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(mtime.time_since_epoch());
+            const std::string build = std::to_string(size) + ":" + std::to_string(mtime_ns.count());
             location.root = temp / "otterbrix_catalog_templates";
             location.family = std::to_string(std::hash<std::string>{}(image.string()));
             location.name = location.family + "-" + std::to_string(std::hash<std::string>{}(build));

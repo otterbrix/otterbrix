@@ -121,6 +121,10 @@ namespace components::compute {
         const arity& fn_arity() const { return arity_; }
         volatility_t volatility() const noexcept { return volatility_; }
         const function_doc& doc() const { return doc_; }
+        // The trailing parameters the executor binds and no call writes (catalog lists, the place's name): a pg_proc
+        // row leaves them out.
+        uint64_t bound_arguments() const noexcept { return bound_arguments_; }
+        void set_bound_arguments(uint64_t count) noexcept { bound_arguments_ = count; }
 
         virtual size_t num_kernels() const = 0;
         virtual void accept_visitor(function_visitor& visitor) const = 0;
@@ -179,6 +183,7 @@ namespace components::compute {
         function_doc doc_;
         const function_options* default_options_;
         volatility_t volatility_;
+        uint64_t bound_arguments_{0};
     };
 
     using function_uid = size_t;
@@ -406,7 +411,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 216> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 247> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -622,7 +627,38 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"has_schema_privilege", 212},
         std::pair<std::string, function_uid>{"has_table_privilege", 213},
         std::pair<std::string, function_uid>{"has_any_column_privilege", 214},
-        std::pair<std::string, function_uid>{"pg_get_expr", 215}};
+        std::pair<std::string, function_uid>{"pg_get_expr", 215},
+        std::pair<std::string, function_uid>{"regclassin", 216},
+        std::pair<std::string, function_uid>{"regclassout", 217},
+        std::pair<std::string, function_uid>{"regtypein", 218},
+        std::pair<std::string, function_uid>{"regtypeout", 219},
+        std::pair<std::string, function_uid>{"regnamespacein", 220},
+        std::pair<std::string, function_uid>{"regnamespaceout", 221},
+        std::pair<std::string, function_uid>{"to_regclass", 222},
+        std::pair<std::string, function_uid>{"to_regtype", 223},
+        std::pair<std::string, function_uid>{"to_regnamespace", 224},
+        std::pair<std::string, function_uid>{"pg_typeof", 225},
+        std::pair<std::string, function_uid>{"regrolein", 226},
+        std::pair<std::string, function_uid>{"regroleout", 227},
+        std::pair<std::string, function_uid>{"to_regrole", 228},
+        std::pair<std::string, function_uid>{"regprocin", 229},
+        std::pair<std::string, function_uid>{"regprocout", 230},
+        std::pair<std::string, function_uid>{"to_regproc", 231},
+        std::pair<std::string, function_uid>{"regprocedurein", 232},
+        std::pair<std::string, function_uid>{"regprocedureout", 233},
+        std::pair<std::string, function_uid>{"to_regprocedure", 234},
+        std::pair<std::string, function_uid>{"pg_get_constraintdef", 235},
+        std::pair<std::string, function_uid>{"pg_get_indexdef", 236},
+        std::pair<std::string, function_uid>{"pg_get_viewdef", 237},
+        std::pair<std::string, function_uid>{"pg_current_xact_id", 238},
+        std::pair<std::string, function_uid>{"txid_current", 239},
+        std::pair<std::string, function_uid>{"pg_relation_size", 240},
+        std::pair<std::string, function_uid>{"pg_table_size", 241},
+        std::pair<std::string, function_uid>{"pg_indexes_size", 242},
+        std::pair<std::string, function_uid>{"pg_total_relation_size", 243},
+        std::pair<std::string, function_uid>{"pg_size_pretty", 244},
+        std::pair<std::string, function_uid>{"pg_stat_get_live_tuples", 245},
+        std::pair<std::string, function_uid>{"pg_stat_get_dead_tuples", 246}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -668,6 +704,9 @@ namespace components::compute {
     void register_boolean_test_function(function_registry_t& registry);
     void register_datetime_functions(function_registry_t& registry);
     void register_catalog_functions(function_registry_t& registry);
+    void register_reg_type_functions(function_registry_t& registry);
+    void register_definition_functions(function_registry_t& registry);
+    void register_engine_state_functions(function_registry_t& registry);
     void register_text_functions(function_registry_t& registry);
     void register_numeric_functions(function_registry_t& registry);
     void register_aggregate_functions(function_registry_t& registry);
@@ -694,5 +733,44 @@ namespace components::compute {
     // format_type(type_oid, typmod): the executor binds the types the place sees (the type_names resolve) as three
     // more arguments — their oids, their names, the element type of each array — and the function names the oid.
     inline constexpr std::string_view format_type_name = "format_type";
+
+    // A reg* value's input and output, and to_reg*: the executor binds the relations / types / schemas the place sees
+    // (the type_names resolve) as five more arguments — oids, names, schema names, search path ranks, array element
+    // types — and validation lowers a cast between text and a reg* type into them.
+    inline constexpr std::string_view regclassin_name = "regclassin";
+    inline constexpr std::string_view regclassout_name = "regclassout";
+    inline constexpr std::string_view regtypein_name = "regtypein";
+    inline constexpr std::string_view regtypeout_name = "regtypeout";
+    inline constexpr std::string_view regnamespacein_name = "regnamespacein";
+    inline constexpr std::string_view regnamespaceout_name = "regnamespaceout";
+    inline constexpr std::string_view to_regclass_name = "to_regclass";
+    inline constexpr std::string_view to_regtype_name = "to_regtype";
+    inline constexpr std::string_view to_regnamespace_name = "to_regnamespace";
+    inline constexpr std::string_view regrolein_name = "regrolein";
+    inline constexpr std::string_view regroleout_name = "regroleout";
+    inline constexpr std::string_view to_regrole_name = "to_regrole";
+    inline constexpr std::string_view regprocin_name = "regprocin";
+    inline constexpr std::string_view regprocout_name = "regprocout";
+    inline constexpr std::string_view to_regproc_name = "to_regproc";
+    inline constexpr std::string_view regprocedurein_name = "regprocedurein";
+    inline constexpr std::string_view regprocedureout_name = "regprocedureout";
+    inline constexpr std::string_view to_regprocedure_name = "to_regprocedure";
+    inline constexpr std::string_view pg_typeof_name = "pg_typeof";
+
+    // pg_get_constraintdef(oid, pretty), pg_get_indexdef(oid, column, pretty) and pg_get_viewdef(oid, pretty): the
+    // executor binds the definitions of the constraints, indexes and views the place sees (the type_names resolve) as
+    // more arguments, and the function answers the oid's.
+    inline constexpr std::string_view pg_get_constraintdef_name = "pg_get_constraintdef";
+    inline constexpr std::string_view pg_get_indexdef_name = "pg_get_indexdef";
+    inline constexpr std::string_view pg_get_viewdef_name = "pg_get_viewdef";
+    inline constexpr std::string_view pg_current_xact_id_name = "pg_current_xact_id";
+    inline constexpr std::string_view txid_current_name = "txid_current";
+    inline constexpr std::string_view pg_relation_size_name = "pg_relation_size";
+    inline constexpr std::string_view pg_table_size_name = "pg_table_size";
+    inline constexpr std::string_view pg_indexes_size_name = "pg_indexes_size";
+    inline constexpr std::string_view pg_total_relation_size_name = "pg_total_relation_size";
+    inline constexpr std::string_view pg_size_pretty_name = "pg_size_pretty";
+    inline constexpr std::string_view pg_stat_get_live_tuples_name = "pg_stat_get_live_tuples";
+    inline constexpr std::string_view pg_stat_get_dead_tuples_name = "pg_stat_get_dead_tuples";
 
 } // namespace components::compute

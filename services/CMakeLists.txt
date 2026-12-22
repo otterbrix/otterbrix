@@ -17,6 +17,7 @@ set(${PROJECT_NAME}_SOURCES
 
     # disk
         disk/agent_disk.cpp
+        disk/catalog_template.cpp
         disk/manager_disk.cpp
         disk/manager_disk_io.cpp
         disk/manager_disk_bootstrap.cpp
@@ -37,6 +38,7 @@ set(${PROJECT_NAME}_SOURCES
        dispatcher/resolve_function.cpp
        dispatcher/validate_logical_plan.cpp
        dispatcher/validation/schema.cpp
+       dispatcher/validation/context.cpp
        dispatcher/validation/resolve_expression.cpp
        dispatcher/validation/parameter_types.cpp
 

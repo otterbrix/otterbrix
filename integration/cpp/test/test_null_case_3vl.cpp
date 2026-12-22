@@ -171,6 +171,45 @@ TEST_CASE("integration::cpp::case3vl::arms_over_chunks") {
     }
 }
 
+// Text made per row by a function, a cast and a unary operator in the arms, over chunks the sort holds until the
+// last one arrives: each row keeps its own text.
+TEST_CASE("integration::cpp::case3vl::text_arms_over_chunks") {
+    auto config = test_helpers::make_test_config(integration_fixture_path("case3vl/text_chunks"));
+    test_spaces space(config);
+    auto* d = space.dispatcher();
+
+    REQUIRE(okq(d, "CREATE SCHEMA m;"));
+    REQUIRE(okq(d, "CREATE TABLE m.t (g BIGINT);"));
+    constexpr int64_t rows = 3001;
+    std::string numbers;
+    for (int64_t number = 1; number <= rows; ++number) {
+        numbers += (number == 1 ? "(" : ", (") + std::to_string(number) + ")";
+    }
+    REQUIRE(okq(d, "INSERT INTO m.t (g) VALUES " + numbers + ";"));
+
+    auto cursor = exec(d,
+                       "SELECT CASE WHEN g % 3 = 0 THEN upper('r' || CAST(g AS TEXT)) WHEN g % 3 = 1 THEN CAST(-g AS "
+                       "TEXT) END FROM m.t ORDER BY g DESC;");
+    REQUIRE(cursor);
+    REQUIRE(cursor->is_success());
+    REQUIRE(cursor->size() == static_cast<uint64_t>(rows));
+    for (int64_t number = rows; number >= 1; --number) {
+        const auto row = static_cast<uint64_t>(rows - number);
+        INFO("g = " << number);
+        auto null = cursor->is_null(0, row);
+        REQUIRE_FALSE(null.has_error());
+        if (number % 3 == 2) {
+            REQUIRE(null.value());
+            continue;
+        }
+        REQUIRE_FALSE(null.value());
+        auto text = cursor->get<std::string_view>(0, row);
+        REQUIRE_FALSE(text.has_error());
+        const std::string expected = number % 3 == 0 ? "R" + std::to_string(number) : "-" + std::to_string(number);
+        REQUIRE(std::string{text.value()} == expected);
+    }
+}
+
 TEST_CASE("integration::cpp::case3vl::boolean_constants") {
     auto config = test_helpers::make_test_config(integration_fixture_path("case3vl/constants"));
     test_spaces space(config);

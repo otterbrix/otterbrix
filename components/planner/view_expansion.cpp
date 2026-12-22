@@ -1,6 +1,7 @@
 #include "view_expansion.hpp"
 
 #include <components/catalog/catalog_codes.hpp>
+#include <components/catalog/catalog_oids.hpp>
 #include <components/expressions/compare_expression.hpp>
 #include <components/expressions/remap_parameter_ids.hpp>
 #include <components/expressions/scalar_expression.hpp>
@@ -210,6 +211,11 @@ namespace components::planner {
                 const auto* entry = resolves.table_entry(target);
                 if (entry != nullptr && entry->table_md.has_value() &&
                     entry->table_md->relkind == components::catalog::relkind::view) {
+                    // A pg_catalog view is a system catalog, refused as the validator refuses one.
+                    if (components::catalog::in_system_schema(entry->table_md->namespace_oid)) {
+                        return view_parse_error(n->resource(),
+                                                "cannot modify system catalog \"" + target.collection.t + "\"");
+                    }
                     return view_parse_error(n->resource(),
                                             "cannot INSERT / UPDATE / DELETE through view \"" + target.collection.t +
                                                 "\"");

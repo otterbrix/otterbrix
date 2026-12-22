@@ -147,6 +147,7 @@ namespace components::table::storage {
             wrap(std::unique_ptr<core::filesystem::file_handle_t> inner) = 0;
         };
         static void dev_set_file_interposer(file_handle_interposer_t* interposer); // nullptr = off
+        [[nodiscard]] static bool dev_file_interposer_installed();
 
         // Block-reachability walker: an id in none of durable-root-reachable/registry-live/free-listed is a hole.
         const std::pmr::vector<uint64_t>& dev_issued_ids() const { return dev_issued_; }

@@ -226,22 +226,24 @@ struct dispatcher_fixture : actor_zeta::actor::actor_mixin<dispatcher_fixture> {
         return components::execution_context_t{session_id_t{}, components::table::transaction_data::committed(), {}};
     }
 
-    void seed_pg_proc_row(const std::string& fname) {
+    // The pg_proc row `function` would get in `schema`, returning another type.
+    void seed_pg_proc_row_returning_another_type(const components::compute::function& function,
+                                                 components::catalog::oid_t schema) {
         auto ctx = read_ctx();
-        components::catalog::oid_batch_t batch;
-        batch.oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
-                                 components::table::transaction_data::committed(),
-                                 std::size_t{1});
-        const auto fn_oid = batch.allocate();
-        auto writes =
-            components::catalog::build_create_function_writes(resource_,
-                                                              fname,
-                                                              components::catalog::well_known_oid::pg_catalog_namespace,
-                                                              fn_oid,
-                                                              /*pronargs=*/1,
-                                                              /*prouid=*/0,
-                                                              /*proargmatchers=*/"",
-                                                              /*prorettype=*/"");
+        auto oids = disk_invoke(&manager_disk_t::allocate_oids_batch,
+                                components::table::transaction_data::committed(),
+                                std::size_t{1});
+        REQUIRE_FALSE(oids.has_error());
+        const auto fn_oid = oids.value().front();
+        auto rows = components::catalog::proc_rows(resource_, function);
+        REQUIRE_FALSE(rows.has_error());
+        REQUIRE(rows.value().size() == 1);
+        auto& row = rows.value().front();
+        row.signature.prorettype += "|another";
+        const std::string fname{function.name()};
+        auto writes = components::catalog::build_create_function_writes(
+            resource_,
+            components::catalog::pg_proc_row_t{fn_oid, fname, schema, /*prouid=*/0, &row});
         for (auto& w : writes) {
             auto appended = disk_invoke(&manager_disk_t::append_pg_catalog_row, ctx, w.table_oid, std::move(w.row));
             REQUIRE_FALSE(appended.has_error());
@@ -365,18 +367,19 @@ TEST_CASE("services::dispatcher::register_udf_operator_refusal_leaves_no_registr
     dispatcher_fixture test(mr.get(), dispatcher_dir("udf_unwind"));
 
     const std::string fname = "udf_unwind_probe";
-    test.seed_pg_proc_row(fname);
+    // The operator refuses to change the return type of the row the catalog holds.
+    test.seed_pg_proc_row_returning_another_type(*make_probe_func(mr.get(), fname),
+                                                 components::catalog::well_known_oid::public_namespace);
 
     {
         auto err = registry_statements::register_udf(test, make_probe_func(mr.get(), fname));
         REQUIRE(err.contains_error());
-        REQUIRE(mentions(err, "already exists in the catalog"));
+        REQUIRE(err.type == core::error_code_t::invalid_function_definition);
     }
     {
         auto err = registry_statements::register_udf(test, make_probe_func(mr.get(), fname));
         REQUIRE(err.contains_error());
-        REQUIRE(mentions(err, "already exists in the catalog"));
-        REQUIRE(err.type == core::error_code_t::duplicate_function);
+        REQUIRE(err.type == core::error_code_t::invalid_function_definition);
     }
 }
 
@@ -563,7 +566,7 @@ TEST_CASE("services::dispatcher::alter_add_column_default_is_coerced_like_create
         CHECK(cell9.value() == 7);
     }
 
-    // attdefspec checks a stored logical tag byte against the column type before reading anything else.
+    // The default spec checks a stored logical tag byte against the column type before reading anything else.
     {
         const auto bigint_seven = components::vector::make_scalar(mr.get(), static_cast<int64_t>(7));
         std::string spec;
@@ -630,7 +633,7 @@ TEST_CASE("services::dispatcher::default_fills_every_row_of_a_large_insert") {
 // still round-trip. Before the tag byte, 50 of the 240 were accepted silently as a valid
 // value of the wrong type (bit-pattern reinterpretation, not relabelling); the other 190 were
 // only caught because their widths happened to disagree.
-TEST_CASE("services::dispatcher::attdefspec_type_tag_refuses_every_wrong_type_pair") {
+TEST_CASE("services::dispatcher::default_spec_type_tag_refuses_every_wrong_type_pair") {
     auto mr = std::make_unique<core::pmr::otterbrix_resource>();
     auto* resource = mr.get();
     namespace vec = components::vector;
@@ -712,7 +715,7 @@ TEST_CASE("services::dispatcher::attdefspec_type_tag_refuses_every_wrong_type_pa
 }
 
 // NULL carries no tag (presence 0 ends the value), and nested values carry the tag at EVERY level.
-TEST_CASE("services::dispatcher::attdefspec_type_tag_spares_null_and_reaches_every_leaf") {
+TEST_CASE("services::dispatcher::default_spec_type_tag_spares_null_and_reaches_every_leaf") {
     auto mr = std::make_unique<core::pmr::otterbrix_resource>();
     auto* resource = mr.get();
     namespace vec = components::vector;

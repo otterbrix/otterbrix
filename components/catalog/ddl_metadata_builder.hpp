@@ -4,6 +4,7 @@
 #include "catalog_oids.hpp"
 #include "catalog_write.hpp"
 #include "oid_batch.hpp"
+#include "proc_arguments.hpp"
 #include "system_table_schemas.hpp"
 #include "view_binding.hpp"
 
@@ -21,8 +22,9 @@
 
 namespace components::catalog {
 
-    // oid_batch needs >= 1+N OIDs (table + one attoid per column); `columns` is mutated in place
-    // to mint each new attoid, which physical storage and .otbx serialization rely on downstream.
+    // oid_batch needs >= 1+N OIDs (table + one attoid per column) and one more per column whose DEFAULT is a pg_attrdef
+    // row (stores_attrdef); `columns` is mutated in place to mint each new attoid, which physical storage and .otbx
+    // serialization rely on downstream.
     std::vector<catalog_write_t> build_create_table_writes(std::pmr::memory_resource* resource,
                                                            const std::string& dbname,
                                                            const std::string& relname,
@@ -116,6 +118,25 @@ namespace components::catalog {
                               const std::vector<oid_t>& column_attoids,
                               char indtype);
 
+    // A role's attributes as pg_authid keeps them (PostgreSQL 18 CREATE ROLE defaults).
+    struct role_attributes_t {
+        bool superuser{false};
+        bool inherit{true};
+        bool create_role{false};
+        bool create_db{false};
+        bool can_login{false};
+        bool replication{false};
+        bool bypass_rls{false};
+        std::int32_t connection_limit{-1};
+    };
+
+    // One pg_authid row, as bootstrap seeds its role and CREATE ROLE writes one. INVALID_OID leaves the oid NULL: the
+    // statement's oid round assigns it (a catalog write).
+    vector::data_chunk_t make_pg_authid_row(std::pmr::memory_resource* resource,
+                                            oid_t role_oid,
+                                            std::string_view role_name,
+                                            const role_attributes_t& attributes);
+
     // One pg_type row, as bootstrap seeds a built-in and CREATE TYPE writes a user type.
     vector::data_chunk_t make_pg_type_row(std::pmr::memory_resource* resource,
                                           oid_t type_oid,
@@ -135,14 +156,12 @@ namespace components::catalog {
                                                           oid_t array_type_oid,
                                                           std::span<const oid_t> enum_label_oids);
 
+    // One pg_proc row.
+    vector::data_chunk_t make_pg_proc_row(std::pmr::memory_resource* resource, const pg_proc_row_t& proc);
+
+    // The pg_proc row and its pg_depend edge to its schema.
     std::vector<catalog_write_t> build_create_function_writes(std::pmr::memory_resource* resource,
-                                                              const std::string& function_name,
-                                                              oid_t namespace_oid,
-                                                              oid_t fn_oid,
-                                                              std::int32_t pronargs,
-                                                              std::int64_t prouid,
-                                                              const std::string& proargmatchers,
-                                                              const std::string& prorettype);
+                                                              const pg_proc_row_t& proc);
 
     // One pg_cast row; castfunc is 0, a cast function has no pg_proc row.
     vector::data_chunk_t make_pg_cast_row(std::pmr::memory_resource* resource,
@@ -189,9 +208,17 @@ namespace components::catalog {
                                                 bool has_default,
                                                 bool is_dropped,
                                                 const std::string& typspec,
-                                                const std::string& defspec,
                                                 std::int64_t added_at_commit_id = 0,
                                                 std::int64_t dropped_at_commit_id = 0);
+
+    // A column's DEFAULT: its pg_attrdef row and the row's pg_depend 'a' edges, to the column (DROP COLUMN takes it)
+    // and to the table (DROP TABLE takes it).
+    std::vector<catalog_write_t> build_attrdef_writes(std::pmr::memory_resource* resource,
+                                                      oid_t attrdef_oid,
+                                                      oid_t table_oid,
+                                                      oid_t attoid,
+                                                      std::int32_t attnum,
+                                                      const std::string& adbin);
 
     vector::data_chunk_t build_pg_index_row(std::pmr::memory_resource* resource,
                                             oid_t index_oid,

@@ -16,7 +16,7 @@ TEST_CASE("catalog::oid::invalid_oid_is_zero") {
     REQUIRE(INVALID_OID == oid_t{0});
     REQUIRE(FIRST_USER_OID > INVALID_OID);
     REQUIRE(FIRST_USER_OID > well_known_oid::pg_catalog_namespace);
-    REQUIRE(FIRST_USER_OID > well_known_oid::fn_max);
+    REQUIRE(FIRST_USER_OID > FIRST_BUILTIN_PROC_OID);
 }
 
 // 2. Well-known OIDs are stable + distinct (ODR check).
@@ -36,7 +36,7 @@ TEST_CASE("catalog::oid::well_known_distinct_and_stable") {
         well_known_oid::pg_computed_column_table,
         well_known_oid::int64_type,
         well_known_oid::string_type,
-        well_known_oid::fn_count,
+        well_known_oid::any_pseudo_type,
     };
     // 15 distinct values were inserted.
     REQUIRE(ids.size() == 15);
@@ -167,6 +167,16 @@ TEST_CASE("catalog::oid::seed_below_first_user_clamps") {
     gen.seed(oid_t{50}); // reserved range
     oid_t next = gen.allocate();
     REQUIRE(next == FIRST_USER_OID);
+}
+
+// A refusal that advanced the counter would wrap it onto oids in use.
+TEST_CASE("catalog::oid::exhausted_space") {
+    oid_generator gen{oid_t{static_cast<unsigned>(OID_HARD_LIMIT) - 1}};
+    REQUIRE(gen.allocate() == oid_t{static_cast<unsigned>(OID_HARD_LIMIT) - 1});
+    for (int attempt = 0; attempt < 100000; ++attempt) {
+        REQUIRE(gen.allocate() == INVALID_OID);
+    }
+    REQUIRE(gen.peek() == OID_HARD_LIMIT);
 }
 
 // 8. column_definition_t::attoid is independent of storage_oid()/oid() (which are storage block ids).

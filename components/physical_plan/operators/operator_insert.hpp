@@ -33,7 +33,7 @@ namespace components::operators {
             column_bindings_ = std::move(bindings);
         }
 
-        // Omitted columns' fill values, resolved by enrich from pg_attribute.attdefspec (the only
+        // Omitted columns' fill values, resolved by enrich from pg_attrdef.adbin (the only
         // place a default is read); push() materialises them, and storage_append names those columns.
         void set_fill_list(logical_plan::insert_fill_list_t fill) { fill_list_ = std::move(fill); }
 

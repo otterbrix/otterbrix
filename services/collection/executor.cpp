@@ -178,6 +178,23 @@ namespace services::collection::executor {
             }
         };
 
+        // A catalog write below the statement's root: it would miss the statement's oid round.
+        bool has_nested_catalog_write(const components::logical_plan::node_t& node) {
+            for (const auto& child : node.children()) {
+                if (child == nullptr) {
+                    continue;
+                }
+                if (child->type() == components::logical_plan::node_type::insert_t &&
+                    static_cast<const components::logical_plan::node_insert_t&>(*child).is_catalog_write()) {
+                    return true;
+                }
+                if (has_nested_catalog_write(*child)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         bool has_returning(const components::logical_plan::node_t* node) {
             using components::logical_plan::node_type;
             switch (node->type()) {
@@ -1852,6 +1869,19 @@ namespace services::collection::executor {
                 msg.append(" does not exist");
                 return core::error_t{core::error_code_t::undefined_object, std::move(msg)};
             }
+            case drop_target_kind::role: {
+                if (const auto* names = resolves.type_names_entry()) {
+                    for (const auto& role : names->role_names) {
+                        if (role.name == target.collection.t) {
+                            return core::error_t::no_error();
+                        }
+                    }
+                }
+                std::pmr::string msg{"role \"", resource()};
+                msg.append(target.collection.t);
+                msg.append("\" does not exist");
+                return core::error_t{core::error_code_t::undefined_object, std::move(msg)};
+            }
         }
         return core::error_t::no_error();
     }
@@ -2153,6 +2183,20 @@ namespace services::collection::executor {
             case drop_target_kind::macro:
             case drop_target_kind::index:
                 return core::error_t::no_error();
+            case drop_target_kind::role:
+                // PostgreSQL 18 DropRole: the bootstrap superuser is required by the database system.
+                if (const auto* names = plan.catalog_resolves.type_names_entry()) {
+                    for (const auto& role : names->role_names) {
+                        if (role.name == target.collection.t &&
+                            role.oid == components::catalog::well_known_oid::bootstrap_role) {
+                            std::pmr::string msg{"cannot drop role ", resource()};
+                            msg.append(target.collection.t);
+                            msg.append(" because it is required by the database system");
+                            return core::error_t{core::error_code_t::object_in_use, std::move(msg)};
+                        }
+                    }
+                }
+                return core::error_t::no_error();
         }
         return core::error_t::no_error();
     }
@@ -2350,6 +2394,57 @@ namespace services::collection::executor {
             return qualified_name_t{name.database, name.schema, core::relname_t{}};
         }
 
+        // The reg* type whose name lists a call of `name` takes after its value; INVALID for any other call.
+        components::types::logical_type reg_type_of_call(const function_qualified_name_t& name) {
+            namespace compute = components::compute;
+            using components::types::logical_type;
+            if (names_a_user_schema(name)) {
+                return logical_type::INVALID;
+            }
+            const auto& called = name.function.t;
+            if (called == compute::regclassin_name || called == compute::regclassout_name ||
+                called == compute::to_regclass_name) {
+                return logical_type::REGCLASS;
+            }
+            if (called == compute::regtypein_name || called == compute::regtypeout_name ||
+                called == compute::to_regtype_name) {
+                return logical_type::REGTYPE;
+            }
+            if (called == compute::regnamespacein_name || called == compute::regnamespaceout_name ||
+                called == compute::to_regnamespace_name) {
+                return logical_type::REGNAMESPACE;
+            }
+            if (called == compute::regrolein_name || called == compute::regroleout_name ||
+                called == compute::to_regrole_name) {
+                return logical_type::REGROLE;
+            }
+            if (called == compute::regprocin_name || called == compute::regprocout_name ||
+                called == compute::to_regproc_name) {
+                return logical_type::REGPROC;
+            }
+            if (called == compute::regprocedurein_name || called == compute::regprocedureout_name ||
+                called == compute::to_regprocedure_name) {
+                return logical_type::REGPROCEDURE;
+            }
+            return logical_type::INVALID;
+        }
+
+        bool is_pg_typeof_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_typeof_name;
+        }
+
+        bool is_constraintdef_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_constraintdef_name;
+        }
+
+        bool is_indexdef_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_indexdef_name;
+        }
+
+        bool is_viewdef_call(const function_qualified_name_t& name) {
+            return !names_a_user_schema(name) && name.function.t == components::compute::pg_get_viewdef_name;
+        }
+
         // a call reaches functions as a relation name reaches relations. The schemas the calls name
         // (the place's, for a bare call of a name a user function has) are resolved with the statement.
         void register_call_schemas(std::pmr::memory_resource* resource,
@@ -2376,12 +2471,47 @@ namespace services::collection::executor {
                 }
                 // format_type names its oid from the types the place sees.
                 if (name.function.t == components::compute::format_type_name) {
-                    resolves.ensure(resource, components::logical_plan::resolve_kind::type_names)
-                        .add(components::logical_plan::resolve_entry_t{});
+                    resolves.ensure_type_names(resource, false);
+                }
+                // A reg* input / output function names the relations, types and schemas the place sees; pg_typeof
+                // answers a regtype, printed by its name.
+                if (reg_type_of_call(name) != components::types::logical_type::INVALID || is_pg_typeof_call(name)) {
+                    resolves.ensure_type_names(resource, true);
+                }
+                // pg_get_constraintdef / pg_get_indexdef / pg_get_viewdef print the constraints, indexes and views the
+                // place sees.
+                if (is_constraintdef_call(name) || is_indexdef_call(name) || is_viewdef_call(name)) {
+                    resolves.ensure_definitions(resource);
                 }
             };
             auto visit = [&](const auto& call, const auto&, bool) { register_schema(call.full_name()); };
             components::logical_plan::for_each_plan_call(root, visit);
+            // A cast to a reg* type reads its value as, or prints it as, a catalog name.
+            bool casts_to_reg_type = false;
+            auto reg_casts = [&casts_to_reg_type](const components::expressions::expression_ptr& expression) {
+                if (expression->group() == components::expressions::expression_group::cast &&
+                    components::types::complex_logical_type::contains(
+                        expression->result_type(),
+                        [](const components::types::complex_logical_type& part) {
+                            return components::types::is_reg_type(part.type());
+                        })) {
+                    casts_to_reg_type = true;
+                }
+            };
+            auto on_expression = [&reg_casts](const components::expressions::expression_ptr& expression,
+                                              const components::logical_plan::node_t&,
+                                              bool) {
+                components::expressions::for_each_expression(expression, reg_casts);
+            };
+            auto on_table_function = [&reg_casts](const components::logical_plan::node_function_t& function,
+                                                  const components::logical_plan::node_t&) {
+                components::expressions::for_each_expression(components::expressions::expression_ptr{function.call()},
+                                                             reg_casts);
+            };
+            components::logical_plan::for_each_plan_expression(root, on_expression, on_table_function);
+            if (casts_to_reg_type) {
+                resolves.ensure_type_names(resource, true);
+            }
         }
 
         // Whether a pg_proc row of `function` has these proargmatchers; a function without a signature has one row,
@@ -2519,6 +2649,37 @@ namespace services::collection::executor {
             return refused;
         }
 
+        // pg_current_xact_id() / txid_current(): the id of the transaction the statement runs in, bound when it runs.
+        core::error_t bind_transaction_calls(std::pmr::memory_resource* resource,
+                                             components::logical_plan::node_t* root,
+                                             uint64_t transaction_id,
+                                             components::logical_plan::parameter_node_t& parameters) {
+            core::error_t refused = core::error_t::no_error();
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto& name = call.full_name();
+                    if (names_a_user_schema(name) || (name.function.t != components::compute::pg_current_xact_id_name &&
+                                                      name.function.t != components::compute::txid_current_name)) {
+                        return;
+                    }
+                    if (!call.args().empty()) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{
+                                core::error_code_t::unrecognized_function,
+                                std::pmr::string{"function " + name.to_string() + " takes no arguments", resource}};
+                        }
+                        return;
+                    }
+                    call.args().emplace_back(parameters.add_parameter(
+                        components::vector::make_scalar(resource, static_cast<int64_t>(transaction_id)),
+                        components::vector::parameter_kind::literal));
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
+        }
+
         // format_type(type_oid, typmod): the types the place sees, the type_names resolve's, bound as three more
         // arguments (their oids, names and array element types), one list each.
         core::error_t bind_type_name_calls(std::pmr::memory_resource* resource,
@@ -2584,6 +2745,559 @@ namespace services::collection::executor {
                     }
                     for (const auto id : bound) {
                         call.args().emplace_back(id);
+                    }
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
+        }
+
+        // One bound list of `count` values of `column`.
+        core::parameter_id_t bind_list(std::pmr::memory_resource* resource,
+                                       const components::vector::vector_t& column,
+                                       uint64_t count,
+                                       components::logical_plan::parameter_node_t& parameters) {
+            auto list = components::vector::make_list(resource, column.type(), {});
+            auto* buffer = static_cast<components::vector::list_vector_buffer_t*>(list.auxiliary().get());
+            buffer->reserve(count);
+            buffer->append(column, count);
+            list.data<components::types::list_entry_t>()[0] = components::types::list_entry_t{0, count};
+            return parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
+        }
+
+        // The functions answered from the storages' and the indexes' state, in the order their lists are bound.
+        enum class usage_function_t : uint8_t
+        {
+            relation_size,
+            table_size,
+            indexes_size,
+            total_relation_size,
+            live_tuples,
+            dead_tuples,
+            none
+        };
+
+        usage_function_t usage_function_of(const function_qualified_name_t& name) {
+            if (names_a_user_schema(name)) {
+                return usage_function_t::none;
+            }
+            const auto& function = name.function.t;
+            if (function == components::compute::pg_relation_size_name) {
+                return usage_function_t::relation_size;
+            }
+            if (function == components::compute::pg_table_size_name) {
+                return usage_function_t::table_size;
+            }
+            if (function == components::compute::pg_indexes_size_name) {
+                return usage_function_t::indexes_size;
+            }
+            if (function == components::compute::pg_total_relation_size_name) {
+                return usage_function_t::total_relation_size;
+            }
+            if (function == components::compute::pg_stat_get_live_tuples_name) {
+                return usage_function_t::live_tuples;
+            }
+            if (function == components::compute::pg_stat_get_dead_tuples_name) {
+                return usage_function_t::dead_tuples;
+            }
+            return usage_function_t::none;
+        }
+
+        // What the statement's calls need: the storages for any of them, the indexes for a size.
+        struct usage_needs_t {
+            bool storages{false};
+            bool indexes{false};
+        };
+
+        usage_needs_t usage_needs_of(components::logical_plan::node_t* root) {
+            usage_needs_t needs;
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto function = usage_function_of(call.full_name());
+                    if (function == usage_function_t::none) {
+                        return;
+                    }
+                    needs.storages = true;
+                    if (function != usage_function_t::live_tuples && function != usage_function_t::dead_tuples) {
+                        needs.indexes = true;
+                    }
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return needs;
+        }
+
+        // pg_relation_size(relation) and the others of usage_function_t: the relations' answers are bound as two more
+        // arguments, their oids and values. A table's own size leaves its indexes out, as PostgreSQL's leaves TOAST and
+        // indexes out; an index has no indexes of its own.
+        core::error_t bind_usage_calls(std::pmr::memory_resource* resource,
+                                       components::logical_plan::node_t* root,
+                                       const std::pmr::vector<services::disk::storage_usage_t>& storages,
+                                       const std::pmr::vector<services::index::index_usage_t>& indexes,
+                                       components::logical_plan::parameter_node_t& parameters) {
+            using components::types::complex_logical_type;
+            using components::types::logical_type;
+            constexpr auto kinds = static_cast<std::size_t>(usage_function_t::none);
+            core::parameter_id_t bound[kinds][2]{};
+            bool built[kinds]{};
+            std::pmr::unordered_map<components::catalog::oid_t, uint64_t> index_bytes_of_table{resource};
+            for (const auto& index : indexes) {
+                index_bytes_of_table[index.table_oid] += index.bytes;
+            }
+            const auto indexes_of = [&](components::catalog::oid_t table_oid) -> uint64_t {
+                const auto found = index_bytes_of_table.find(table_oid);
+                return found == index_bytes_of_table.end() ? 0 : found->second;
+            };
+            const auto build = [&](usage_function_t function) {
+                const bool sizes =
+                    function != usage_function_t::live_tuples && function != usage_function_t::dead_tuples;
+                const uint64_t count = storages.size() + (sizes ? indexes.size() : 0);
+                const uint64_t capacity = std::max<uint64_t>(count, 1);
+                components::vector::vector_t oids(resource, complex_logical_type{logical_type::OID}, capacity);
+                components::vector::vector_t values(resource, complex_logical_type{logical_type::BIGINT}, capacity);
+                uint64_t at = 0;
+                for (const auto& storage : storages) {
+                    uint64_t value = 0;
+                    switch (function) {
+                        case usage_function_t::relation_size:
+                        case usage_function_t::table_size:
+                            value = storage.bytes;
+                            break;
+                        case usage_function_t::indexes_size:
+                            value = indexes_of(storage.oid);
+                            break;
+                        case usage_function_t::total_relation_size:
+                            value = storage.bytes + indexes_of(storage.oid);
+                            break;
+                        case usage_function_t::live_tuples:
+                            value = storage.live_rows;
+                            break;
+                        case usage_function_t::dead_tuples:
+                            value = storage.dead_rows;
+                            break;
+                        case usage_function_t::none:
+                            break;
+                    }
+                    oids.set_value(at, storage.oid);
+                    values.set_value(at, static_cast<int64_t>(value));
+                    ++at;
+                }
+                if (sizes) {
+                    for (const auto& index : indexes) {
+                        oids.set_value(at, index.index_oid);
+                        const uint64_t value = function == usage_function_t::indexes_size ? 0 : index.bytes;
+                        values.set_value(at, static_cast<int64_t>(value));
+                        ++at;
+                    }
+                }
+                const auto kind = static_cast<std::size_t>(function);
+                bound[kind][0] = bind_list(resource, oids, count, parameters);
+                bound[kind][1] = bind_list(resource, values, count, parameters);
+                built[kind] = true;
+            };
+            core::error_t refused = core::error_t::no_error();
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto function = usage_function_of(call.full_name());
+                    if (function == usage_function_t::none) {
+                        return;
+                    }
+                    if (call.args().size() != 1) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{
+                                core::error_code_t::unrecognized_function,
+                                std::pmr::string{"function " + call.full_name().to_string() + " takes one argument",
+                                                 resource}};
+                        }
+                        return;
+                    }
+                    const auto kind = static_cast<std::size_t>(function);
+                    if (!built[kind]) {
+                        build(function);
+                    }
+                    call.args().emplace_back(bound[kind][0]);
+                    call.args().emplace_back(bound[kind][1]);
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
+        }
+
+        // pg_get_constraintdef(oid [, pretty]), pg_get_viewdef(oid [, pretty]) and pg_get_indexdef(oid [, column,
+        // pretty]): the arguments left out are given (pretty false, column 0), then the definitions the place sees, the
+        // type_names resolve's, are bound as more arguments: their oids and texts, and for an index its key column
+        // count and the key columns' names.
+        core::error_t bind_definition_calls(std::pmr::memory_resource* resource,
+                                            components::logical_plan::node_t* root,
+                                            const components::logical_plan::catalog_resolves_t& resolves,
+                                            components::logical_plan::parameter_node_t& parameters) {
+            using components::types::complex_logical_type;
+            using components::types::logical_type;
+            const auto* seen = resolves.type_names_entry();
+            core::error_t refused = core::error_t::no_error();
+            core::parameter_id_t constraint_lists[2]{};
+            core::parameter_id_t index_lists[4]{};
+            core::parameter_id_t view_lists[2]{};
+            bool constraints_bound = false;
+            bool indexes_bound = false;
+            bool views_bound = false;
+            const auto bind_definitions = [&](const std::vector<components::logical_plan::resolved_definition_t>& found,
+                                              core::parameter_id_t* ids,
+                                              bool with_columns) {
+                const uint64_t count = found.size();
+                uint64_t column_total = 0;
+                for (const auto& definition : found) {
+                    column_total += definition.columns.size();
+                }
+                components::vector::vector_t oids(resource,
+                                                  complex_logical_type{logical_type::OID},
+                                                  std::max<uint64_t>(count, 1));
+                components::vector::vector_t texts(resource,
+                                                   complex_logical_type{logical_type::TEXT},
+                                                   std::max<uint64_t>(count, 1));
+                components::vector::vector_t counts(resource,
+                                                    complex_logical_type{logical_type::INTEGER},
+                                                    std::max<uint64_t>(count, 1));
+                components::vector::vector_t names(resource,
+                                                   complex_logical_type{logical_type::TEXT},
+                                                   std::max<uint64_t>(column_total, 1));
+                uint64_t at_column = 0;
+                for (uint64_t at = 0; at < count; ++at) {
+                    oids.set_value(at, found[at].oid);
+                    texts.set_value(at, std::string_view{found[at].text});
+                    counts.set_value(at, static_cast<int32_t>(found[at].columns.size()));
+                    for (const auto& name : found[at].columns) {
+                        names.set_value(at_column++, std::string_view{name});
+                    }
+                }
+                ids[0] = bind_list(resource, oids, count, parameters);
+                ids[1] = bind_list(resource, texts, count, parameters);
+                if (with_columns) {
+                    ids[2] = bind_list(resource, counts, count, parameters);
+                    ids[3] = bind_list(resource, names, column_total, parameters);
+                }
+            };
+            const auto refuse = [&](std::string message) {
+                if (!refused.contains_error()) {
+                    refused = core::error_t{core::error_code_t::unrecognized_function,
+                                            std::pmr::string{std::move(message), resource}};
+                }
+            };
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto& name = call.full_name();
+                    const bool constraint = is_constraintdef_call(name);
+                    const bool index = is_indexdef_call(name);
+                    const bool view = is_viewdef_call(name);
+                    if (!constraint && !index && !view) {
+                        return;
+                    }
+                    if (seen == nullptr || !seen->definitions_wanted) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{core::error_code_t::internal_error,
+                                                    std::pmr::string{"function " + name.to_string() +
+                                                                         " ran without the definitions the place sees",
+                                                                     resource}};
+                        }
+                        return;
+                    }
+                    const auto pretty = [&]() {
+                        call.args().emplace_back(parameters.add_parameter(
+                            components::vector::make_scalar(resource,
+                                                            complex_logical_type{logical_type::BOOLEAN},
+                                                            false),
+                            components::vector::parameter_kind::literal));
+                    };
+                    if (constraint || view) {
+                        if (call.args().size() == 1) {
+                            pretty();
+                        } else if (call.args().size() != 2) {
+                            refuse("function " + name.to_string() + " takes one or two arguments");
+                            return;
+                        }
+                        bool& bound = constraint ? constraints_bound : views_bound;
+                        core::parameter_id_t* lists = constraint ? constraint_lists : view_lists;
+                        if (!bound) {
+                            bind_definitions(constraint ? seen->constraint_definitions : seen->view_definitions,
+                                             lists,
+                                             false);
+                            bound = true;
+                        }
+                        call.args().emplace_back(lists[0]);
+                        call.args().emplace_back(lists[1]);
+                        return;
+                    }
+                    if (call.args().size() == 1) {
+                        call.args().emplace_back(parameters.add_parameter(
+                            components::vector::make_scalar(resource,
+                                                            complex_logical_type{logical_type::BIGINT},
+                                                            int64_t{0}),
+                            components::vector::parameter_kind::literal));
+                        pretty();
+                    } else if (call.args().size() != 3) {
+                        refuse("function " + name.to_string() + " takes one or three arguments");
+                        return;
+                    }
+                    if (!indexes_bound) {
+                        bind_definitions(seen->index_definitions, index_lists, true);
+                        indexes_bound = true;
+                    }
+                    for (const auto id : index_lists) {
+                        call.args().emplace_back(id);
+                    }
+                }
+            };
+            components::logical_plan::for_each_plan_call(root, visit);
+            return refused;
+        }
+
+        // The pg_type row of a value's type, INVALID_OID for none. A user type is known by its name alone: the one the
+        // search path finds first.
+        components::catalog::oid_t pg_type_oid_of(const components::types::complex_logical_type& type,
+                                                  const components::logical_plan::catalog_resolves_t& resolves) {
+            using components::types::logical_type;
+            namespace catalog = components::catalog;
+            const auto* element = &type;
+            while (element->type() == logical_type::LIST || element->type() == logical_type::ARRAY) {
+                element = &element->child_type();
+            }
+            const bool named = (element->type() == logical_type::STRUCT || element->type() == logical_type::ENUM) &&
+                               !element->type_name().empty();
+            if (!named) {
+                return catalog::pg_attribute_type_of(type, catalog::INVALID_OID).atttypid;
+            }
+            const auto* seen = resolves.type_names_entry();
+            if (seen == nullptr) {
+                return catalog::INVALID_OID;
+            }
+            const auto rank_of = [place_schema = seen->namespace_oid](catalog::oid_t schema) {
+                return schema == catalog::well_known_oid::pg_catalog_namespace ? 0 : schema == place_schema ? 1 : 2;
+            };
+            const components::logical_plan::resolved_type_name_t* found = nullptr;
+            for (const auto& candidate : seen->type_names) {
+                if (candidate.typname == element->type_name() &&
+                    (found == nullptr || rank_of(candidate.namespace_oid) < rank_of(found->namespace_oid))) {
+                    found = &candidate;
+                }
+            }
+            if (found == nullptr || element == &type) {
+                return found == nullptr ? catalog::INVALID_OID : found->oid;
+            }
+            if (element != &type.child_type()) {
+                return catalog::INVALID_OID;
+            }
+            for (const auto& candidate : seen->type_names) {
+                if (candidate.element == found->oid && !candidate.typname.empty() && candidate.typname.front() == '_') {
+                    return candidate.oid;
+                }
+            }
+            return catalog::INVALID_OID;
+        }
+
+        // Each pg_typeof call's slot takes the type validation found for its argument.
+        core::error_t write_type_of_values(std::pmr::memory_resource* resource,
+                                           const services::dispatcher::validation::reg_name_arguments_t& reg_names,
+                                           const components::logical_plan::catalog_resolves_t& resolves,
+                                           components::logical_plan::parameter_node_t& parameters) {
+            const components::types::complex_logical_type regtype{components::types::logical_type::REGTYPE};
+            for (const auto& found : reg_names.type_of_values) {
+                const auto type_oid = pg_type_oid_of(found.type, resolves);
+                if (type_oid == components::catalog::INVALID_OID) {
+                    return core::error_t{core::error_code_t::unimplemented_yet,
+                                         std::pmr::string{"pg_typeof: type " +
+                                                              components::catalog::describe_type(found.type) +
+                                                              " has no pg_type row",
+                                                          resource}};
+                }
+                parameters.set_parameter(
+                    found.slot,
+                    components::vector::make_scalar(resource, regtype, static_cast<uint32_t>(type_oid)));
+            }
+            return core::error_t::no_error();
+        }
+
+        // One name a reg* type reads or prints: an object's oid, its name, its schema's name, the search path rank of
+        // its schema, the element type of an array type.
+        struct reg_name_row_t {
+            components::catalog::oid_t oid{components::catalog::INVALID_OID};
+            std::string_view name;
+            std::string_view schema;
+            int32_t rank{0};
+            components::catalog::oid_t element{components::catalog::INVALID_OID};
+        };
+
+        void bind_reg_name_group(std::pmr::memory_resource* resource,
+                                 const std::pmr::vector<reg_name_row_t>& rows,
+                                 components::logical_plan::parameter_node_t& parameters,
+                                 core::parameter_id_t* ids) {
+            using components::types::complex_logical_type;
+            using components::types::logical_type;
+            const uint64_t count = rows.size();
+            const uint64_t capacity = std::max<uint64_t>(count, 1);
+            const complex_logical_type oid_type{logical_type::OID};
+            const complex_logical_type text_type{logical_type::TEXT};
+            const complex_logical_type rank_type{logical_type::INTEGER};
+            components::vector::vector_t oids(resource, oid_type, capacity);
+            components::vector::vector_t names(resource, text_type, capacity);
+            components::vector::vector_t schemas(resource, text_type, capacity);
+            components::vector::vector_t ranks(resource, rank_type, capacity);
+            components::vector::vector_t elements(resource, oid_type, capacity);
+            for (uint64_t at = 0; at < count; ++at) {
+                oids.set_value(at, rows[at].oid);
+                names.set_value(at, rows[at].name);
+                schemas.set_value(at, rows[at].schema);
+                ranks.set_value(at, rows[at].rank);
+                elements.set_value(at, rows[at].element);
+            }
+            const components::vector::vector_t* columns[]{&oids, &names, &schemas, &ranks, &elements};
+            for (std::size_t position = 0;
+                 position < services::dispatcher::validation::reg_name_arguments_t::list_count;
+                 ++position) {
+                auto list = components::vector::make_list(resource, columns[position]->type(), {});
+                auto* buffer = static_cast<components::vector::list_vector_buffer_t*>(list.auxiliary().get());
+                buffer->reserve(count);
+                buffer->append(*columns[position], count);
+                list.data<components::types::list_entry_t>()[0] = components::types::list_entry_t{0, count};
+                ids[position] = parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
+            }
+        }
+
+        // A reg* type reads and prints the relations, types and schemas the place sees, the type_names resolve's: they
+        // are bound once, five lists per reg* type (reg_name_row_t's fields). A call of a reg* function takes its
+        // type's lists as more arguments; validation gives them to the calls it lowers a cast between text and a reg*
+        // type into.
+        core::error_t bind_reg_name_lists(std::pmr::memory_resource* resource,
+                                          components::logical_plan::node_t* root,
+                                          const components::logical_plan::catalog_resolves_t& resolves,
+                                          components::logical_plan::parameter_node_t& parameters,
+                                          services::dispatcher::validation::reg_name_arguments_t* bound) {
+            using components::types::logical_type;
+            namespace catalog = components::catalog;
+            const auto* seen = resolves.type_names_entry();
+            if (seen == nullptr || !seen->object_names) {
+                return core::error_t::no_error();
+            }
+            std::pmr::unordered_map<catalog::oid_t, std::string_view> schema_names{resource};
+            for (const auto& schema : seen->namespace_names) {
+                schema_names.emplace(schema.oid, schema.name);
+            }
+            const auto rank_of = [place_schema = seen->namespace_oid](catalog::oid_t schema) -> int32_t {
+                if (schema == catalog::well_known_oid::pg_catalog_namespace) {
+                    return 0;
+                }
+                return schema == place_schema ? 1 : 2;
+            };
+            std::pmr::vector<reg_name_row_t> rows{resource};
+            rows.reserve(seen->class_names.size());
+            for (const auto& relation : seen->class_names) {
+                rows.push_back(reg_name_row_t{relation.oid,
+                                              relation.name,
+                                              schema_names[relation.namespace_oid],
+                                              rank_of(relation.namespace_oid),
+                                              catalog::INVALID_OID});
+            }
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGCLASS));
+            rows.clear();
+            for (const auto& type : seen->type_names) {
+                rows.push_back(reg_name_row_t{type.oid,
+                                              type.typname,
+                                              schema_names[type.namespace_oid],
+                                              rank_of(type.namespace_oid),
+                                              type.element});
+            }
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGTYPE));
+            rows.clear();
+            for (const auto& schema : seen->namespace_names) {
+                rows.push_back(reg_name_row_t{schema.oid, schema.name, std::string_view{}, 0, catalog::INVALID_OID});
+            }
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGNAMESPACE));
+            rows.clear();
+            for (const auto& role : seen->role_names) {
+                rows.push_back(reg_name_row_t{role.oid, role.name, std::string_view{}, 0, catalog::INVALID_OID});
+            }
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGROLE));
+            rows.clear();
+            for (const auto& function : seen->proc_names) {
+                rows.push_back(reg_name_row_t{function.oid,
+                                              function.name,
+                                              schema_names[function.namespace_oid],
+                                              rank_of(function.namespace_oid),
+                                              catalog::INVALID_OID});
+            }
+            bind_reg_name_group(resource, rows, parameters, bound->group(logical_type::REGPROC));
+            {
+                // regprocedure: each function's argument count, in the order of its rows, and their types in a row.
+                uint64_t argument_total = 0;
+                for (const auto& function : seen->proc_names) {
+                    argument_total += function.arguments.size();
+                }
+                const uint64_t function_count = seen->proc_names.size();
+                components::vector::vector_t counts(resource,
+                                                    components::types::complex_logical_type{logical_type::INTEGER},
+                                                    std::max<uint64_t>(function_count, 1));
+                components::vector::vector_t arguments(resource,
+                                                       components::types::complex_logical_type{logical_type::OID},
+                                                       std::max<uint64_t>(argument_total, 1));
+                uint64_t at = 0;
+                for (uint64_t function = 0; function < function_count; ++function) {
+                    const auto& types = seen->proc_names[function].arguments;
+                    counts.set_value(function, static_cast<int32_t>(types.size()));
+                    for (const auto type : types) {
+                        arguments.set_value(at++, type);
+                    }
+                }
+                const components::vector::vector_t* columns[]{&counts, &arguments};
+                const uint64_t sizes[]{function_count, argument_total};
+                for (std::size_t position = 0;
+                     position < services::dispatcher::validation::reg_name_arguments_t::argument_list_count;
+                     ++position) {
+                    auto list = components::vector::make_list(resource, columns[position]->type(), {});
+                    auto* buffer = static_cast<components::vector::list_vector_buffer_t*>(list.auxiliary().get());
+                    buffer->reserve(sizes[position]);
+                    buffer->append(*columns[position], sizes[position]);
+                    list.data<components::types::list_entry_t>()[0] =
+                        components::types::list_entry_t{0, sizes[position]};
+                    bound->proc_arguments[position] =
+                        parameters.add_parameter(std::move(list), components::vector::parameter_kind::literal);
+                }
+            }
+            bound->bound = true;
+
+            core::error_t refused = core::error_t::no_error();
+            auto visit = [&](auto& call, const auto&, bool) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(call)>,
+                                             components::expressions::function_expression_t>) {
+                    const auto reg = reg_type_of_call(call.full_name());
+                    const bool type_of = is_pg_typeof_call(call.full_name());
+                    if (reg == logical_type::INVALID && !type_of) {
+                        return;
+                    }
+                    if (call.args().size() != 1) {
+                        if (!refused.contains_error()) {
+                            refused = core::error_t{
+                                core::error_code_t::unrecognized_function,
+                                std::pmr::string{"function " + call.full_name().to_string() + " takes one argument",
+                                                 resource}};
+                        }
+                        return;
+                    }
+                    if (type_of) {
+                        // The slot of the argument's type oid, written once validation found the type.
+                        auto type_oid = components::vector::make_scalar(
+                            resource,
+                            components::types::complex_logical_type{logical_type::REGTYPE},
+                            uint32_t{0});
+                        call.args().emplace_back(
+                            parameters.add_parameter(std::move(type_oid), components::vector::parameter_kind::literal));
+                        return;
+                    }
+                    core::parameter_id_t ids[services::dispatcher::validation::reg_name_arguments_t::max_lists]{};
+                    const auto count = bound->lists_of(reg, ids);
+                    for (std::size_t at = 0; at < count; ++at) {
+                        call.args().emplace_back(ids[at]);
                     }
                 }
             };
@@ -3331,6 +4045,19 @@ namespace services::collection::executor {
             auto* r = plan.sub_queries.back().get();
             return r ? r->type() : node_type::unused;
         }();
+        // Catalog rows built by the engine or its host: DDL's transaction and oid round, not a table's DML.
+        const bool catalog_write =
+            original_type == node_type::insert_t &&
+            static_cast<const components::logical_plan::node_insert_t*>(plan.sub_queries.back().get())
+                ->is_catalog_write();
+        for (const auto& sub_query : plan.sub_queries) {
+            if (sub_query != nullptr && has_nested_catalog_write(*sub_query)) {
+                co_return execute_result_t{make_cursor(
+                    resource(),
+                    core::error_t{core::error_code_t::internal_error,
+                                  std::pmr::string{"a catalog write is a statement of its own", resource()}})};
+            }
+        }
 
         // EXPLAIN without ANALYZE does not run what it explains.
         if (const char* command = write_command_of(original_type);
@@ -3396,10 +4123,10 @@ namespace services::collection::executor {
             original_type == node_type::create_database_t || original_type == node_type::create_schema_t ||
             original_type == node_type::alter_table_t || original_type == node_type::register_udf_t ||
             original_type == node_type::unregister_udf_t || original_type == node_type::register_cast_t ||
-            original_type == node_type::unregister_cast_t;
+            original_type == node_type::unregister_cast_t || catalog_write;
         const bool is_plan_only_explain = plan.explain == components::logical_plan::explain_type::plan;
         const bool needs_dml_txn =
-            !is_plan_only_explain &&
+            !is_plan_only_explain && !catalog_write &&
             (original_type == node_type::insert_t || original_type == node_type::insert_on_conflict_t ||
              original_type == node_type::update_t || original_type == node_type::delete_t);
         const bool alters_system =
@@ -3548,10 +4275,54 @@ namespace services::collection::executor {
             refused.contains_error()) {
             co_return execute_result_t{make_cursor(resource(), std::move(refused))};
         }
+        if (const auto needs = usage_needs_of(plan.sub_queries.back().get()); needs.storages) {
+            auto [_su, storages_future] =
+                actor_zeta::otterbrix::send(disk_address_, &services::disk::manager_disk_t::storage_usage, session);
+            auto storages = co_await std::move(storages_future);
+            std::pmr::vector<services::index::index_usage_t> indexes{resource()};
+            if (needs.indexes) {
+                auto [_iu, indexes_future] = actor_zeta::otterbrix::send(index_address_,
+                                                                         &services::index::manager_index_t::index_usage,
+                                                                         session);
+                auto measured = co_await std::move(indexes_future);
+                if (measured.has_error()) {
+                    co_return execute_result_t{make_cursor(resource(), core::error_on(resource(), measured.error()))};
+                }
+                indexes = std::move(measured.value());
+            }
+            if (auto refused =
+                    bind_usage_calls(resource(), plan.sub_queries.back().get(), storages, indexes, *plan.parameters);
+                refused.contains_error()) {
+                co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+            }
+        }
+        if (auto refused = bind_transaction_calls(resource(),
+                                                  plan.sub_queries.back().get(),
+                                                  resolve_txn.transaction_id,
+                                                  *plan.parameters);
+            refused.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+        }
         if (auto refused = bind_type_name_calls(resource(),
                                                 plan.sub_queries.back().get(),
                                                 plan.catalog_resolves,
                                                 *plan.parameters);
+            refused.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+        }
+        if (auto refused = bind_definition_calls(resource(),
+                                                 plan.sub_queries.back().get(),
+                                                 plan.catalog_resolves,
+                                                 *plan.parameters);
+            refused.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(refused))};
+        }
+        services::dispatcher::validation::reg_name_arguments_t reg_names{resource()};
+        if (auto refused = bind_reg_name_lists(resource(),
+                                               plan.sub_queries.back().get(),
+                                               plan.catalog_resolves,
+                                               *plan.parameters,
+                                               &reg_names);
             refused.contains_error()) {
             co_return execute_result_t{make_cursor(resource(), std::move(refused))};
         }
@@ -3864,11 +4635,18 @@ namespace services::collection::executor {
                                 *registries.casts,
                                 *registries.functions,
                                 context_storage.execution_context};
+                            validation_context.reg_names = &reg_names;
                             auto schema_res = services::dispatcher::validate_schema(validation_context,
                                                                                     plan.sub_queries.back().get(),
                                                                                     plan.parameters->parameters());
                             if (schema_res.has_error()) {
                                 error = make_cursor(resource(), schema_res.error());
+                            } else if (auto unwritten = write_type_of_values(resource(),
+                                                                             reg_names,
+                                                                             plan.catalog_resolves,
+                                                                             *plan.parameters);
+                                       unwritten.contains_error()) {
+                                error = make_cursor(resource(), std::move(unwritten));
                             }
                         }
                     }
@@ -3907,6 +4685,7 @@ namespace services::collection::executor {
                         context_storage.execution_context};
                     validation_context.parameter_types = &parameter_types;
                     validation_context.returning = &returning;
+                    validation_context.reg_names = &reg_names;
                     auto schema_res = services::dispatcher::validate_schema(validation_context,
                                                                             plan.sub_queries.back().get(),
                                                                             plan.parameters->parameters());
@@ -3914,6 +4693,18 @@ namespace services::collection::executor {
                         error = make_cursor(resource(), schema_res.error());
                     } else if (auto untyped = parameter_types.check_all_typed(); untyped.contains_error()) {
                         error = make_cursor(resource(), std::move(untyped));
+                    } else if (auto converted =
+                                   sub_query ? core::error_t::no_error()
+                                             : services::dispatcher::reg_output_as_text(validation_context,
+                                                                                        plan.sub_queries.back(),
+                                                                                        schema_res.value(),
+                                                                                        plan.parameters->parameters());
+                               converted.contains_error()) {
+                        error = make_cursor(resource(), std::move(converted));
+                    } else if (auto unwritten =
+                                   write_type_of_values(resource(), reg_names, plan.catalog_resolves, *plan.parameters);
+                               unwritten.contains_error()) {
+                        error = make_cursor(resource(), std::move(unwritten));
                     } else {
                         parameter_types.type_slots(*plan.parameters);
                     }
@@ -4224,7 +5015,7 @@ namespace services::collection::executor {
                     static_cast<const components::logical_plan::node_drop_t*>(plan.sub_queries.back().get());
                 return dn && dn->kind() == components::logical_plan::drop_target_kind::index;
             }();
-            if (is_ddl_oid_rewrite(original_type) && (is_drop_index || has_disk)) {
+            if ((is_ddl_oid_rewrite(original_type) || catalog_write) && (is_drop_index || has_disk)) {
                 auto* eff = plan.sub_queries.back().get();
 
                 if (original_type == node_type::create_constraint_t) {

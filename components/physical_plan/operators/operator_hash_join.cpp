@@ -238,9 +238,8 @@ namespace components::operators {
                                                                     uint64_t n) {
         OTB_ZONE_N("op::hash_join::probe_batch_residual_dense");
         if (!residual_graph_ || !semi_anti_ || !semi_anti_->residual_ready()) {
-            return core::error_t(
-                core::error_code_t::internal_error,
-                std::pmr::string{"hash join: residual dense scratch is not initialized", resource_});
+            return core::error_t(core::error_code_t::internal_error,
+                                 std::pmr::string{"hash join: residual dense scratch is not initialized", resource_});
         }
         const auto& build_chunks = right_->output()->chunks();
         auto& scratch = *semi_anti_;
@@ -305,9 +304,8 @@ namespace components::operators {
         return core::error_t::no_error();
     }
 
-    core::error_t operator_hash_join_t::probe_batch_(pipeline::context_t* ctx,
-                                                     vector::data_chunk_t&& probe,
-                                                     chunks_vector_t& out) {
+    core::error_t
+    operator_hash_join_t::probe_batch_(pipeline::context_t* ctx, vector::data_chunk_t&& probe, chunks_vector_t& out) {
         OTB_ZONE_N("op::hash_join::probe_batch");
         const bool left_outer = (join_type_ == type::left || join_type_ == type::full);
         const bool mark_matched = (join_type_ == type::right || join_type_ == type::full);

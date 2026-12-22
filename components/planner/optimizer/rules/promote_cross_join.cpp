@@ -816,7 +816,7 @@ namespace components::planner::optimizer {
             }
 
             if (top_join) {
-            // Permute existing wrapper/top-join schemas in place to preserve aliases and types.
+                // Permute existing wrapper/top-join schemas in place to preserve aliases and types.
                 const auto permute_types = [&](const std::pmr::vector<complex_logical_type>& old_types) {
                     std::pmr::vector<complex_logical_type> new_types{resource};
                     new_types.resize(old_types.size());

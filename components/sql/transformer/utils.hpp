@@ -466,11 +466,19 @@ namespace components::sql::transform {
 
     core::result_wrapper_t<std::vector<table::column_definition_t>>
     get_column_definitions(std::pmr::memory_resource* resource, PGList& table_elts);
+    // Both append to `check_expressions` one entry per constraint returned: a CHECK's parsed expression, nullptr for
+    // any other kind.
     core::result_wrapper_t<std::vector<table::table_constraint_t>>
-    extract_table_constraints(std::pmr::memory_resource* resource, PGList& table_elts, const char* raw_sql);
+    extract_table_constraints(std::pmr::memory_resource* resource,
+                              PGList& table_elts,
+                              const char* raw_sql,
+                              std::vector<Node*>* check_expressions);
 
     core::result_wrapper_t<std::vector<table::table_constraint_t>>
-    extract_column_constraints(std::pmr::memory_resource* resource, PGList& table_elts, const char* raw_sql);
+    extract_column_constraints(std::pmr::memory_resource* resource,
+                               PGList& table_elts,
+                               const char* raw_sql,
+                               std::vector<Node*>* check_expressions);
 
     // catalog_resolves lives OUTSIDE the plan trees; entries dedupe across sub-queries naming the same table.
     enum class constraint_resolve_kind

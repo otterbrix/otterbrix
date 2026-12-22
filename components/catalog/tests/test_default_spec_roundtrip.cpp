@@ -11,7 +11,7 @@
 #include <span>
 #include <string>
 
-// pg_attribute.attdefspec replaces a flat-text form ("type_name:value") that silently lost data as "" (read
+// The default spec (pg_attrdef.adbin's value part) replaces a flat-text form ("type_name:value") that silently lost data as "" (read
 // back as "no default"): composites were not persisted at all, most non-trivial scalars fell into the same
 // "" case, DEFAULT NULL was indistinguishable from no default, and floats were rounded to six digits.
 

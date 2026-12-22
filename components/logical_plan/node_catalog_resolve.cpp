@@ -140,6 +140,26 @@ namespace components::logical_plan {
         return nullptr;
     }
 
+    void catalog_resolves_t::ensure_type_names(std::pmr::memory_resource* resource, bool object_names) {
+        auto& node = ensure(resource, resolve_kind::type_names);
+        if (node.empty()) {
+            node.add(resolve_entry_t{});
+        }
+        if (object_names) {
+            node.entries().front().object_names = true;
+        }
+    }
+
+    void catalog_resolves_t::ensure_role_names(std::pmr::memory_resource* resource) {
+        ensure_type_names(resource, false);
+        type_names->entries().front().role_names_wanted = true;
+    }
+
+    void catalog_resolves_t::ensure_definitions(std::pmr::memory_resource* resource) {
+        ensure_type_names(resource, true);
+        type_names->entries().front().definitions_wanted = true;
+    }
+
     const resolve_entry_t* catalog_resolves_t::type_names_entry() const noexcept {
         if (!type_names || type_names->entries().empty()) {
             return nullptr;
@@ -233,25 +253,33 @@ namespace components::logical_plan {
 
     components::catalog::oid_t catalog_resolves_t::constraint_oid(components::catalog::oid_t table_oid,
                                                                   std::string_view name) const noexcept {
-        if (!constraints || !tables || table_oid == components::catalog::INVALID_OID) {
+        const auto* entry = constraint_names_for(table_oid);
+        if (entry == nullptr) {
             return components::catalog::INVALID_OID;
+        }
+        for (const auto& [conname, oid] : entry->constraint_oids) {
+            if (conname == name) {
+                return oid;
+            }
+        }
+        return components::catalog::INVALID_OID;
+    }
+
+    const resolve_entry_t*
+    catalog_resolves_t::constraint_names_for(components::catalog::oid_t table_oid) const noexcept {
+        if (!constraints || !tables || table_oid == components::catalog::INVALID_OID) {
+            return nullptr;
         }
         for (const auto& entry : constraints->entries()) {
             if (entry.direction != resolve_direction::outgoing || entry.target >= tables->entries().size()) {
                 continue;
             }
             const auto& target_md = tables->entries()[entry.target].table_md;
-            if (!target_md.has_value() || target_md->table_oid != table_oid) {
-                continue;
+            if (target_md.has_value() && target_md->table_oid == table_oid) {
+                return &entry;
             }
-            for (const auto& [conname, oid] : entry.constraint_oids) {
-                if (conname == name) {
-                    return oid;
-                }
-            }
-            return components::catalog::INVALID_OID;
         }
-        return components::catalog::INVALID_OID;
+        return nullptr;
     }
 
 } // namespace components::logical_plan

@@ -32,7 +32,8 @@ namespace components::sql::transform {
         }
     } // namespace
 
-    core::result_wrapper_t<logical_plan::node_ptr> transformer::transform_create_table(CreateStmt& node) {
+    core::result_wrapper_t<logical_plan::node_ptr>
+    transformer::transform_create_table(CreateStmt& node, logical_plan::execution_plan_t* plan) {
         if (node.inhRelations && !node.inhRelations->lst.empty()) {
             return core::error_t(
                 core::error_code_t::unimplemented_yet,
@@ -54,9 +55,12 @@ namespace components::sql::transform {
 
         // Column-level (`code bigint UNIQUE`) and table-level (`UNIQUE (code)`) constraints
         // land in one list, column-level first in declaration order; downstream treats them identically.
-        VALUE_OR_RETURN(auto constraints, extract_column_constraints(resource_, *coldefs, raw_sql_));
+        std::vector<Node*> check_expressions;
+        VALUE_OR_RETURN(auto constraints,
+                        extract_column_constraints(resource_, *coldefs, raw_sql_, &check_expressions));
         {
-            VALUE_OR_RETURN(auto table_level, extract_table_constraints(resource_, *coldefs, raw_sql_));
+            VALUE_OR_RETURN(auto table_level,
+                            extract_table_constraints(resource_, *coldefs, raw_sql_, &check_expressions));
             constraints.insert(constraints.end(),
                                std::make_move_iterator(table_level.begin()),
                                std::make_move_iterator(table_level.end()));
@@ -94,7 +98,8 @@ namespace components::sql::transform {
         // hung off the create node as a child since the table has no catalog identity yet.
         auto* cn = static_cast<logical_plan::node_create_collection_t*>(created.get());
         {
-            for (const auto& tc : cn->constraints()) {
+            for (std::size_t index = 0; index < cn->constraints().size(); ++index) {
+                const auto& tc = cn->constraints()[index];
                 const auto kind = constraint_kind_of(tc.type);
                 // A CHECK whose expression did not survive deparsing would enforce nothing.
                 if (kind == logical_plan::constraint_kind::check && tc.check_expression.empty()) {
@@ -123,6 +128,17 @@ namespace components::sql::transform {
                 cstr->set_local_col_names(tc.columns);
                 if (kind == logical_plan::constraint_kind::check) {
                     cstr->set_check_expression_sql(tc.check_expression);
+                    // Lowered as ALTER TABLE ADD CONSTRAINT lowers it; the stored text stays what runs.
+                    const std::size_t sub_queries_before = plan->sub_queries.size();
+                    VALUE_OR_RETURN(auto expr,
+                                    transform_predicate(check_expressions[index], name_collection_t{}, plan));
+                    if (plan->sub_queries.size() != sub_queries_before) {
+                        return core::error_t(core::error_code_t::unimplemented_yet,
+                                             std::pmr::string{"CHECK constraint contains a sub-query; a CHECK may "
+                                                              "only read the row it judges",
+                                                              resource_});
+                    }
+                    cstr->set_check_expression(std::move(expr));
                 }
                 if (kind == logical_plan::constraint_kind::foreign_key) {
                     cstr->set_ref_col_names(tc.ref_columns);

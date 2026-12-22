@@ -265,6 +265,8 @@ namespace services::disk {
 
         unique_future<void> drop_storage_many_inner(std::pmr::vector<components::catalog::oid_t> oids);
 
+        unique_future<std::pmr::vector<storage_usage_t>> storage_usage_inner();
+
         unique_future<core::result_wrapper_t<components::pg_catalog_append_range_t>>
         append_pg_catalog_row_inner(execution_context_t ctx,
                                     components::catalog::oid_t table_oid,
@@ -364,6 +366,7 @@ namespace services::disk {
                                                             &agent_disk_t::storage_dropped_committed_inner,
                                                             &agent_disk_t::storage_drop_aborted_inner,
                                                             &agent_disk_t::drop_storage_many_inner,
+                                                            &agent_disk_t::storage_usage_inner,
                                                             &agent_disk_t::append_pg_catalog_row_inner,
                                                             &agent_disk_t::delete_pg_catalog_rows_inner,
                                                             &agent_disk_t::update_pg_attribute_commit_id_field_inner,

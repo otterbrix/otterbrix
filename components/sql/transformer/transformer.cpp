@@ -115,12 +115,18 @@ namespace components::sql::transform {
             case T_DropdbStmt:
                 log_node = transform_drop_database(pg_cast<DropdbStmt>(node));
                 break;
+            case T_CreateRoleStmt:
+                log_node = transform_create_role(pg_cast<CreateRoleStmt>(node));
+                break;
+            case T_DropRoleStmt:
+                log_node = transform_drop_role(pg_cast<DropRoleStmt>(node));
+                break;
             case T_CreateSchemaStmt:
                 log_node = transform_create_schema(pg_cast<CreateSchemaStmt>(node));
                 break;
             case T_CreateStmt:
                 // Wrap is inside transform_create_table (mirrors DML pattern).
-                log_node = transform_create_table(pg_cast<CreateStmt>(node));
+                log_node = transform_create_table(pg_cast<CreateStmt>(node), plan);
                 break;
             case T_DropStmt:
                 log_node = transform_drop(pg_cast<DropStmt>(node));

@@ -262,6 +262,47 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().num_args == 2);
                 REQUIRE(fn->fn_arity().varargs == false);
                 REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regclassin" || name == "regclassout" || name == "regtypein" || name == "regtypeout" ||
+                       name == "regnamespacein" || name == "regnamespaceout" || name == "to_regclass" ||
+                       name == "to_regtype" || name == "to_regnamespace" || name == "regrolein" ||
+                       name == "regroleout" || name == "to_regrole" || name == "regprocin" || name == "regprocout" ||
+                       name == "to_regproc") {
+                // The value, then the five name lists the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 6);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "regprocedurein" || name == "regprocedureout" || name == "to_regprocedure") {
+                // The value, the function lists, their argument counts and types, then the type lists.
+                REQUIRE(fn->fn_arity().num_args == 13);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_typeof") {
+                // The value, then the type oid the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 2);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_get_constraintdef" || name == "pg_get_viewdef") {
+                // The oid and pretty, then the oids and texts the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 4);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_get_indexdef") {
+                // The oid, column and pretty, then the oids, texts, column counts and column names the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 7);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_current_xact_id" || name == "txid_current") {
+                // The transaction id the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 1);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
+            } else if (name == "pg_relation_size" || name == "pg_table_size" || name == "pg_indexes_size" ||
+                       name == "pg_total_relation_size" || name == "pg_stat_get_live_tuples" ||
+                       name == "pg_stat_get_dead_tuples") {
+                // The relation, then the oids and values the executor binds.
+                REQUIRE(fn->fn_arity().num_args == 3);
+                REQUIRE(fn->fn_arity().varargs == false);
+                REQUIRE(fn->num_kernels() == 1);
             } else if (name == "pg_client_encoding") {
                 REQUIRE(fn->fn_arity().num_args == 0);
                 REQUIRE(fn->fn_arity().varargs == false);

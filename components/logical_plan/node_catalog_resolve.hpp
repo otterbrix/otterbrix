@@ -33,7 +33,7 @@ namespace components::logical_plan {
         components::catalog::oid_t atttypid{components::catalog::INVALID_OID};
         bool attnotnull{false};
         bool atthasdefault{false};
-        std::string attdefspec;
+        std::string adbin; // the column's pg_attrdef.adbin when atthasdefault
         std::string atttypspec;
     };
 
@@ -75,6 +75,32 @@ namespace components::logical_plan {
         components::catalog::oid_t oid{components::catalog::INVALID_OID};
         std::string name;
         components::catalog::oid_t element{components::catalog::INVALID_OID};
+        // pg_type.typname and typnamespace, as the catalog keeps them: what regtype input matches.
+        std::string typname;
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+    };
+
+    // A relation or a schema the session's place sees, as the catalog keeps its name; a schema has no namespace.
+    struct resolved_object_name_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+        std::string name;
+    };
+
+    // A constraint, index or view of a relation the session's place sees, as pg_get_constraintdef / pg_get_indexdef /
+    // pg_get_viewdef print it; an index's key column names too, which pg_get_indexdef prints one at a time.
+    struct resolved_definition_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        std::string text;
+        std::vector<std::string> columns;
+    };
+
+    // A pg_proc row the session's place sees: its name and its argument types (proargtypes).
+    struct resolved_proc_name_t {
+        components::catalog::oid_t oid{components::catalog::INVALID_OID};
+        components::catalog::oid_t namespace_oid{components::catalog::INVALID_OID};
+        std::string name;
+        std::vector<components::catalog::oid_t> arguments;
     };
 
     // namespace_ is spelled that way because namespace is a C++ keyword.
@@ -85,7 +111,8 @@ namespace components::logical_plan {
         database,
         type,
         constraint,
-        // Every type the place sees (type_names): a statement that calls format_type.
+        // Every type the place sees (type_names): a statement that calls format_type or uses a reg* type; for a reg*
+        // type also every relation and schema it sees.
         type_names
     };
 
@@ -152,6 +179,26 @@ namespace components::logical_plan {
         std::vector<std::pair<std::string, components::catalog::oid_t>> constraint_oids;
         // A type_names entry: the types the place sees, by oid.
         std::vector<resolved_type_name_t> type_names;
+        // A type_names entry asked for by a reg* type: the relations and schemas the place sees too.
+        bool object_names{false};
+        std::vector<resolved_object_name_t> class_names;
+        std::vector<resolved_object_name_t> namespace_names;
+        // Every role, which no place scopes: asked for by DROP ROLE, and read with object_names for regrole.
+        bool role_names_wanted{false};
+        std::vector<resolved_object_name_t> role_names;
+        // With object_names, for regproc and regprocedure: every pg_proc row, one per argument list.
+        std::vector<resolved_proc_name_t> proc_names;
+        // With object_names, for pg_get_constraintdef, pg_get_indexdef and pg_get_viewdef: every constraint, index and
+        // view (materialized too) of a relation the place sees.
+        bool definitions_wanted{false};
+        std::vector<resolved_definition_t> constraint_definitions;
+        std::vector<resolved_definition_t> index_definitions;
+        std::vector<resolved_definition_t> view_definitions;
+        // What the stamped names were read for: a later pass (a view's body) that wants more reads them all again.
+        bool names_read{false};
+        bool object_names_read{false};
+        bool role_names_read{false};
+        bool definitions_read{false};
 
         bool operator==(const resolve_entry_t& other) const noexcept;
     };
@@ -213,6 +260,12 @@ namespace components::logical_plan {
         [[nodiscard]] const resolve_entry_t* namespace_entry(const qualified_name_t& written) const noexcept;
         [[nodiscard]] const resolve_entry_t* table_entry(const qualified_name_t& written) const noexcept;
         [[nodiscard]] const resolve_entry_t* type_entry(const qualified_name_t& written) const noexcept;
+        // Asks for the one type_names entry, with the relations and schemas the place sees when `object_names`.
+        void ensure_type_names(std::pmr::memory_resource* resource, bool object_names);
+        // Asks for the one type_names entry with every role.
+        void ensure_role_names(std::pmr::memory_resource* resource);
+        // Asks for the one type_names entry with the constraint and index definitions the place sees.
+        void ensure_definitions(std::pmr::memory_resource* resource);
         // The one type_names entry, or nullptr when the statement asked for none.
         [[nodiscard]] const resolve_entry_t* type_names_entry() const noexcept;
 
@@ -230,5 +283,7 @@ namespace components::logical_plan {
         // table has none of that name: DROP CONSTRAINT's lookup.
         [[nodiscard]] components::catalog::oid_t constraint_oid(components::catalog::oid_t table_oid,
                                                                 std::string_view name) const noexcept;
+        // The outgoing entry, full or names_only, holding every constraint name of `table_oid`, or nullptr.
+        [[nodiscard]] const resolve_entry_t* constraint_names_for(components::catalog::oid_t table_oid) const noexcept;
     };
 } // namespace components::logical_plan

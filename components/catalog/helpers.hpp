@@ -61,12 +61,31 @@ namespace components::catalog {
         constexpr std::uint64_t atthasdefault = 6;
         constexpr std::uint64_t attisdropped = 7;
         constexpr std::uint64_t atttypspec = 8;
-        constexpr std::uint64_t attdefspec = 9;
-        constexpr std::uint64_t added_at_commit_id = 10;
-        constexpr std::uint64_t dropped_at_commit_id = 11;
-        constexpr std::uint64_t atttypmod = 12;
-        constexpr std::uint64_t attndims = 13;
+        constexpr std::uint64_t added_at_commit_id = 9;
+        constexpr std::uint64_t dropped_at_commit_id = 10;
+        constexpr std::uint64_t atttypmod = 11;
+        constexpr std::uint64_t attndims = 12;
     } // namespace pg_attribute_col
+    namespace pg_attrdef_col {
+        constexpr std::uint64_t oid = 0;
+        constexpr std::uint64_t adrelid = 1;
+        constexpr std::uint64_t adnum = 2;
+        constexpr std::uint64_t adbin = 3;
+    } // namespace pg_attrdef_col
+    namespace pg_authid_col {
+        constexpr std::uint64_t oid = 0;
+        constexpr std::uint64_t rolname = 1;
+        constexpr std::uint64_t rolsuper = 2;
+        constexpr std::uint64_t rolinherit = 3;
+        constexpr std::uint64_t rolcreaterole = 4;
+        constexpr std::uint64_t rolcreatedb = 5;
+        constexpr std::uint64_t rolcanlogin = 6;
+        constexpr std::uint64_t rolreplication = 7;
+        constexpr std::uint64_t rolbypassrls = 8;
+        constexpr std::uint64_t rolconnlimit = 9;
+        constexpr std::uint64_t rolpassword = 10;
+        constexpr std::uint64_t rolvaliduntil = 11;
+    } // namespace pg_authid_col
 
     // atttypid/atttypmod/attndims of a pg_attribute row read with every column: what a rewrite of the row carries.
     pg_attribute_type_t pg_attribute_type_in(const vector::data_chunk_t& chunk, std::uint64_t row);
@@ -161,6 +180,8 @@ namespace components::catalog {
         constexpr std::uint64_t prouid = 4;
         constexpr std::uint64_t proargmatchers = 5;
         constexpr std::uint64_t prorettype = 6;
+        constexpr std::uint64_t proargtypes = 7;
+        constexpr std::uint64_t provariadic = 8;
     } // namespace pg_proc_col
     namespace pg_enum_col {
         constexpr std::uint64_t oid = 0;

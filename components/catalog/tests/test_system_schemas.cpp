@@ -7,11 +7,11 @@
 
 using namespace components::catalog;
 
-// 1. The catalog has exactly 17 system tables (10 original + pg_sequence + pg_rewrite + pg_settings + pg_cast +
-// pg_rewrite_ref + pg_enum + pg_range).
+// 1. The catalog has exactly 19 system tables (10 original + pg_sequence + pg_rewrite + pg_settings + pg_cast +
+// pg_rewrite_ref + pg_enum + pg_range + pg_attrdef + pg_authid).
 TEST_CASE("catalog::system_schemas::tables_count_10") {
     auto tables = all_system_tables();
-    REQUIRE(tables.size() == 17);
+    REQUIRE(tables.size() == 19);
 }
 
 // 2. Every system table has a unique relation_oid drawn from the well-known range.
@@ -133,11 +133,24 @@ TEST_CASE("catalog::system_schemas::column_order_is_pinned") {
                     "atthasdefault",
                     "attisdropped",
                     "atttypspec",
-                    "attdefspec",
                     "added_at_commit_id",
                     "dropped_at_commit_id",
                     "atttypmod",
                     "attndims"});
+    require_layout(well_known_oid::pg_attrdef_table, {"oid", "adrelid", "adnum", "adbin"});
+    require_layout(well_known_oid::pg_authid_table,
+                   {"oid",
+                    "rolname",
+                    "rolsuper",
+                    "rolinherit",
+                    "rolcreaterole",
+                    "rolcreatedb",
+                    "rolcanlogin",
+                    "rolreplication",
+                    "rolbypassrls",
+                    "rolconnlimit",
+                    "rolpassword",
+                    "rolvaliduntil"});
     require_layout(well_known_oid::pg_index_table, {"indexrelid", "indrelid", "indkey", "indisvalid", "indtype"});
     require_layout(well_known_oid::pg_computed_column_table,
                    {"relid", "attoid", "attname", "atttypid", "atttypspec", "attversion", "attrefcount"});
@@ -183,11 +196,22 @@ TEST_CASE("catalog::system_schemas::column_constants_match_the_schema") {
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::atthasdefault, "atthasdefault");
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::attisdropped, "attisdropped");
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::atttypspec, "atttypspec");
-    require_col(well_known_oid::pg_attribute_table, pg_attribute_col::attdefspec, "attdefspec");
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::added_at_commit_id, "added_at_commit_id");
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::dropped_at_commit_id, "dropped_at_commit_id");
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::atttypmod, "atttypmod");
     require_col(well_known_oid::pg_attribute_table, pg_attribute_col::attndims, "attndims");
+    // pg_attrdef
+    require_col(well_known_oid::pg_attrdef_table, pg_attrdef_col::oid, "oid");
+    require_col(well_known_oid::pg_attrdef_table, pg_attrdef_col::adrelid, "adrelid");
+    require_col(well_known_oid::pg_attrdef_table, pg_attrdef_col::adnum, "adnum");
+    require_col(well_known_oid::pg_attrdef_table, pg_attrdef_col::adbin, "adbin");
+
+    // pg_authid
+    require_col(well_known_oid::pg_authid_table, pg_authid_col::oid, "oid");
+    require_col(well_known_oid::pg_authid_table, pg_authid_col::rolname, "rolname");
+    require_col(well_known_oid::pg_authid_table, pg_authid_col::rolbypassrls, "rolbypassrls");
+    require_col(well_known_oid::pg_authid_table, pg_authid_col::rolconnlimit, "rolconnlimit");
+    require_col(well_known_oid::pg_authid_table, pg_authid_col::rolvaliduntil, "rolvaliduntil");
     // pg_class
     require_col(well_known_oid::pg_class_table, pg_class_col::oid, "oid");
     require_col(well_known_oid::pg_class_table, pg_class_col::relname, "relname");

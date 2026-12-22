@@ -13,10 +13,9 @@
 //                   `Project -> Seq Scan on t`).
 //   * NOT pushed -> a "Filter" line remains above the body's Project / Limit.
 //
-// A pushed key keeps its path (body-OUTPUT coordinates) and the predicate reads columns
-// by PATH INDEX against the BASE scan, so only a LEADING-PREFIX IDENTITY projection is
-// pushable. A reorder (SELECT b,a) or a column whose output ordinal != base index stays
-// as residual above the body. Renamed/computed CTE-output columns (SELECT a AS x) are a
+// The predicate reads columns by PATH INDEX against the BASE scan: a column the body
+// projection passes through unchanged is pushed re-addressed to its base column, so a
+// reorder (SELECT b,a) pushes too. Renamed/computed CTE-output columns (SELECT a AS x) are a
 // separate PRE-EXISTING resolution limitation (`WHERE x` fails to resolve regardless of
 // pushdown) and are intentionally not exercised here.
 
@@ -183,16 +182,16 @@ TEST_CASE("integration::cte_pushdown::negatives_stay_correct") {
         REQUIRE(cur->size() == 0);
     }
 
-    INFO("NEGATIVE reorder projection: SELECT b,a is not prefix-identity -> not pushed, still correct");
+    INFO("reorder projection: SELECT b,a pushes with `a` re-addressed to its base column");
     {
-        // If the filter were pushed keeping its output-ordinal path, `a`'s ordinal (1) would
-        // index base column `b` at the scan -> wrong rows. The prefix-identity guard forbids it.
+        // Kept at its output ordinal (1), `a` would index base column `b` at the scan -> wrong rows; the push
+        // re-addresses it to the column the projection passes through.
         auto s = otterbrix::session_id_t();
         auto plan = dispatcher->execute_sql(
             s,
             "EXPLAIN WITH c AS (SELECT b,a FROM TestDatabase.big) SELECT * FROM c WHERE a > 5;");
         REQUIRE(plan->is_success());
-        REQUIRE(contains(plan_text(plan), "Filter")); // stays above the Project
+        REQUIRE_FALSE(contains(plan_text(plan), "Filter")); // fused into the scan
 
         auto s2 = otterbrix::session_id_t();
         auto cur =
@@ -213,6 +212,75 @@ TEST_CASE("integration::cte_pushdown::negatives_stay_correct") {
                                            "SELECT a FROM c WHERE a < 3;");
         REQUIRE(cur->is_success());
         REQUIRE(cur->size() == 5); // {6,7,8} + {1,2}
+    }
+}
+
+// A derived table that reorders its input over a join or a union: a WHERE moved into it reads the input, so its columns
+// are re-addressed to the input's positions.
+TEST_CASE("integration::cte_pushdown::reordered_body_over_a_join") {
+    auto config = test_create_config(integration_fixture_path("test_cte_pushdown/reordered_join"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    setup(dispatcher);
+    auto run = [dispatcher](const std::string& sql) {
+        auto session = otterbrix::session_id_t();
+        auto cur = dispatcher->execute_sql(session, sql);
+        INFO(sql);
+        REQUIRE(cur->is_success());
+        return cur;
+    };
+    run("CREATE TABLE TestDatabase.small(a int, d int);");
+    run("INSERT INTO TestDatabase.small (a, d) VALUES (6, 1), (8, 3);");
+
+    SECTION("inner join") {
+        auto cur = run("SELECT d, b FROM (SELECT y.d, x.b, x.a FROM TestDatabase.big x JOIN TestDatabase.small y ON "
+                       "y.a = x.a) q WHERE a = 6;");
+        REQUIRE(cur->size() == 1);
+        auto cell = cur->get<int32_t>(1, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 60);
+    }
+    SECTION("left join keeps the unmatched row") {
+        auto cur = run("SELECT d, b FROM (SELECT y.d, x.b, x.a FROM TestDatabase.big x LEFT JOIN TestDatabase.small y "
+                       "ON y.a = x.a) q WHERE a = 7;");
+        REQUIRE(cur->size() == 1);
+        auto cell = cur->get<int32_t>(1, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 70);
+    }
+    SECTION("a view") {
+        run("CREATE VIEW TestDatabase.joined AS SELECT y.d, x.c, x.a FROM TestDatabase.big x LEFT JOIN "
+            "TestDatabase.small y ON y.a = x.a;");
+        auto cur = run("SELECT c FROM TestDatabase.joined WHERE a = 8 AND d = 3;");
+        REQUIRE(cur->size() == 1);
+        auto cell = cur->get<int32_t>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 800);
+    }
+    SECTION("a table's columns out of order, the body filtered too") {
+        auto cur = run("SELECT c FROM (SELECT c, a FROM TestDatabase.big WHERE b > 20) q WHERE a < 7;");
+        REQUIRE(cur->size() == 2);
+    }
+    SECTION("a table's columns out of order under ORDER BY") {
+        auto cur = run("SELECT c FROM (SELECT c, a FROM TestDatabase.big ORDER BY b) q WHERE a < 3;");
+        REQUIRE(cur->size() == 2);
+        auto cell = cur->get<int32_t>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value() == 100);
+    }
+    SECTION("a table's columns out of order under GROUP BY") {
+        auto cur = run("SELECT c FROM (SELECT c, a FROM TestDatabase.big GROUP BY c, a) q WHERE a < 3;");
+        REQUIRE(cur->size() == 2);
+        auto counted = run("SELECT a FROM (SELECT c, a, count(*) AS n FROM TestDatabase.big GROUP BY c, a) q "
+                           "WHERE a > 6;");
+        REQUIRE(counted->size() == 2);
+    }
+    SECTION("union branches") {
+        auto cur =
+            run("SELECT b FROM (SELECT b, a FROM TestDatabase.big UNION ALL SELECT c, a FROM TestDatabase.big) q "
+                "WHERE a = 3;");
+        REQUIRE(cur->size() == 2);
     }
 }
 

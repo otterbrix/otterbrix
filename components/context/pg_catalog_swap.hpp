@@ -31,24 +31,11 @@ namespace components {
             not_null_at
         };
 
-        // A pair, not a bare type: PG11+ ADD COLUMN DEFAULT doesn't rewrite the table, so old rows need both.
-        struct added_column_type_t {
-            types::complex_logical_type type;
-            std::string default_spec;
-
-            added_column_type_t() = default;
-            added_column_type_t(types::complex_logical_type t)
-                : type(std::move(t)) {}
-            added_column_type_t(types::complex_logical_type t, std::string spec)
-                : type(std::move(t))
-                , default_spec(std::move(spec)) {}
-        };
         catalog::oid_t attoid{catalog::INVALID_OID};
         kind_t kind{kind_t::added_at};
         catalog::oid_t release_table_oid{catalog::INVALID_OID};
         std::string release_attname;
         std::string rename_to_attname;
-        added_column_type_t added_column_type;
 
         [[nodiscard]] catalog::oid_t column_stamped_table() const noexcept {
             bool stamps_a_column =

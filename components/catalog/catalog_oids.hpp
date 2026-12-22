@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 
 namespace components::catalog {
 
@@ -42,6 +41,10 @@ namespace components::catalog {
     inline constexpr oid_t FIRST_INFORMATION_SCHEMA_OID{12001};
     inline constexpr oid_t FIRST_PG_CATALOG_VIEW_OID{14000};
 
+    // Built-in pg_proc rows, numbered at bootstrap in registration order (builtin_procs) from here, below
+    // FIRST_USER_OID.
+    inline constexpr oid_t FIRST_BUILTIN_PROC_OID{15000};
+
     // Well-known OIDs — built-in objects assigned at bootstrap.
     namespace well_known_oid {
         // Default database (pg_database.oid), PostgreSQL's "postgres". Otterbrix has no cluster-vs-database split, so
@@ -49,8 +52,10 @@ namespace components::catalog {
         // databases get OIDs from oid_generator (>= FIRST_USER_OID) via ddl_create_database.
         inline constexpr oid_t main_database{5};
         inline constexpr const char* main_database_name = "main";
-        // The one role: current_user, and the owner pg_tables / pg_views / pg_matviews report. Otterbrix has no roles,
-        // so every privilege check answers true (PostgreSQL's bootstrap superuser is "postgres").
+        // The bootstrap role (pg_authid, PostgreSQL's BOOTSTRAP_SUPERUSERID): current_user, and the owner pg_tables /
+        // pg_views / pg_matviews report. The host adds its roles to pg_authid; nothing checks privileges, so every
+        // privilege check answers true (PostgreSQL's bootstrap superuser is "postgres").
+        inline constexpr oid_t bootstrap_role{10};
         inline constexpr const char* default_role_name = "otterbrix";
 
         // Namespaces (pg_namespace.oid). PostgreSQL assigns information_schema at initdb, from 12000 up.
@@ -65,6 +70,8 @@ namespace components::catalog {
         inline constexpr oid_t pg_class_table{1259};
         inline constexpr oid_t pg_database_table{1262};
         inline constexpr oid_t pg_sequence_table{2224};
+        inline constexpr oid_t pg_attrdef_table{2604};
+        inline constexpr oid_t pg_authid_table{1260};
         inline constexpr oid_t pg_cast_table{2605};
         inline constexpr oid_t pg_constraint_table{2606};
         inline constexpr oid_t pg_depend_table{2608};
@@ -96,6 +103,12 @@ namespace components::catalog {
         inline constexpr oid_t time_tz_type{1266};
         inline constexpr oid_t numeric_type{1700};
         inline constexpr oid_t uuid_type{2950};
+        inline constexpr oid_t regclass_type{2205};
+        inline constexpr oid_t regtype_type{2206};
+        inline constexpr oid_t regnamespace_type{4089};
+        inline constexpr oid_t regrole_type{4096};
+        inline constexpr oid_t regproc_type{24};
+        inline constexpr oid_t regprocedure_type{2202};
         inline constexpr oid_t int8_type{8000};
         inline constexpr oid_t uint8_type{8001};
         inline constexpr oid_t uint16_type{8002};
@@ -134,6 +147,20 @@ namespace components::catalog {
         inline constexpr oid_t numeric_array_type{1231};
         inline constexpr oid_t time_tz_array_type{1270};
         inline constexpr oid_t uuid_array_type{2951};
+        inline constexpr oid_t regclass_array_type{2210};
+        inline constexpr oid_t regtype_array_type{2211};
+        inline constexpr oid_t regnamespace_array_type{4090};
+        inline constexpr oid_t regrole_array_type{4097};
+        inline constexpr oid_t regproc_array_type{1008};
+        inline constexpr oid_t regprocedure_array_type{2207};
+
+        // Pseudo-types (PostgreSQL 18 pg_type.dat, typtype 'p'): what a pg_proc row of a polymorphic parameter names.
+        inline constexpr oid_t any_pseudo_type{2276};
+        inline constexpr oid_t anyarray_pseudo_type{2277};
+        inline constexpr oid_t anyelement_pseudo_type{2283};
+        inline constexpr oid_t anyenum_pseudo_type{3500};
+        inline constexpr oid_t anycompatible_pseudo_type{5077};
+        inline constexpr oid_t anycompatiblearray_pseudo_type{5078};
         inline constexpr oid_t int8_array_type{8050};
         inline constexpr oid_t uint8_array_type{8051};
         inline constexpr oid_t uint16_array_type{8052};
@@ -141,24 +168,13 @@ namespace components::catalog {
         inline constexpr oid_t uint64_array_type{8054};
         inline constexpr oid_t int128_array_type{8055};
         inline constexpr oid_t uint128_array_type{8056};
-
-        // Built-in functions (pg_proc.oid) — subset.
-        inline constexpr oid_t fn_count{101};
-        inline constexpr oid_t fn_sum{102};
-        inline constexpr oid_t fn_avg{103};
-        inline constexpr oid_t fn_min{104};
-        inline constexpr oid_t fn_max{105};
     } // namespace well_known_oid
 
     // Thread-safe monotonic OID allocator. Single global instance lives in manager_disk_t
     // (one disk actor → one writer); seed() rebases the counter from on-disk max+1 at startup.
     //
-    // Overflow: an oid is 32 bits → 4 billion objects per process lifetime.  Restart
-    // reseeds from max(oid)+1, so the bound is per-process, not persistent lifetime.
-    // Wraparound is undetected: if a workload creates >2^32 objects between restarts,
-    // OIDs collide silently.  Near-limit, allocate() aborts to prevent silent corruption
-    // (see OID_HARD_LIMIT below).  Most installations restart at least monthly; 4B
-    // allocations between restarts is not a realistic concern for typical workloads.
+    // The counter never wraps: at OID_HARD_LIMIT it stops and allocate() answers INVALID_OID. A restart does not
+    // lower it; only VACUUM gives unused oids back, through the free set of manager_disk_t.
     static constexpr oid_t OID_HARD_LIMIT{0xFFFF0000u}; // ~4.29B - 64k headroom
 
     class oid_generator {
@@ -167,15 +183,15 @@ namespace components::catalog {
             : next_(static_cast<unsigned>(start)) {}
 
         // Allocate a fresh OID. Lock-free; safe under concurrent allocate() callers.
-        // Aborts if the counter approaches wraparound — see OID_HARD_LIMIT.
-        oid_t allocate() noexcept {
-            const oid_t oid{next_.fetch_add(1, std::memory_order_relaxed)};
-            if (oid >= OID_HARD_LIMIT) [[unlikely]] {
-                // OID space exhausted — cannot safely continue.
-                // Restart the process to reseed from the on-disk max.
-                std::abort();
+        // INVALID_OID once the space is exhausted; the counter then stays where it is.
+        [[nodiscard]] oid_t allocate() noexcept {
+            std::uint32_t current = next_.load(std::memory_order_relaxed);
+            while (current < static_cast<std::uint32_t>(OID_HARD_LIMIT)) {
+                if (next_.compare_exchange_weak(current, current + 1, std::memory_order_relaxed)) {
+                    return oid_t{current};
+                }
             }
-            return oid;
+            return INVALID_OID;
         }
 
         // Reset the counter to high_water + 1 (called at startup after scanning pg_class /

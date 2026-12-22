@@ -29,6 +29,13 @@ using components::vector::make_scalar;
         REQUIRE(std::string_view{result.get_error().what} == RESULT);                                                  \
     }
 
+#define TEST_TRANSFORMER_REFUSED(QUERY)                                                                                \
+    SECTION(QUERY) {                                                                                                   \
+        auto select = linitial(parse_ok(&arena_resource, QUERY));                                                      \
+        auto result = transformer.transform(transform::pg_cell_to_node_cast(select));                                  \
+        REQUIRE(result.get_error().contains_error());                                                                  \
+    }
+
 #define TEST_TRANSFORMER_OK(QUERY)                                                                                     \
     SECTION(QUERY) {                                                                                                   \
         auto select = linitial(parse_ok(&arena_resource, QUERY));                                                      \
@@ -66,9 +73,12 @@ TEST_CASE("components::sql::narrowing::window_functions_refused") {
     TEST_TRANSFORMER_ERROR(
         "SELECT number + sum(number) OVER () FROM db.tbl;",
         R"_(window function OVER is not supported yet: sum(...) would have been computed as a plain aggregate)_");
-    TEST_TRANSFORMER_ERROR(
-        "SELECT array_agg(name ORDER BY number) FROM db.tbl;",
-        R"_(aggregate ORDER BY / WITHIN GROUP is not supported yet: the ordering would have been dropped)_");
+    TEST_TRANSFORMER_REFUSED("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY number) FROM db.tbl;");
+    TEST_TRANSFORMER_REFUSED("SELECT array_agg(DISTINCT name ORDER BY name) FROM db.tbl;");
+    TEST_TRANSFORMER_REFUSED("SELECT array_agg(name ORDER BY number USING <) FROM db.tbl;");
+    TEST_TRANSFORMER_REFUSED("SELECT array_agg(name ORDER BY number), array_agg(name ORDER BY name) FROM db.tbl;");
+    TEST_TRANSFORMER_OK("SELECT array_agg(name ORDER BY number), string_agg(name, ',' ORDER BY number) FROM db.tbl;");
+    TEST_TRANSFORMER_OK("SELECT array_agg(name ORDER BY number DESC NULLS LAST, name) FROM db.tbl;");
     // func_variadic is read by nobody, so f(VARIADIC arr) would quietly run as f(arr).
     TEST_TRANSFORMER_ERROR("SELECT concat_ws(VARIADIC name) FROM db.tbl;",
                            R"_(VARIADIC is not supported yet: the argument would have been passed unexpanded)_");

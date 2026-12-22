@@ -426,16 +426,28 @@ namespace components::expressions {
                     std::pmr::string{"execution graph builder: aggregate was not stamped by validation", resource()});
             }
             const size_t first = graph_->node_count();
+            const size_t argument_count = function_argument_count(expression->params());
             execution_dag::slot_list_t inputs(resource());
-            inputs.reserve(expression->params().size());
-            for (const auto& argument : expression->params()) {
-                auto slot = slot_of(argument);
+            inputs.reserve(argument_count);
+            for (size_t index = 0; index < argument_count; ++index) {
+                auto slot = slot_of(expression->params()[index]);
                 if (slot.has_error()) {
                     return slot;
                 }
                 inputs.push_back(slot.value());
             }
             auto node = graph_->add_aggregate(function->get_copy(resource()), inputs, expression->is_distinct());
+            // FILTER: the condition's own case_when node turns it into a mask, NULL as false; the aggregate runs
+            // under that mask and folds only the rows it marks. No node changes the row count.
+            if (const auto* filter = aggregate_filter_of(expression->params()); filter != nullptr) {
+                auto condition = slot_of(filter->params().front());
+                if (condition.has_error()) {
+                    return condition;
+                }
+                execution_dag::slot_list_t masks(resource());
+                graph_->add_case_when(execution_dag::slot_list_t({condition.value()}, resource()), masks);
+                graph_->set_constraint(node, masks.front());
+            }
             aggregated_.push_back(node_range_t{first, graph_->node_count()});
             graph_->set_slot_type(graph_->output_slot(node), expression->result_type());
             return graph_->output_slot(node);

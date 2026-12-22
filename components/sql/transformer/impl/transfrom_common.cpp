@@ -592,6 +592,9 @@ namespace components::sql::transform {
                     }
                 }
                 VALUE_OR_RETURN(args, apply_aggregate_filter(func->agg_filter, std::move(args), names, context.plan));
+                RETURN_IF_ERROR(record_aggregate_order(*func, [&](Node* key) -> core::result_wrapper_t<param_storage> {
+                    return transform_expression(key, expression_context_t{names, context.plan});
+                }));
                 if (context.aggregates == expression_placement_t::select) {
                     auto call = make_function_expression(resource_, std::move(called), std::move(args));
                     call->set_star_argument(func->agg_star);
@@ -1260,7 +1263,6 @@ namespace components::sql::transform {
                                                                               const name_collection_t& names,
                                                                               logical_plan::execution_plan_t* plan) {
         RETURN_IF_ERROR(refuse_dropped_call_decorations(resource_, *node));
-        auto* params = plan->parameters.get();
         VALUE_OR_RETURN(auto called, called_function(resource_, node->funcname));
         std::pmr::vector<param_storage> args;
         args.reserve(node->args->lst.size());
@@ -1301,14 +1303,20 @@ namespace components::sql::transform {
                                     transform_expression(pg_ptr_cast<Node>(sub), expression_context_t{names, plan}));
                     args.emplace_back(std::move(call));
                 } else {
-                    VALUE_OR_RETURN(auto param, add_param_value(pg_ptr_cast<Node>(arg.data), params));
-                    args.emplace_back(param);
+                    VALUE_OR_RETURN(auto operand,
+                                    transform_expression(pg_ptr_cast<Node>(sub), expression_context_t{names, plan}));
+                    args.emplace_back(std::move(operand));
                 }
             } else {
-                VALUE_OR_RETURN(auto param, add_param_value(pg_ptr_cast<Node>(arg.data), params));
-                args.emplace_back(param);
+                // A literal becomes a parameter there; anything else (a cast of a column, CASE, ...) is lowered.
+                VALUE_OR_RETURN(auto operand,
+                                transform_expression(pg_ptr_cast<Node>(arg.data), expression_context_t{names, plan}));
+                args.emplace_back(std::move(operand));
             }
         }
+        RETURN_IF_ERROR(record_aggregate_order(*node, [&](Node* key) -> core::result_wrapper_t<param_storage> {
+            return transform_expression(key, expression_context_t{names, plan});
+        }));
         auto expr = make_function_expression(resource_, std::move(called), std::move(args));
         expr->set_distinct(node->agg_distinct);
         expr->set_star_argument(node->agg_star);
@@ -1677,30 +1685,13 @@ namespace components::sql::transform {
         if (!agg_filter) {
             return args;
         }
-        // Re-transformed per argument: constant folding mutates compare nodes in place, so sharing one is unsafe.
-        auto wrap = [&](param_storage result) -> core::result_wrapper_t<param_storage> {
-            VALUE_OR_RETURN(auto cond, transform_predicate(agg_filter, names, plan));
-            auto case_expr = make_scalar_expression(
-                resource_,
-                scalar_type::case_expr,
-                expressions::key_t{resource_, "__aggfilter_" + std::to_string(aggregate_counter_++)});
-            case_expr->append_param(cond);
-            case_expr->append_param(std::move(result));
-            return expressions::expression_ptr(case_expr);
-        };
-
-        if (args.empty()) {
-            // count(*) counts the rows where p by counting the non-NULL results of CASE WHEN p THEN 1 END.
-            auto one = plan->parameters->add_parameter(vector::make_scalar(resource_, int64_t(1)),
-                                                       vector::parameter_kind::literal);
-            VALUE_OR_RETURN(auto wrapped, wrap(one));
-            std::pmr::vector<param_storage> filtered(resource_);
-            filtered.emplace_back(std::move(wrapped));
-            return filtered;
-        }
-        for (auto& arg : args) {
-            VALUE_OR_RETURN(arg, wrap(std::move(arg)));
-        }
+        VALUE_OR_RETURN(auto condition, transform_predicate(agg_filter, names, plan));
+        auto filter = make_scalar_expression(
+            resource_,
+            scalar_type::aggregate_filter,
+            expressions::key_t{resource_, "__aggfilter_" + std::to_string(aggregate_counter_++)});
+        filter->append_param(condition);
+        args.emplace_back(expressions::expression_ptr(filter));
         return args;
     }
 

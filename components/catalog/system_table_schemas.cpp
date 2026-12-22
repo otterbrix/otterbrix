@@ -26,6 +26,7 @@ namespace components::catalog {
         complex_logical_type i32_col() { return complex_logical_type{logical_type::INTEGER}; }
         complex_logical_type i64_col() { return complex_logical_type{logical_type::BIGINT}; }
         complex_logical_type str_col() { return complex_logical_type{logical_type::TEXT}; }
+        complex_logical_type oid_list_col() { return complex_logical_type::create_list(oid_col()); }
         complex_logical_type bool_col() { return complex_logical_type{logical_type::BOOLEAN}; }
 
         std::vector<column_definition_t> pg_database_columns() {
@@ -70,12 +71,41 @@ namespace components::catalog {
             c.emplace_back("atthasdefault", bool_col(), true);
             c.emplace_back("attisdropped", bool_col(), true); // tombstone; attnum is never reused
             c.emplace_back("atttypspec", str_col(), false);   // non-empty only for ARRAY/DECIMAL/STRUCT/ENUM/UNKNOWN
-            c.emplace_back("attdefspec", str_col(), false);   // hex-armoured default (encode_default_spec)
             // MVCC: added_at_commit_id/dropped_at_commit_id (0=alive) gate visibility; attisdropped mirrors dropped>0.
             c.emplace_back("added_at_commit_id", i64_col(), true);
             c.emplace_back("dropped_at_commit_id", i64_col(), true);
             c.emplace_back("atttypmod", i32_col(), true); // see pg_attribute_type_of
             c.emplace_back("attndims", i16_col(), true);
+            return c;
+        }
+
+        // A column's DEFAULT, one row per column that has one; adbin is encode_adbin's. adnum has pg_attribute.attnum's
+        // type, int4, so the two join as they are.
+        std::vector<column_definition_t> pg_attrdef_columns() {
+            std::vector<column_definition_t> c;
+            c.emplace_back("oid", oid_col(), /*not_null*/ true);
+            c.emplace_back("adrelid", oid_col(), true);
+            c.emplace_back("adnum", i32_col(), true);
+            c.emplace_back("adbin", str_col(), true);
+            return c;
+        }
+
+        // PostgreSQL 18's roles. Rows come from the host (CREATE ROLE) and the bootstrap role; nothing reads the
+        // attributes to grant or refuse. rolpassword stays NULL: authentication is the host's.
+        std::vector<column_definition_t> pg_authid_columns() {
+            std::vector<column_definition_t> c;
+            c.emplace_back("oid", oid_col(), true);
+            c.emplace_back("rolname", str_col(), true);
+            c.emplace_back("rolsuper", bool_col(), true);
+            c.emplace_back("rolinherit", bool_col(), true);
+            c.emplace_back("rolcreaterole", bool_col(), true);
+            c.emplace_back("rolcreatedb", bool_col(), true);
+            c.emplace_back("rolcanlogin", bool_col(), true);
+            c.emplace_back("rolreplication", bool_col(), true);
+            c.emplace_back("rolbypassrls", bool_col(), true);
+            c.emplace_back("rolconnlimit", i32_col(), true);
+            c.emplace_back("rolpassword", str_col(), false);
+            c.emplace_back("rolvaliduntil", complex_logical_type{logical_type::TIMESTAMP_TZ}, false);
             return c;
         }
 
@@ -112,6 +142,9 @@ namespace components::catalog {
             c.emplace_back("prouid", i64_col(), false);         // opaque function_uid from register_udf
             c.emplace_back("proargmatchers", str_col(), false); // see encode_proargmatchers below
             c.emplace_back("prorettype", str_col(), false);     // see encode_prorettype below
+            // PostgreSQL 18's oidvector, as a list of oids: one pg_type row per argument (proc_arguments.hpp).
+            c.emplace_back("proargtypes", oid_list_col(), false);
+            c.emplace_back("provariadic", oid_col(), false);
             return c;
         }
 
@@ -253,17 +286,18 @@ namespace components::catalog {
     std::span<const system_table_def_t> all_system_tables() {
         // pg_database must come first — every catalog object is scoped to a database (seeded via
         // well_known_oid::main_database, manager_disk_t::bootstrap_system_tables_sync).
-        static const std::array<system_table_def_t, 17> tables = []() {
+        static const std::array<system_table_def_t, 19> tables = []() {
             const oid_t pg_catalog = well_known_oid::pg_catalog_namespace;
-            std::array<system_table_def_t, 17> defs{{
+            std::array<system_table_def_t, 19> defs{{
                 {"pg_database", well_known_oid::pg_database_table, pg_catalog, relkind::regular, pg_database_columns()},
                 {"pg_namespace",
                  well_known_oid::pg_namespace_table,
                  pg_catalog,
                  relkind::regular,
                  pg_namespace_columns()},
-                {"pg_class", well_known_oid::pg_class_table, pg_catalog, relkind::regular, pg_class_columns()},
-                {"pg_attribute",
+                // The pg_class and pg_attribute views present these with PostgreSQL's columns, the derived ones computed.
+                {"pg_class_store", well_known_oid::pg_class_table, pg_catalog, relkind::regular, pg_class_columns()},
+                {"pg_attribute_store",
                  well_known_oid::pg_attribute_table,
                  pg_catalog,
                  relkind::regular,
@@ -271,12 +305,13 @@ namespace components::catalog {
                 {"pg_type", well_known_oid::pg_type_table, pg_catalog, relkind::regular, pg_type_columns()},
                 {"pg_proc", well_known_oid::pg_proc_table, pg_catalog, relkind::regular, pg_proc_columns()},
                 {"pg_depend", well_known_oid::pg_depend_table, pg_catalog, relkind::regular, pg_depend_columns()},
-                {"pg_constraint",
+                // Key columns kept as attoids; the pg_constraint and pg_index views present them as attnums.
+                {"pg_constraint_store",
                  well_known_oid::pg_constraint_table,
                  pg_catalog,
                  relkind::regular,
                  pg_constraint_columns()},
-                {"pg_index", well_known_oid::pg_index_table, pg_catalog, relkind::regular, pg_index_columns()},
+                {"pg_index_store", well_known_oid::pg_index_table, pg_catalog, relkind::regular, pg_index_columns()},
                 {"pg_computed_column",
                  well_known_oid::pg_computed_column_table,
                  pg_catalog,
@@ -293,6 +328,8 @@ namespace components::catalog {
                  pg_rewrite_ref_columns()},
                 {"pg_enum", well_known_oid::pg_enum_table, pg_catalog, relkind::regular, pg_enum_columns()},
                 {"pg_range", well_known_oid::pg_range_table, pg_catalog, relkind::regular, pg_range_columns()},
+                {"pg_attrdef", well_known_oid::pg_attrdef_table, pg_catalog, relkind::regular, pg_attrdef_columns()},
+                {"pg_authid", well_known_oid::pg_authid_table, pg_catalog, relkind::regular, pg_authid_columns()},
             }};
             // oids have no arithmetic: the counters count, each number becomes an oid.
             std::uint32_t next_attoid = static_cast<unsigned>(FIRST_SYSTEM_ATTOID);
@@ -339,6 +376,19 @@ namespace components::catalog {
             }
         }
         return nullptr;
+    }
+
+    int64_t oid_column_of(oid_t relation_oid) {
+        const auto* def = find_system_table(relation_oid);
+        if (def == nullptr) {
+            return -1;
+        }
+        for (std::size_t column = 0; column < def->columns.size(); ++column) {
+            if (def->columns[column].name() == "oid") {
+                return static_cast<int64_t>(column);
+            }
+        }
+        return -1;
     }
 
     const system_table_def_t* find_system_table_by_name(std::string_view name) {
@@ -389,6 +439,18 @@ namespace components::catalog {
                 return "uint8";
             case LT::OID:
                 return "oid";
+            case LT::REGCLASS:
+                return "regclass";
+            case LT::REGTYPE:
+                return "regtype";
+            case LT::REGNAMESPACE:
+                return "regnamespace";
+            case LT::REGROLE:
+                return "regrole";
+            case LT::REGPROC:
+                return "regproc";
+            case LT::REGPROCEDURE:
+                return "regprocedure";
             case LT::HUGEINT:
                 return "int16"; // no PG equivalent
             case LT::UHUGEINT:
@@ -442,6 +504,18 @@ namespace components::catalog {
             return LT::UBIGINT;
         if (n == "oid")
             return LT::OID;
+        if (n == "regclass")
+            return LT::REGCLASS;
+        if (n == "regtype")
+            return LT::REGTYPE;
+        if (n == "regnamespace")
+            return LT::REGNAMESPACE;
+        if (n == "regrole")
+            return LT::REGROLE;
+        if (n == "regproc")
+            return LT::REGPROC;
+        if (n == "regprocedure")
+            return LT::REGPROCEDURE;
         if (n == "int16")
             return LT::HUGEINT;
         if (n == "uint16")
@@ -1187,6 +1261,18 @@ namespace components::catalog {
                 return ns::float64_array_type;
             case LT::OID:
                 return ns::oid_array_type;
+            case LT::REGCLASS:
+                return ns::regclass_array_type;
+            case LT::REGTYPE:
+                return ns::regtype_array_type;
+            case LT::REGNAMESPACE:
+                return ns::regnamespace_array_type;
+            case LT::REGROLE:
+                return ns::regrole_array_type;
+            case LT::REGPROC:
+                return ns::regproc_array_type;
+            case LT::REGPROCEDURE:
+                return ns::regprocedure_array_type;
             case LT::TIMESTAMP:
                 return ns::timestamp_array_type;
             case LT::DATE:
@@ -1279,6 +1365,12 @@ namespace components::catalog {
             case LT::INTEGER:
             case LT::UINTEGER:
             case LT::OID:
+            case LT::REGCLASS:
+            case LT::REGTYPE:
+            case LT::REGNAMESPACE:
+            case LT::REGROLE:
+            case LT::REGPROC:
+            case LT::REGPROCEDURE:
             case LT::FLOAT:
                 return base(4, true, typcategory::numeric);
             case LT::BIGINT:
@@ -1349,6 +1441,18 @@ namespace components::catalog {
                 return LT::TEXT;
             case static_cast<unsigned>(ns::oid_type):
                 return LT::OID;
+            case static_cast<unsigned>(ns::regclass_type):
+                return LT::REGCLASS;
+            case static_cast<unsigned>(ns::regtype_type):
+                return LT::REGTYPE;
+            case static_cast<unsigned>(ns::regnamespace_type):
+                return LT::REGNAMESPACE;
+            case static_cast<unsigned>(ns::regrole_type):
+                return LT::REGROLE;
+            case static_cast<unsigned>(ns::regproc_type):
+                return LT::REGPROC;
+            case static_cast<unsigned>(ns::regprocedure_type):
+                return LT::REGPROCEDURE;
             case static_cast<unsigned>(ns::timestamp_type):
                 return LT::TIMESTAMP;
             case static_cast<unsigned>(ns::timestamp_tz_type):
@@ -1404,6 +1508,18 @@ namespace components::catalog {
                 return ns::string_type;
             case LT::OID:
                 return ns::oid_type;
+            case LT::REGCLASS:
+                return ns::regclass_type;
+            case LT::REGTYPE:
+                return ns::regtype_type;
+            case LT::REGNAMESPACE:
+                return ns::regnamespace_type;
+            case LT::REGROLE:
+                return ns::regrole_type;
+            case LT::REGPROC:
+                return ns::regproc_type;
+            case LT::REGPROCEDURE:
+                return ns::regprocedure_type;
             case LT::TIMESTAMP:
                 return ns::timestamp_type;
             case LT::TIMESTAMP_TZ:
@@ -1530,13 +1646,13 @@ namespace components::catalog {
         if (spec.front() != kDefaultSpecValue) {
             return default_spec_error(resource,
                                       core::error_code_t::data_corruption,
-                                      "pg_attribute.attdefspec is not a recognised default encoding");
+                                      "a stored DEFAULT is not a recognised default encoding");
         }
         std::pmr::string payload{resource};
         if (!read_hex(resource, spec.substr(1), payload)) {
             return default_spec_error(resource,
                                       core::error_code_t::data_corruption,
-                                      "pg_attribute.attdefspec payload is not valid hex");
+                                      "a stored DEFAULT's payload is not valid hex");
         }
         std::size_t pos = 0;
         bool ok = true;
@@ -1544,10 +1660,56 @@ namespace components::catalog {
         if (!ok || pos != payload.size()) {
             return default_spec_error(resource,
                                       core::error_code_t::data_corruption,
-                                      "pg_attribute.attdefspec does not decode against the column type");
+                                      "a stored DEFAULT does not decode against the column type");
         }
         out.emplace(std::move(value));
         return core::error_t::no_error();
+    }
+
+    namespace {
+        // The value part never holds it: it is kDefaultSpecValue and hex digits. The text after it may.
+        constexpr char kAdbinSeparator = '|';
+    } // namespace
+
+    core::result_wrapper_t<std::string> encode_adbin(std::pmr::memory_resource* resource,
+                                                     const table::column_definition_t& column) {
+        if (!stores_attrdef(column)) {
+            return default_spec_error(resource,
+                                      core::error_code_t::internal_error,
+                                      "a column without a non-NULL DEFAULT has no pg_attrdef row");
+        }
+        if (column.default_text().empty()) {
+            return default_spec_error(resource,
+                                      core::error_code_t::internal_error,
+                                      "a DEFAULT reached the catalog without its SQL text");
+        }
+        std::string spec;
+        if (auto encoded = encode_default_spec(resource, column.default_value(), spec); encoded.contains_error()) {
+            return encoded;
+        }
+        return spec + kAdbinSeparator + column.default_text();
+    }
+
+    core::result_wrapper_t<vector::vector_t> decode_adbin(std::pmr::memory_resource* resource,
+                                                          const types::complex_logical_type& column_type,
+                                                          std::string_view adbin) {
+        const auto separator = adbin.find(kAdbinSeparator);
+        if (separator == std::string_view::npos) {
+            return default_spec_error(resource, core::error_code_t::data_corruption, "pg_attrdef.adbin has no value");
+        }
+        std::optional<vector::vector_t> decoded;
+        if (auto ec = decode_default_spec(resource, column_type, adbin.substr(0, separator), decoded);
+            ec.contains_error()) {
+            return ec;
+        }
+        if (!decoded.has_value() || decoded->is_null(0)) {
+            return default_spec_error(resource, core::error_code_t::data_corruption, "pg_attrdef.adbin holds no value");
+        }
+        return std::move(*decoded);
+    }
+
+    bool stores_attrdef(const table::column_definition_t& column) {
+        return column.has_default_value() && !column.default_value().is_null(0);
     }
 
 } // namespace components::catalog

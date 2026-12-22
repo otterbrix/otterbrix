@@ -116,6 +116,10 @@ namespace components::execution_dag {
 
         casts::cast_t cast_;
         casts::cast_kind kind_;
+        // Under a mask, made on the first masked chunk and reused for every later one: the positions of the rows the
+        // mask keeps, and those rows' values (one chunk, or none before the first mask).
+        vector::indexing_vector_t active_selection_;
+        std::pmr::vector<vector::data_chunk_t> active_values_;
     };
 
     // [1,2] inputs, [1] output
@@ -139,6 +143,9 @@ namespace components::execution_dag {
         [[nodiscard]] core::error_t validate() const override;
 
         operators::operator_code op_;
+        // A unary operator under a mask, as cast_node_t's.
+        vector::indexing_vector_t active_selection_;
+        std::pmr::vector<vector::data_chunk_t> active_values_;
     };
 
     // [0,N] inputs, [0,M] output
@@ -168,9 +175,11 @@ namespace components::execution_dag {
     private:
         [[nodiscard]] core::error_t validate() const override;
         [[nodiscard]] core::error_t ensure_executor();
-        [[nodiscard]] core::result_wrapper_t<uint64_t> select_distinct(vector::data_chunk_t& arguments, uint64_t count);
+        [[nodiscard]] core::result_wrapper_t<uint64_t> select_distinct(vector::data_chunk_t& arguments,
+                                                                       core::span<const uint32_t> groups);
 
-        vector::data_chunk_t argument_chunk(uint64_t count) const;
+        // The inputs as one flat chunk of `count` rows, in arguments_.
+        vector::data_chunk_t& bind_arguments(uint64_t count);
 
         compute::function_ptr function_;
         compute::exec_context_t context_;
@@ -195,6 +204,14 @@ namespace components::execution_dag {
         vector::vector_t distinct_hashes_;
         // The arguments of every call's kept rows, the values the seen-sets compare against.
         std::pmr::vector<vector::data_chunk_t> distinct_values_;
+        // The argument chunk every call rebinds to the inputs (none before the first call).
+        std::pmr::vector<vector::data_chunk_t> arguments_;
+        // Under a mask (FILTER, a CASE arm), made on the first masked chunk and reused for every later one: the
+        // positions of the rows the mask keeps, those rows' arguments (one chunk, or none before the first mask),
+        // and, for a reduction, their group ids.
+        vector::indexing_vector_t active_selection_;
+        std::pmr::vector<vector::data_chunk_t> active_arguments_;
+        std::pmr::vector<uint32_t> active_groups_;
     };
 
     // [1, N] inputs, [1] output

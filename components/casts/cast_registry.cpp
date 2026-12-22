@@ -233,6 +233,18 @@ namespace components::casts {
             }
             return cast_info{least_permissive(element->level, cast_type::assignment), no_cost};
         }
+        if (source.type() == types::logical_type::STRUCT && target.type() == types::logical_type::TEXT) {
+            // ASSIGNMENT, as every type's cast to text; every field must have its own.
+            cast_type level = cast_type::assignment;
+            for (const auto& field : source.child_types()) {
+                std::optional<cast_info> field_cast = lookup(field, target);
+                if (!field_cast.has_value()) {
+                    return std::nullopt;
+                }
+                level = least_permissive(level, field_cast->level);
+            }
+            return cast_info{level, no_cost};
+        }
         if (source.type() == types::logical_type::MAP && target.type() == types::logical_type::MAP) {
             const auto* source_map = source.extension_as<types::map_logical_type_extension>();
             const auto* target_map = target.extension_as<types::map_logical_type_extension>();

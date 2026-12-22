@@ -325,19 +325,16 @@ namespace components::operators {
                     if (!is_set_null && ci < fk_.child_col_default_specs.size() &&
                         !fk_.child_col_default_specs[ci].empty() && !fetched.empty() &&
                         schema_idx < fetched.front().column_count()) {
-                        if (auto ec = components::catalog::decode_default_spec(resource_,
-                                                                               fetched.front().data[schema_idx].type(),
-                                                                               fk_.child_col_default_specs[ci],
-                                                                               default_val);
-                            ec.contains_error()) {
+                        auto decoded = components::catalog::decode_adbin(resource_,
+                                                                         fetched.front().data[schema_idx].type(),
+                                                                         fk_.child_col_default_specs[ci]);
+                        if (decoded.has_error()) {
                             // A default that fails to decode is catalog corruption, not a fallback to SET NULL.
-                            set_error(std::move(ec));
+                            set_error(decoded.error());
                             mark_failed();
                             co_return;
                         }
-                        if (default_val.has_value() && default_val->is_null(0)) {
-                            default_val.reset();
-                        }
+                        default_val.emplace(std::move(decoded.value()));
                     }
                     for (auto& chunk : fetched) {
                         if (schema_idx >= chunk.column_count()) {

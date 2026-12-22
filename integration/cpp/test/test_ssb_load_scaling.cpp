@@ -93,10 +93,10 @@ namespace {
 
 // Capacity probe: does the engine hold an SF=1-sized lineorder at all?
 //
-// The repo ships ~600k rows, roughly SF 0.1. The standard SSB scale factor 1 is ten times that, and
-// the buffer pool's ceiling is a hardwired 4 GiB, so "SSB passes" on the shipped data says nothing
-// about the real one. This reloads the shipped file pass after pass and demands at least SF 1's worth
-// of rows — the keys repeat, which does not matter here because what is being tested is volume, not
+// The file at hand is SF 0.1 (~600k rows) or smaller (SF 0.01, ~60k). The standard SSB scale factor 1
+// is ~6M rows, and the buffer pool's ceiling is a hardwired 4 GiB, so "SSB passes" on a smaller file
+// says nothing about the real one. This reloads the file pass after pass until SF 1's worth of rows is
+// in — the keys repeat, which does not matter here because what is being tested is volume, not
 // answers.
 //
 // Hidden ([.]) and slow. Run it with [ssbcapacity].
@@ -151,10 +151,12 @@ namespace {
             "lo_shippriority, lo_quantity, lo_extendedprice, lo_ordtotalprice, lo_discount, lo_revenue, "
             "lo_supplycost, lo_tax, lo_commitdate, lo_shipmode)";
 
+        constexpr uint64_t scale_factor_one_rows = 6000000;
         uint64_t rows_total = 0;
         std::string failure;
         const auto start = std::chrono::steady_clock::now();
-        for (int pass = 0; pass < 70 && failure.empty(); ++pass) {
+        for (int pass = 0; rows_total < scale_factor_one_rows && failure.empty(); ++pass) {
+            const uint64_t rows_before_pass = rows_total;
             std::ifstream file(source);
             REQUIRE(file.is_open());
             std::string line;
@@ -183,6 +185,9 @@ namespace {
                 }
                 rows_total += static_cast<uint64_t>(in_batch);
             }
+            if (failure.empty() && rows_total == rows_before_pass) {
+                failure = "the source file holds no rows";
+            }
             WARN("after pass " << (pass + 1) << ": " << rows_total << " rows, on disk "
                                << (directory_bytes(root) / (1024 * 1024)) << " MiB");
         }
@@ -190,7 +195,7 @@ namespace {
         WARN("loaded " << rows_total << " rows in " << elapsed
                        << " s; failure: " << (failure.empty() ? std::string{"none"} : failure));
         CHECK(failure.empty());
-        CHECK(rows_total >= 6000000);
+        CHECK(rows_total >= scale_factor_one_rows);
         WARN("ceiling probe: stopped at " << rows_total << " rows");
     }
 } // namespace

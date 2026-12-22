@@ -1,3 +1,4 @@
+#include "catalog_template.hpp"
 #include "manager_disk_impl.hpp"
 #include "oid_reservation.hpp"
 
@@ -5,6 +6,7 @@
 #include <components/casts/default_casts.hpp>
 #include <components/catalog/ddl_metadata_builder.hpp>
 #include <components/catalog/information_schema.hpp>
+#include <components/vector/vector_operations.hpp>
 #include <core/file/list_dir.hpp>
 #include <core/file/local_file_system.hpp>
 #include <core/tracy/tracy.hpp>
@@ -129,9 +131,10 @@ namespace services::disk {
             std::string_view name;
             components::types::logical_type type;
         };
-        struct proc_seed_row_t {
+        struct pseudo_type_seed_row_t {
             components::catalog::oid_t oid;
             std::string_view name;
+            std::int16_t typlen;
         };
 
         ns_seed_row_t builtin_database_row() { return {wk::main_database, wk::main_database_name}; }
@@ -154,6 +157,12 @@ namespace services::disk {
                 {wk::int32_type, "int4", LT::INTEGER},
                 {wk::string_type, "text", LT::TEXT},
                 {wk::oid_type, "oid", LT::OID},
+                {wk::regclass_type, "regclass", LT::REGCLASS},
+                {wk::regtype_type, "regtype", LT::REGTYPE},
+                {wk::regnamespace_type, "regnamespace", LT::REGNAMESPACE},
+                {wk::regrole_type, "regrole", LT::REGROLE},
+                {wk::regproc_type, "regproc", LT::REGPROC},
+                {wk::regprocedure_type, "regprocedure", LT::REGPROCEDURE},
                 {wk::float32_type, "float4", LT::FLOAT},
                 {wk::float64_type, "float8", LT::DOUBLE},
                 {wk::date_type, "date", LT::DATE},
@@ -208,13 +217,15 @@ namespace services::disk {
             return rows;
         }
 
-        std::vector<proc_seed_row_t> builtin_proc_rows() {
+        // The pseudo-types a built-in's pg_proc rows name (proc_arguments.hpp), as PostgreSQL 18 pg_type.dat has them.
+        std::vector<pseudo_type_seed_row_t> pseudo_type_rows() {
             return {
-                {wk::fn_count, "count"},
-                {wk::fn_sum, "sum"},
-                {wk::fn_avg, "avg"},
-                {wk::fn_min, "min"},
-                {wk::fn_max, "max"},
+                {wk::any_pseudo_type, "any", 4},
+                {wk::anyarray_pseudo_type, "anyarray", -1},
+                {wk::anyelement_pseudo_type, "anyelement", 4},
+                {wk::anyenum_pseudo_type, "anyenum", 4},
+                {wk::anycompatible_pseudo_type, "anycompatible", 4},
+                {wk::anycompatiblearray_pseudo_type, "anycompatiblearray", -1},
             };
         }
     } // namespace
@@ -229,6 +240,12 @@ namespace services::disk {
             warn(log_, "bootstrap: the creation of {} was interrupted; creating the catalog again", sys_dir.string());
             std::filesystem::remove_all(sys_dir, probe_ec);
         }
+#ifdef DEV_MODE
+        if (!probe_ec && !std::filesystem::exists(sys_dir, probe_ec) && !probe_ec &&
+            restore_catalog_template(sys_dir)) {
+            trace(log_, "bootstrap: {} copied from the catalog template", sys_dir.string());
+        }
+#endif
         // A fresh catalog is written with its syncs deferred: every file once, then one fsync each.
         const bool fresh = !probe_ec && !std::filesystem::exists(sys_dir, probe_ec) && !probe_ec;
         if (probe_ec) {
@@ -263,7 +280,7 @@ namespace services::disk {
         auto has_builtin_seed_rows = [](catalog::oid_t tbl_oid) {
             return tbl_oid == catalog::well_known_oid::pg_settings_table || tbl_oid == pg_database_oid ||
                    tbl_oid == pg_namespace_oid_tbl || tbl_oid == pg_type_oid || tbl_oid == pg_proc_oid ||
-                   tbl_oid == pg_cast_oid;
+                   tbl_oid == pg_cast_oid || tbl_oid == wk::pg_authid_table;
         };
 
         auto rows_in_sync = [&](catalog::oid_t tbl_oid) -> std::uint64_t {
@@ -339,25 +356,52 @@ namespace services::disk {
             return needs_seeding;
         };
 
+        // Builtin rows gather here per table and land a chunk at a time: an append costs far more than a row.
+        std::pmr::unordered_map<catalog::oid_t, data_chunk_t> pending_seeds{resource()};
+
         // txn 0: a builtin row is committed the moment it lands, so it needs no commit stamp.
-        auto seed_row = [&](catalog::oid_t tbl_oid, std::string_view tbl_name, components::vector::data_chunk_t& row) {
+        auto append_pending = [&](catalog::oid_t tbl_oid, std::string_view tbl_name) {
+            auto pending = pending_seeds.find(tbl_oid);
+            if (pending == pending_seeds.end()) {
+                return;
+            }
             if (auto seeded = apply_journalled_append(resource(),
                                                       boot_entry(boot, tbl_oid),
                                                       tbl_oid,
                                                       catalog::system_column_attoids(resource(), tbl_oid),
-                                                      row,
+                                                      pending->second,
                                                       components::table::transaction_data::committed());
                 seeded.has_error()) {
                 error(log_,
-                      "bootstrap , builtin row for system table {} oid={} was not written: {}",
+                      "bootstrap , builtin rows for system table {} oid={} were not written: {}",
                       std::string(tbl_name),
                       static_cast<unsigned>(tbl_oid),
                       seeded.error().what.c_str());
             }
+            pending_seeds.erase(pending);
+        };
+
+        // The rows reach the table by the require_seeded that counts them.
+        auto seed_row = [&](catalog::oid_t tbl_oid, std::string_view tbl_name, const data_chunk_t& rows) {
+            constexpr auto capacity = components::vector::DEFAULT_VECTOR_CAPACITY;
+            if (auto full = pending_seeds.find(tbl_oid);
+                full != pending_seeds.end() && full->second.size() + rows.size() > capacity) {
+                append_pending(tbl_oid, tbl_name);
+            }
+            auto& pending = pending_seeds.try_emplace(tbl_oid, resource(), rows.types(), capacity).first->second;
+            for (uint64_t column = 0; column < rows.column_count(); ++column) {
+                components::vector::vector_ops::copy(rows.data[column],
+                                                     pending.data[column],
+                                                     rows.size(),
+                                                     0,
+                                                     pending.size());
+            }
+            pending.set_cardinality(pending.size() + rows.size());
         };
 
         auto require_seeded =
             [&](catalog::oid_t tbl_oid, std::string_view tbl_name, std::uint64_t expected) -> core::error_t {
+            append_pending(tbl_oid, tbl_name);
             const auto seeded = rows_in_sync(tbl_oid);
             if (seeded != expected) {
                 error(log_,
@@ -458,20 +502,20 @@ namespace services::disk {
                             const auto att_type = catalog::pg_attribute_type_of(col.type(), catalog::INVALID_OID);
                             const std::string typspec = catalog::encode_type_spec(col.type());
                             auto row = make_row(resource(), att_def->columns, [&](data_chunk_t& chunk, auto*) {
-                                chunk.set_value(0, 0, attoid);
-                                chunk.set_value(1, 0, def.relation_oid);
-                                chunk.set_value(2, 0, std::string_view{col.name()});
-                                chunk.set_value(3, 0, att_type.atttypid);
-                                chunk.set_value(4, 0, attnum);
-                                chunk.set_value(5, 0, col.is_not_null());
-                                chunk.set_value(6, 0, false); // atthasdefault: system columns carry none
-                                chunk.set_value(7, 0, false); // attisdropped
-                                chunk.set_value(8, 0, std::string_view{typspec});
-                                chunk.set_value(9, 0, std::string_view{});
-                                chunk.set_value(10, 0, std::int64_t{0}); // added_at_commit_id
-                                chunk.set_value(11, 0, std::int64_t{0}); // dropped_at_commit_id
-                                chunk.set_value(catalog::pg_attribute_col::atttypmod, 0, att_type.atttypmod);
-                                chunk.set_value(catalog::pg_attribute_col::attndims, 0, att_type.attndims);
+                                namespace att = catalog::pg_attribute_col;
+                                chunk.set_value(att::attoid, 0, attoid);
+                                chunk.set_value(att::attrelid, 0, def.relation_oid);
+                                chunk.set_value(att::attname, 0, std::string_view{col.name()});
+                                chunk.set_value(att::atttypid, 0, att_type.atttypid);
+                                chunk.set_value(att::attnum, 0, attnum);
+                                chunk.set_value(att::attnotnull, 0, col.is_not_null());
+                                chunk.set_value(att::atthasdefault, 0, false); // system columns carry none
+                                chunk.set_value(att::attisdropped, 0, false);
+                                chunk.set_value(att::atttypspec, 0, std::string_view{typspec});
+                                chunk.set_value(att::added_at_commit_id, 0, std::int64_t{0});
+                                chunk.set_value(att::dropped_at_commit_id, 0, std::int64_t{0});
+                                chunk.set_value(att::atttypmod, 0, att_type.atttypmod);
+                                chunk.set_value(att::attndims, 0, att_type.attndims);
                             });
                             seed_row(pg_attribute_oid, att_def->name, row);
                             ++written;
@@ -726,6 +770,15 @@ namespace services::disk {
             }
         }
 
+        // PostgreSQL's bootstrap superuser: every attribute but the connection limit.
+        if (freshly_created.count(wk::pg_authid_table)) {
+            const catalog::role_attributes_t superuser{true, true, true, true, true, true, true, -1};
+            auto row = catalog::make_pg_authid_row(resource(), wk::bootstrap_role, wk::default_role_name, superuser);
+            const auto* def = catalog::find_system_table(wk::pg_authid_table);
+            seed_row(wk::pg_authid_table, def->name, row);
+            RETURN_IF_ERROR(require_seeded(wk::pg_authid_table, def->name, 1));
+        }
+
         if (freshly_created.count(pg_namespace_oid_tbl)) {
             if (auto* def = catalog::find_system_table(pg_namespace_oid_tbl)) {
                 std::uint64_t written = 0;
@@ -761,6 +814,23 @@ namespace services::disk {
                     seed_row(pg_type_oid, def->name, array_row);
                     ++written;
                 }
+                for (const auto& pseudo : pseudo_type_rows()) {
+                    const catalog::pg_type_attributes_t attributes{pseudo.typlen,
+                                                                   pseudo.typlen > 0,
+                                                                   'p',
+                                                                   'P',
+                                                                   catalog::INVALID_OID,
+                                                                   catalog::INVALID_OID,
+                                                                   catalog::INVALID_OID};
+                    auto row = catalog::make_pg_type_row(resource(),
+                                                         pseudo.oid,
+                                                         std::string{pseudo.name},
+                                                         pg_catalog_ns_oid,
+                                                         {},
+                                                         attributes);
+                    seed_row(pg_type_oid, def->name, row);
+                    ++written;
+                }
                 // Every system table's row type, as PostgreSQL has one for each catalog.
                 for (const auto& table : catalog::all_system_tables()) {
                     auto attributes =
@@ -789,15 +859,19 @@ namespace services::disk {
 
         if (freshly_created.count(pg_proc_oid)) {
             if (auto* def = catalog::find_system_table(pg_proc_oid)) {
+                VALUE_OR_RETURN(const auto procs, catalog::builtin_procs(resource()));
                 std::uint64_t written = 0;
-                for (const auto& frow : builtin_proc_rows()) {
-                    auto row = make_row(resource(), def->columns, [&](data_chunk_t& chunk, auto*) {
-                        chunk.set_value(0, 0, frow.oid);
-                        chunk.set_value(1, 0, frow.name);
-                        chunk.set_value(2, 0, pg_catalog_ns_oid);
-                    });
-                    seed_row(pg_proc_oid, def->name, row);
-                    ++written;
+                for (const auto& proc : procs) {
+                    for (const auto& proc_row : proc.rows) {
+                        // test_proc_arguments pins that every built-in row stays below FIRST_USER_OID.
+                        const catalog::oid_t oid{static_cast<unsigned>(catalog::FIRST_BUILTIN_PROC_OID) +
+                                                 static_cast<std::uint32_t>(written)};
+                        auto row = catalog::make_pg_proc_row(
+                            resource(),
+                            catalog::pg_proc_row_t{oid, proc.name, pg_catalog_ns_oid, -1, &proc_row});
+                        seed_row(pg_proc_oid, def->name, row);
+                        ++written;
+                    }
                 }
                 RETURN_IF_ERROR(require_seeded(pg_proc_oid, def->name, written));
             }
@@ -878,6 +952,9 @@ namespace services::disk {
                                      resource()});
             }
             RETURN_IF_ERROR(sync_directory(resource(), sys_dir));
+#ifdef DEV_MODE
+            publish_catalog_template(sys_dir);
+#endif
         }
         return core::error_t::no_error();
     }
@@ -1208,20 +1285,35 @@ namespace services::disk {
                     continue;
                 }
             }
-            const auto demand = catalog::information_schema_oid_demand();
-            std::vector<catalog::oid_t> oids;
-            oids.reserve(demand);
-            for (std::size_t index = 0; index < demand; ++index) {
-                oids.push_back(oid_gen_.allocate());
+            std::vector<catalog::catalog_write_t> writes;
+            if (any_missing) {
+                const auto demand = catalog::information_schema_oid_demand();
+                std::vector<catalog::oid_t> oids;
+                oids.reserve(demand);
+                while (oids.size() < demand) {
+                    const auto oid = oid_gen_.allocate();
+                    if (oid == catalog::INVALID_OID) {
+                        break;
+                    }
+                    oids.push_back(oid);
+                }
+                if (oids.size() < demand) {
+                    // Refusing the start would leave no way to run the VACUUM that frees oids.
+                    warn(log_,
+                         "bootstrap , missing information_schema views of database {} not added , the oid space is "
+                         "exhausted",
+                         database.name);
+                } else {
+                    VALUE_OR_RETURN(auto batch, catalog::oid_batch_t::make(resource(), std::move(oids), demand));
+                    VALUE_OR_RETURN(writes,
+                                    catalog::build_information_schema_writes(resource(),
+                                                                             database.name,
+                                                                             database.oid,
+                                                                             namespace_oid,
+                                                                             batch,
+                                                                             include));
+                }
             }
-            VALUE_OR_RETURN(auto batch, catalog::oid_batch_t::make(resource(), std::move(oids), demand));
-            VALUE_OR_RETURN(auto writes,
-                            catalog::build_information_schema_writes(resource(),
-                                                                     database.name,
-                                                                     database.oid,
-                                                                     namespace_oid,
-                                                                     batch,
-                                                                     include));
             std::unordered_map<catalog::oid_t, bool> touched;
             if (touched_rewrite) {
                 touched[wk::pg_rewrite_table] = true;
@@ -1269,8 +1361,8 @@ namespace services::disk {
     core::result_wrapper_t<std::uint64_t> manager_disk_t::max_persisted_commit_id_sync(const bootstrap_t& boot) {
         OTB_ZONE_N("disk::bootstrap::max_persisted_commit_id");
         // pg_attribute is the only system table carrying commit-id columns.
-        constexpr std::size_t kAddedAtCol = 10;
-        constexpr std::size_t kDroppedAtCol = 11;
+        constexpr std::size_t kAddedAtCol = catalog::pg_attribute_col::added_at_commit_id;
+        constexpr std::size_t kDroppedAtCol = catalog::pg_attribute_col::dropped_at_commit_id;
 
         auto* entry = boot_entry(boot, pg_attribute_oid);
         if (entry == nullptr || entry->storage == nullptr) {
@@ -1756,7 +1848,7 @@ namespace services::disk {
         OTB_ZONE_N("disk::bootstrap::collect_catalog_columns");
         // attnotnull is the storage's NOT NULL: the file's flag is only as new as its last checkpoint.
         namespace att = catalog::pg_attribute_col;
-        // Uses the widest ordinal read below, not a hand-written count — a literal `< 9` once left attdefspec out.
+        // Uses the widest ordinal read below, not a hand-written count.
         constexpr std::uint64_t widest_read = att::dropped_at_commit_id;
         struct catalog_col_t {
             std::int32_t attnum{0};
@@ -1766,6 +1858,7 @@ namespace services::disk {
             uint64_t added_at{0};
             uint64_t dropped_at{components::table::NOT_DELETED_ID};
             bool not_null{false};
+            bool has_default{false};
             // Decoded on resource_, not the scan's local arena, since the value outlives this function.
             std::optional<components::vector::vector_t> default_value;
         };
@@ -1828,6 +1921,8 @@ namespace services::disk {
                     }
                     rc.attnum = chunk.is_null(att::attnum, i) ? 0 : chunk.get_value<std::int32_t>(att::attnum, i);
                     rc.not_null = !chunk.is_null(att::attnotnull, i) && chunk.get_value<bool>(att::attnotnull, i);
+                    rc.has_default =
+                        !chunk.is_null(att::atthasdefault, i) && chunk.get_value<bool>(att::atthasdefault, i);
                     std::string typspec;
                     if (!chunk.is_null(att::atttypspec, i)) {
                         auto typspec_v = chunk.get_value<std::string_view>(att::atttypspec, i);
@@ -1856,23 +1951,59 @@ namespace services::disk {
                     if (!rc.name.empty() && !rc.type.has_alias()) {
                         rc.type.set_alias(rc.name);
                     }
-                    // The default is part of the schema: dropping it on load reads NULL until the first INSERT.
-                    if (!chunk.is_null(att::attdefspec, i)) {
-                        auto defspec_v = chunk.get_value<std::string_view>(att::attdefspec, i);
-                        std::string defspec(defspec_v.data(), defspec_v.size());
-                        auto def_ec = catalog::decode_default_spec(resource_, rc.type, defspec, rc.default_value);
-                        if (def_ec.contains_error()) {
+                    raw_by_relid[relid].push_back(std::move(rc));
+                }
+            }
+        }
+        // The default is part of the schema: dropping it on load reads NULL until the first INSERT.
+        if (auto* attrdef_entry = boot_entry(boot, catalog::well_known_oid::pg_attrdef_table);
+            attrdef_entry != nullptr && attrdef_entry->table_storage.table().calculate_size() != 0) {
+            namespace ad = catalog::pg_attrdef_col;
+            auto& attrdef_table = attrdef_entry->table_storage.table();
+            core::pmr::otterbrix_resource scan_resource;
+            std::vector<components::table::storage_index_t> col_indices;
+            col_indices.emplace_back(static_cast<int64_t>(ad::adrelid));
+            col_indices.emplace_back(static_cast<int64_t>(ad::adnum));
+            col_indices.emplace_back(static_cast<int64_t>(ad::adbin));
+            components::table::table_scan_state scan_state(&scan_resource);
+            attrdef_table.initialize_scan(scan_state, col_indices, components::table::transaction_data::committed());
+            auto chunk_types = read_types(attrdef_table, col_indices, &scan_resource);
+            while (true) {
+                components::vector::data_chunk_t chunk(&scan_resource,
+                                                       chunk_types,
+                                                       components::vector::DEFAULT_VECTOR_CAPACITY);
+                attrdef_table.scan(chunk, scan_state);
+                if (chunk.size() == 0) {
+                    break;
+                }
+                for (uint64_t i = 0; i < chunk.size(); ++i) {
+                    if (chunk.is_null(0, i) || chunk.is_null(1, i) || chunk.is_null(2, i)) {
+                        continue;
+                    }
+                    const auto relid = chunk.get_value<catalog::oid_t>(0, i);
+                    auto found = raw_by_relid.find(relid);
+                    if (found == raw_by_relid.end()) {
+                        continue;
+                    }
+                    const auto adnum = chunk.get_value<std::int32_t>(1, i);
+                    for (auto& rc : found->second) {
+                        if (!rc.has_default || rc.attnum != adnum) {
+                            continue;
+                        }
+                        auto decoded =
+                            catalog::decode_adbin(resource_, rc.type, chunk.get_value<std::string_view>(2, i));
+                        if (decoded.has_error()) {
                             auto log = log_;
                             error(log,
                                   "manager_disk_t::collect_catalog_columns_sync: relid={} column '{}' "
-                                  "attdefspec is unreadable: {}",
+                                  "pg_attrdef.adbin is unreadable: {}",
                                   static_cast<unsigned>(relid),
                                   rc.name,
-                                  def_ec.what);
-                            rc.default_value.reset();
+                                  decoded.error().what);
+                            continue;
                         }
+                        rc.default_value.emplace(std::move(decoded.value()));
                     }
-                    raw_by_relid[relid].push_back(std::move(rc));
                 }
             }
         }

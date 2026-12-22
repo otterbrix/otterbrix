@@ -123,6 +123,41 @@ TEST_CASE("logical_plan::pushdown_filter_under_identity_select") {
     REQUIRE(inner->children()[2]->type() == node_type::match_t);
 }
 
+// the same, under an outer select b
+// filter a > ?: pushed down, and the outer node stays with its own select over the derived table
+TEST_CASE("logical_plan::pushdown_filter_under_identity_select_keeps_outer_select") {
+    auto resource = core::pmr::otterbrix_resource();
+    auto data = make_data(&resource, {"a", "b"});
+
+    node_aggregate_ptr inner = make_node_aggregate(&resource, qualified_name_t{db, rel});
+    inner->append_child(data);
+    auto select = make_node_select(&resource);
+    select->append_expression(make_scalar_expression(&resource, scalar_type::get_field, key(&resource, "a")));
+    select->append_expression(make_scalar_expression(&resource, scalar_type::get_field, key(&resource, "b")));
+    inner->append_child(select);
+
+    auto cmp = make_compare_expression(&resource, compare_type::gt, key(&resource, "a"), id_par{1});
+    node_aggregate_ptr outer = make_node_aggregate(&resource, qualified_name_t{db, rel});
+    outer->append_child(inner);
+    outer->append_child(make_node_match(&resource, qualified_name_t{db, rel}, std::move(cmp)));
+    auto outer_select = make_node_select(&resource);
+    outer_select->append_expression(make_scalar_expression(&resource, scalar_type::get_field, key(&resource, "b")));
+    outer->append_child(outer_select);
+
+    node_ptr out = components::planner::optimize(&resource,
+                                                 outer,
+                                                 nullptr,
+                                                 components::graph_execution_context{},
+                                                 index_facts_t{&resource});
+
+    REQUIRE(out == outer);
+    REQUIRE(outer->children().size() == 2);
+    REQUIRE(outer->children()[0] == inner);
+    REQUIRE(outer->children()[1] == outer_select);
+    REQUIRE(inner->children().size() == 3);
+    REQUIRE(inner->children()[2]->type() == node_type::match_t);
+}
+
 // select a as x (renames a)
 // filter x > ?: not pushed (x has no matching input column)
 TEST_CASE("logical_plan::pushdown_filter_skips_renamed_select_output") {

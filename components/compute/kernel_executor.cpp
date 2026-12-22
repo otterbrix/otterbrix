@@ -156,6 +156,9 @@ namespace components::compute::detail {
         // freed memory -- invisible to ASAN inside a pmr pool.
         core::result_wrapper_t<vector_t> execute_batch(const data_chunk_t& inputs) {
             auto output = prepare_vector_output(inputs.size());
+            if (inputs.size() == 0) {
+                return output;
+            }
             if (auto st = kernel().execute(kernel_ctx(), inputs, output); st.contains_error()) {
                 return st;
             }

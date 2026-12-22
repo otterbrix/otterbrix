@@ -386,6 +386,57 @@ namespace components::casts {
                           cast_function_t{&kernels::string_to_oid_cast, &kernels::string_to_oid_try_cast});
         }
 
+        // An oid alias is its oid: it meets an oid as one (implicit), and takes one or an integer when assigned
+        // (PostgreSQL 18's oid -> reg* is implicit too, which would make oid = reg* ambiguous here). Its text is the
+        // catalog's, so text <-> reg* is not a cast: validation lowers it into the type's input / output function.
+        void add_reg_type_casts(cast_registry_t& registry) {
+            const complex_logical_type oid{types::logical_type::OID};
+            const auto add =
+                [&registry](const complex_logical_type& source, const complex_logical_type& target, cast_entry entry) {
+                    [[maybe_unused]] auto error = registry.add(source, target, std::move(entry));
+                    assert(!error.contains_error() && "duplicate default cast registration");
+                };
+            for (const auto reg : {types::logical_type::REGCLASS,
+                                   types::logical_type::REGTYPE,
+                                   types::logical_type::REGNAMESPACE,
+                                   types::logical_type::REGROLE,
+                                   types::logical_type::REGPROC,
+                                   types::logical_type::REGPROCEDURE}) {
+                const complex_logical_type alias{reg};
+                add(alias,
+                    oid,
+                    cast_entry{cast_function_t{&kernels::numeric_cast<uint32_t, uint32_t>, nullptr},
+                               cast_cost{.precision_loss = 0, .footprint = static_cast<uint32_t>(oid.size())},
+                               /*convertable_inplace*/ false});
+                add(oid,
+                    alias,
+                    cast_entry{cast_function_t{&kernels::numeric_cast<uint32_t, uint32_t>, nullptr},
+                               cast_type::assignment,
+                               /*convertable_inplace*/ false});
+                add(complex_logical_type{types::logical_type::INTEGER},
+                    alias,
+                    cast_entry{cast_function_t{&kernels::numeric_cast<int32_t, uint32_t>, nullptr},
+                               cast_type::assignment,
+                               /*convertable_inplace*/ false});
+                add(complex_logical_type{types::logical_type::BIGINT},
+                    alias,
+                    cast_entry{cast_function_t{&kernels::integer_narrow_cast<int64_t, uint32_t>,
+                                               &kernels::integer_narrow_try_cast<int64_t, uint32_t>},
+                               cast_type::assignment,
+                               /*convertable_inplace*/ false});
+                add(alias,
+                    complex_logical_type{types::logical_type::INTEGER},
+                    cast_entry{cast_function_t{&kernels::numeric_cast<uint32_t, int32_t>, nullptr},
+                               cast_type::assignment,
+                               /*convertable_inplace*/ false});
+                add(alias,
+                    complex_logical_type{types::logical_type::BIGINT},
+                    cast_entry{cast_function_t{&kernels::numeric_cast<uint32_t, int64_t>, nullptr},
+                               cast_type::assignment,
+                               /*convertable_inplace*/ false});
+            }
+        }
+
         template<typename From, typename To>
         void add_datetime_widening(cast_registry_t& registry) {
             complex_logical_type source{types::to_logical_type<From>()};
@@ -560,6 +611,7 @@ namespace components::casts {
                                double>(registry);
 
         add_oid_casts(registry);
+        add_reg_type_casts(registry);
 
         add_decimal_floating<float>(registry);
         add_decimal_floating<double>(registry);

@@ -118,6 +118,22 @@ namespace components::expressions {
         return expr;
     }
 
+    const scalar_expression_t* aggregate_filter_of(const std::pmr::vector<param_storage>& args) {
+        if (args.empty() || !std::holds_alternative<expression_ptr>(args.back())) {
+            return nullptr;
+        }
+        const auto& last = std::get<expression_ptr>(args.back());
+        if (last == nullptr || last->group() != expression_group::scalar) {
+            return nullptr;
+        }
+        const auto* scalar = static_cast<const scalar_expression_t*>(last.get());
+        return scalar->type() == scalar_type::aggregate_filter ? scalar : nullptr;
+    }
+
+    size_t function_argument_count(const std::pmr::vector<param_storage>& args) {
+        return aggregate_filter_of(args) == nullptr ? args.size() : args.size() - 1;
+    }
+
     scalar_type get_scalar_type(const std::string& key) {
         if (key.empty()) {
             return scalar_type::invalid;

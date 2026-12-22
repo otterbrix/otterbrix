@@ -109,6 +109,14 @@ namespace services::dispatcher {
     // Stamps every resolved FOREIGN KEY's key columns with the registry's assignment casts between its two column
     // types: referencing to referenced for an outgoing check, both ways for a referencing (ON DELETE) lookup.
     // Called once the catalog resolve is done, before anything copies the constraints out of it.
+    // The statement's result answers a reg* value as its text: a validated `root` with a reg* column becomes a
+    // projection of its columns over it, those converted last, so everything under it (ORDER BY, a subquery, a
+    // UNION) sees the oid. `schema` is the root's validated output.
+    [[nodiscard]] core::error_t reg_output_as_text(const validation::validation_context_t& context,
+                                                   components::logical_plan::node_ptr& root,
+                                                   const validation::named_schema& schema,
+                                                   const components::logical_plan::storage_parameters& parameters);
+
     [[nodiscard]] core::error_t resolve_fk_key_casts(std::pmr::memory_resource* resource,
                                                      const components::casts::cast_registry_t& cast_registry,
                                                      catalog_resolves_t& resolves);

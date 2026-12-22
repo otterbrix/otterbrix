@@ -126,6 +126,8 @@ namespace components::table::storage {
     void single_file_block_manager_t::dev_set_file_interposer(file_handle_interposer_t* interposer) {
         dev_file_interposer_ = interposer;
     }
+
+    bool single_file_block_manager_t::dev_file_interposer_installed() { return dev_file_interposer_ != nullptr; }
 #endif
 
     uint64_t single_file_block_manager_t::block_location(uint64_t block_id) const {

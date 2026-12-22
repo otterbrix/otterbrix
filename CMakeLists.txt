@@ -45,6 +45,15 @@ if (DEV_MODE)
     message("DEV_MOD ON")
     add_definitions(-DDEV_MODE)
     enable_testing()
+
+    # delete old temporary files
+    set(OTTERBRIX_TEMP_DIR "/tmp")
+    foreach (temp_var TEMPDIR TEMP TMP TMPDIR)
+        if (DEFINED ENV{${temp_var}} AND NOT "$ENV{${temp_var}}" STREQUAL "")
+            set(OTTERBRIX_TEMP_DIR "$ENV{${temp_var}}")
+        endif ()
+    endforeach ()
+    file(REMOVE_RECURSE "${OTTERBRIX_TEMP_DIR}/otterbrix_catalog_templates")
 endif()
 
 if (ALLOW_BENCHMARK)

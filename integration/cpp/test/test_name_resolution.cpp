@@ -534,18 +534,36 @@ TEST_CASE("name_resolution::type_name::builtin_pg_type_rows") {
         std::uint32_t typarray;
     };
     const std::vector<builtin_t> builtins = {
-        {16, "bool", 1, true, "B", 1000},          {17, "bytea", -1, false, "U", 1001},
-        {20, "int8", 8, true, "N", 1016},          {21, "int2", 2, true, "N", 1005},
-        {23, "int4", 4, true, "N", 1007},          {25, "text", -1, false, "S", 1009},
-        {26, "oid", 4, true, "N", 1028},           {700, "float4", 4, true, "N", 1021},
-        {701, "float8", 8, true, "N", 1022},       {1082, "date", 4, true, "D", 1182},
-        {1083, "time", 8, true, "D", 1183},        {1114, "timestamp", 8, true, "D", 1115},
-        {1184, "timestamptz", 8, true, "D", 1185}, {1186, "interval", 16, false, "T", 1187},
-        {1266, "timetz", 12, false, "D", 1270},    {1700, "numeric", -1, false, "N", 1231},
-        {2950, "uuid", 16, false, "U", 2951},      {8000, "int1", 1, true, "N", 8050},
-        {8001, "uint1", 1, true, "N", 8051},       {8002, "uint2", 2, true, "N", 8052},
-        {8003, "uint4", 4, true, "N", 8053},       {8004, "uint8", 8, true, "N", 8054},
-        {8005, "int16", 16, false, "N", 8055},     {8006, "uint16", 16, false, "N", 8056},
+        {16, "bool", 1, true, "B", 1000},
+        {17, "bytea", -1, false, "U", 1001},
+        {20, "int8", 8, true, "N", 1016},
+        {21, "int2", 2, true, "N", 1005},
+        {23, "int4", 4, true, "N", 1007},
+        {25, "text", -1, false, "S", 1009},
+        {26, "oid", 4, true, "N", 1028},
+        {700, "float4", 4, true, "N", 1021},
+        {701, "float8", 8, true, "N", 1022},
+        {1082, "date", 4, true, "D", 1182},
+        {1083, "time", 8, true, "D", 1183},
+        {1114, "timestamp", 8, true, "D", 1115},
+        {1184, "timestamptz", 8, true, "D", 1185},
+        {1186, "interval", 16, false, "T", 1187},
+        {1266, "timetz", 12, false, "D", 1270},
+        {1700, "numeric", -1, false, "N", 1231},
+        {2950, "uuid", 16, false, "U", 2951},
+        {2205, "regclass", 4, true, "N", 2210},
+        {2206, "regtype", 4, true, "N", 2211},
+        {4089, "regnamespace", 4, true, "N", 4090},
+        {4096, "regrole", 4, true, "N", 4097},
+        {24, "regproc", 4, true, "N", 1008},
+        {2202, "regprocedure", 4, true, "N", 2207},
+        {8000, "int1", 1, true, "N", 8050},
+        {8001, "uint1", 1, true, "N", 8051},
+        {8002, "uint2", 2, true, "N", 8052},
+        {8003, "uint4", 4, true, "N", 8053},
+        {8004, "uint8", 8, true, "N", 8054},
+        {8005, "int16", 16, false, "N", 8055},
+        {8006, "uint16", 16, false, "N", 8056},
     };
     const std::string columns = "SELECT typname, typlen, typbyval, typtype, typcategory, typdelim, typrelid, typelem, "
                                 "typarray, typbasetype, typtypmod FROM pg_catalog.pg_type WHERE oid = ";
@@ -577,10 +595,11 @@ TEST_CASE("name_resolution::type_name::builtin_pg_type_rows") {
         CHECK(array_row.get_value<std::uint32_t>(7, 0) == builtin.oid);
         CHECK(array_row.get_value<std::uint32_t>(8, 0) == 0);
     }
-    // Each built-in type and its array type, each system table's row type and its array type, and each
-    // pg_catalog compatibility view's row type and its array type.
+    // Each built-in type and its array type, each pseudo-type a pg_proc row names, each system table's row type and
+    // its array type, and each pg_catalog compatibility view's row type and its array type.
+    CHECK(run_ok(db, "SELECT oid FROM pg_catalog.pg_type WHERE typtype = 'p';")->size() == 6);
     CHECK(run_ok(db, "SELECT oid FROM pg_catalog.pg_type WHERE typnamespace = 11;")->size() ==
-          2 * builtins.size() + 2 * components::catalog::all_system_tables().size() +
+          2 * builtins.size() + 6 + 2 * components::catalog::all_system_tables().size() +
               2 * components::catalog::pg_catalog_views().size());
     auto pg_class_row = run_ok(db,
                                "SELECT t.oid, t.typtype FROM pg_catalog.pg_class c JOIN pg_catalog.pg_type t "

@@ -32,6 +32,10 @@ namespace components::logical_plan {
         , default_cells_(resource)
         , written_defaults_(resource) {}
 
+    bool node_insert_t::is_catalog_write() const noexcept {
+        return target().collection.t.empty() && components::catalog::is_catalog_table(table_oid());
+    }
+
     std::pmr::vector<expressions::key_t>& node_insert_t::key_translation() { return key_translation_; }
 
     const std::pmr::vector<expressions::key_t>& node_insert_t::key_translation() const { return key_translation_; }

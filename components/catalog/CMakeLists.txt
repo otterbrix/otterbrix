@@ -9,6 +9,7 @@ set(SOURCE_${PROJECT_NAME}
         helpers.cpp
         information_schema.cpp
         place.cpp
+        proc_arguments.cpp
         session_settings.cpp
         settings.cpp
         system_table_schemas.cpp

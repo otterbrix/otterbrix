@@ -516,6 +516,10 @@ namespace services::index {
                 co_await actor_zeta::dispatch(this, &manager_index_t::apply_wal_record_for_index, msg);
                 break;
             }
+            case actor_zeta::msg_id<manager_index_t, &manager_index_t::index_usage>: {
+                co_await actor_zeta::dispatch(this, &manager_index_t::index_usage, msg);
+                break;
+            }
             default:
                 break;
         }
@@ -1412,6 +1416,33 @@ namespace services::index {
             result.emplace_back(oid);
         }
         co_return result;
+    }
+
+    manager_index_t::unique_future<core::result_wrapper_t<std::pmr::vector<index_usage_t>>>
+    manager_index_t::index_usage(session_id_t /*session*/) {
+        std::pmr::vector<index_usage_t> usage{resource_};
+        for (const auto& [table_oid, records] : indexes_per_oid_) {
+            for (const auto& record : records) {
+                uint64_t bytes = 0;
+                std::error_code failure;
+                const auto directory = index_directory(path_db_, table_oid, record.index_oid);
+                std::filesystem::recursive_directory_iterator files{directory, failure};
+                for (; !failure && files != std::filesystem::recursive_directory_iterator{}; files.increment(failure)) {
+                    if (files->is_regular_file(failure)) {
+                        bytes += files->file_size(failure);
+                    }
+                }
+                if (failure) {
+                    std::pmr::string what{"index_usage: the files of index ", resource_};
+                    what.append(std::to_string(static_cast<unsigned>(record.index_oid)));
+                    what.append(" cannot be sized: ");
+                    what.append(failure.message());
+                    co_return core::error_t{core::error_code_t::io_error, std::move(what)};
+                }
+                usage.push_back(index_usage_t{record.index_oid, table_oid, bytes});
+            }
+        }
+        co_return usage;
     }
 
     manager_index_t::unique_future<bool> manager_index_t::indexes_built_at(session_id_t /*session*/,

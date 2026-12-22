@@ -63,30 +63,50 @@ namespace components::execution_dag {
 
     namespace {
 
-        // The positions of the active rows, in order.
-        struct active_rows_t {
-            vector::indexing_vector_t rows;
-            uint64_t count{0};
-        };
-
-        active_rows_t select_active(std::pmr::memory_resource* resource, const bool* active, uint64_t count) {
-            active_rows_t selected{vector::indexing_vector_t(resource, count)};
+        // Writes the positions of the active rows, in order, into `selection` (sized once, to a full chunk) and
+        // returns how many there are.
+        uint64_t select_active(const bool* active, uint64_t count, vector::indexing_vector_t& selection) {
+            assert(count <= vector::DEFAULT_VECTOR_CAPACITY && "a chunk holds at most DEFAULT_VECTOR_CAPACITY rows");
+            if (!selection.is_set()) {
+                selection.reset(vector::DEFAULT_VECTOR_CAPACITY);
+            }
+            uint64_t kept = 0;
             for (uint64_t row = 0; row < count; row++) {
                 if (active[row]) {
-                    selected.rows.set_index(selected.count++, row);
+                    selection.set_index(kept++, row);
                 }
             }
-            return selected;
+            return kept;
+        }
+
+        // The selected rows of `source`, in the one chunk of `holder`: made on first use, cleared and refilled by
+        // every later call.
+        vector::data_chunk_t& pack_active(std::pmr::memory_resource* resource,
+                                          const vector::data_chunk_t& source,
+                                          const vector::indexing_vector_t& selection,
+                                          uint64_t kept,
+                                          std::pmr::vector<vector::data_chunk_t>& holder) {
+            if (holder.empty()) {
+                holder.emplace_back(resource, source.types(), vector::DEFAULT_VECTOR_CAPACITY);
+            }
+            auto& packed = holder.front();
+            packed.reset();
+            if (source.column_count() > 0) {
+                source.copy(packed, selection, kept, 0);
+            }
+            packed.set_cardinality(kept);
+            return packed;
         }
 
         // Puts the packed values back on their rows; every other row is NULL, so nothing reads what it holds.
         void scatter_active(const vector::vector_t& packed,
-                            const active_rows_t& selected,
+                            const vector::indexing_vector_t& selection,
+                            uint64_t kept,
                             uint64_t count,
                             vector::vector_t* target) {
             uint64_t next = 0;
             for (uint64_t row = 0; row < count; row++) {
-                if (next == selected.count || selected.rows.get_index(next) != row) {
+                if (next == kept || selection.get_index(next) != row) {
                     target->set_null(row, true);
                     continue;
                 }
@@ -100,27 +120,39 @@ namespace components::execution_dag {
             }
         }
 
-        // Applies a kernel that knows of no mask to the active rows alone.
+        // Applies a kernel that knows of no mask to the active rows alone. `selection` and the one chunk of
+        // `values_holder` are the node's own, reused chunk after chunk; the kernel's result is the node's output and
+        // is made per chunk, as without a mask.
         template<typename apply_t>
         core::error_t apply_active(std::pmr::memory_resource* resource,
                                    const vector::vector_t& source,
                                    vector::vector_t* target,
                                    const bool* active,
                                    uint64_t count,
+                                   vector::indexing_vector_t& selection,
+                                   std::pmr::vector<vector::data_chunk_t>& values_holder,
                                    const apply_t& apply) {
             if (active == nullptr) {
                 return apply(source, target, count);
             }
-            const auto selected = select_active(resource, active, count);
-            vector::vector_t values(resource, source.type(), selected.count);
-            if (source.type().type() != types::logical_type::NA) {
-                vector::vector_ops::copy(source, values, selected.rows, selected.count, 0, 0);
+            const uint64_t kept = select_active(active, count, selection);
+            if (values_holder.empty()) {
+                values_holder.emplace_back(resource,
+                                           std::pmr::vector<types::complex_logical_type>({source.type()}, resource),
+                                           vector::DEFAULT_VECTOR_CAPACITY);
             }
-            vector::vector_t result(resource, target->type(), selected.count);
-            if (auto error = apply(values, &result, selected.count); error.contains_error()) {
+            auto& packed = values_holder.front();
+            packed.reset();
+            auto& values = packed.data.front();
+            if (source.type().type() != types::logical_type::NA) {
+                vector::vector_ops::copy(source, values, selection, kept, 0, 0);
+            }
+            packed.set_cardinality(kept);
+            vector::vector_t result(resource, target->type(), kept);
+            if (auto error = apply(values, &result, kept); error.contains_error()) {
                 return error;
             }
-            scatter_active(result, selected, count, target);
+            scatter_active(result, selection, kept, count, target);
             return core::error_t::no_error();
         }
 
@@ -131,7 +163,9 @@ namespace components::execution_dag {
                              slot_id_t input,
                              slot_id_t output)
         : execution_node_t(resource, slot_list_t({input}, resource), slot_list_t({output}, resource))
-        , kind_(kind) {}
+        , kind_(kind)
+        , active_selection_(resource)
+        , active_values_(resource) {}
 
     core::error_t cast_node_t::process(const graph_execution_context& context, uint64_t count) {
         const auto apply = [&](const vector::vector_t& values, vector::vector_t* result, uint64_t rows) {
@@ -143,9 +177,23 @@ namespace components::execution_dag {
             vector::vector_t flat(resource(), source.type(), false, false, 0);
             flat.reference(source);
             flat.flatten(count);
-            return apply_active(resource(), flat, &output(0), active_rows(), count, apply);
+            return apply_active(resource(),
+                                flat,
+                                &output(0),
+                                active_rows(),
+                                count,
+                                active_selection_,
+                                active_values_,
+                                apply);
         }
-        return apply_active(resource(), source, &output(0), active_rows(), count, apply);
+        return apply_active(resource(),
+                            source,
+                            &output(0),
+                            active_rows(),
+                            count,
+                            active_selection_,
+                            active_values_,
+                            apply);
     }
 
     core::error_t cast_node_t::validate() const {
@@ -160,7 +208,9 @@ namespace components::execution_dag {
         return core::error_t::no_error();
     }
 
-    core::result_wrapper_t<uint64_t> function_node_t::select_distinct(vector::data_chunk_t& arguments, uint64_t count) {
+    core::result_wrapper_t<uint64_t> function_node_t::select_distinct(vector::data_chunk_t& arguments,
+                                                                      core::span<const uint32_t> groups) {
+        const uint64_t count = groups.size();
         if (!distinct_states_) {
             distinct_states_.emplace(resource(), compute::aggregate_state_of<value_set_t>());
         }
@@ -180,7 +230,7 @@ namespace components::execution_dag {
         const uint64_t pending_chunk = distinct_values_.size();
         uint64_t kept = 0;
         for (uint64_t row = 0; row < count; row++) {
-            const uint32_t group = group_ids_[row];
+            const uint32_t group = groups[row];
             auto& set = sets.at<value_set_t>(group);
             const uint64_t hash = hash_data[constant_hash ? 0 : row];
             const auto range = set.equal_range(hash);
@@ -202,14 +252,22 @@ namespace components::execution_dag {
         return kept;
     }
 
-    vector::data_chunk_t function_node_t::argument_chunk(uint64_t count) const {
-        vector::data_chunk_t arguments(resource(),
-                                       std::pmr::vector<types::complex_logical_type>{resource()},
-                                       count > 0 ? count : 1);
-        arguments.data.reserve(input_indices_.size());
-        for (size_t position = 0; position < input_indices_.size(); position++) {
-            arguments.data.emplace_back(input(position));
+    vector::data_chunk_t& function_node_t::bind_arguments(uint64_t count) {
+        if (arguments_.empty()) {
+            // No column of its own: every column references an input.
+            arguments_.emplace_back(resource(),
+                                    std::pmr::vector<types::complex_logical_type>{resource()},
+                                    vector::DEFAULT_VECTOR_CAPACITY);
+            arguments_.front().data.reserve(input_indices_.size());
+            for (size_t position = 0; position < input_indices_.size(); position++) {
+                arguments_.front().data.emplace_back(input(position));
+            }
+        } else {
+            for (size_t position = 0; position < input_indices_.size(); position++) {
+                arguments_.front().data[position].reference(input(position));
+            }
         }
+        auto& arguments = arguments_.front();
         arguments.set_cardinality(count);
         // TODO: function kernel accept only flat vectors for now
         arguments.flatten();
@@ -220,8 +278,12 @@ namespace components::execution_dag {
         if (executor_) {
             return core::error_t::no_error();
         }
-        auto arguments = argument_chunk(0);
-        auto executor = function_->make_executor(resource(), arguments.types(), nullptr, context_);
+        std::pmr::vector<types::complex_logical_type> types(resource());
+        types.reserve(input_indices_.size());
+        for (size_t position = 0; position < input_indices_.size(); position++) {
+            types.push_back(input(position).type());
+        }
+        auto executor = function_->make_executor(resource(), types, nullptr, context_);
         if (executor.has_error()) {
             return executor.error();
         }
@@ -324,14 +386,18 @@ namespace components::execution_dag {
                                      slot_id_t right,
                                      slot_id_t output)
         : execution_node_t(resource, slot_list_t({left, right}, resource), slot_list_t({output}, resource))
-        , op_(op) {}
+        , op_(op)
+        , active_selection_(resource)
+        , active_values_(resource) {}
 
     operator_node_t::operator_node_t(std::pmr::memory_resource* resource,
                                      operators::operator_code op,
                                      slot_id_t operand,
                                      slot_id_t output)
         : execution_node_t(resource, slot_list_t({operand}, resource), slot_list_t({output}, resource))
-        , op_(op) {}
+        , op_(op)
+        , active_selection_(resource)
+        , active_values_(resource) {}
 
     core::error_t operator_node_t::process(const graph_execution_context& context, uint64_t count) {
         if (input_indices_.size() == 2) {
@@ -342,6 +408,8 @@ namespace components::execution_dag {
                             &output(0),
                             active_rows(),
                             count,
+                            active_selection_,
+                            active_values_,
                             [&](const vector::vector_t& values, vector::vector_t* result, uint64_t rows) {
                                 return vector::operations::apply_unary(op_, values, result, context, rows);
                             });
@@ -567,11 +635,14 @@ namespace components::execution_dag {
         , distinct_rows_(resource, vector::DEFAULT_VECTOR_CAPACITY)
         , distinct_groups_(resource)
         , distinct_hashes_(resource, types::logical_type::UBIGINT, distinct ? vector::DEFAULT_VECTOR_CAPACITY : 1)
-        , distinct_values_(resource) {}
+        , distinct_values_(resource)
+        , active_selection_(resource)
+        , active_arguments_(resource)
+        , active_groups_(resource) {}
 
     core::error_t function_node_t::process(const graph_execution_context& context, uint64_t count) {
         context_.set_settings(&context);
-        auto arguments = argument_chunk(count);
+        auto& arguments = bind_arguments(count);
         // The executor is built once and kept, so the accumulators survive across chunks
         if (auto error = ensure_executor(); error.contains_error()) {
             return error;
@@ -587,42 +658,54 @@ namespace components::execution_dag {
                     core::error_code_t::internal_error,
                     std::pmr::string{"execution graph: the accumulators must be reserved before a chunk", resource()});
             }
-            if (!distinct_ || input_indices_.empty()) {
-                return executor_->update(arguments, {group_ids_.data(), count}, states_->states());
+            vector::data_chunk_t* folded = &arguments;
+            core::span<const uint32_t> groups{group_ids_.data(), count};
+            // Under a FILTER mask only the marked rows are folded, each still into its own group.
+            if (const bool* active = active_rows(); active != nullptr) {
+                const uint64_t kept = select_active(active, count, active_selection_);
+                if (kept < count) {
+                    // Reserved once, on the first masked chunk; every later chunk reuses it.
+                    active_groups_.reserve(vector::DEFAULT_VECTOR_CAPACITY);
+                    active_groups_.clear();
+                    for (uint64_t position = 0; position < kept; ++position) {
+                        active_groups_.push_back(group_ids_[active_selection_.get_index(position)]);
+                    }
+                    folded = &pack_active(resource(), arguments, active_selection_, kept, active_arguments_);
+                    groups = {active_groups_.data(), kept};
+                }
             }
-            auto kept = select_distinct(arguments, count);
+            if (!distinct_ || input_indices_.empty()) {
+                return executor_->update(*folded, groups, states_->states());
+            }
+            auto kept = select_distinct(*folded, groups);
             if (kept.has_error()) {
                 return kept.error();
             }
-            vector::data_chunk_t unique(resource(), arguments.types(), kept.value() > 0 ? kept.value() : 1);
-            arguments.copy(unique, distinct_rows_, kept.value(), 0);
+            if (kept.value() == 0) {
+                return core::error_t::no_error();
+            }
+            vector::data_chunk_t unique(resource(), folded->types(), kept.value());
+            folded->copy(unique, distinct_rows_, kept.value(), 0);
             unique.set_cardinality(kept.value());
             if (auto error = executor_->update(unique, {distinct_groups_.data(), kept.value()}, states_->states());
                 error.contains_error()) {
                 return error;
             }
-            if (kept.value() > 0) {
-                distinct_values_.push_back(std::move(unique));
-            }
+            distinct_values_.push_back(std::move(unique));
             return core::error_t::no_error();
         }
         const bool* active = active_rows();
-        auto selected = active_rows_t{vector::indexing_vector_t(resource()), count};
-        if (active != nullptr) {
-            selected = select_active(resource(), active, count);
-        }
-        const bool packs = selected.count < count;
-        if (packs) {
-            vector::data_chunk_t packed(resource(), arguments.types(), selected.count);
-            arguments.copy(packed, selected.rows, selected.count, 0);
-            arguments = std::move(packed);
-        }
-        auto result = executor_->execute(arguments);
+        const uint64_t kept = active != nullptr ? select_active(active, count, active_selection_) : count;
+        const bool packs = kept < count;
+        // The kernel reads the packed rows within this call; its result is the node's output, made per chunk.
+        auto& executed =
+            packs ? pack_active(resource(), arguments, active_selection_, kept, active_arguments_) : arguments;
+        auto result = executor_->execute(executed);
         if (result.has_error()) {
             return result.error();
         }
         auto& chunk = result.value();
-        assert(chunk.size() == selected.count);
+        assert(chunk.size() == kept);
         if (chunk.column_count() != output_indices_.size()) {
             return core::error_t(
                 core::error_code_t::internal_error,
@@ -634,7 +717,7 @@ namespace components::execution_dag {
                 continue;
             }
             vector::vector_t scattered(resource(), chunk.data[position].type(), count);
-            scatter_active(chunk.data[position], selected, count, &scattered);
+            scatter_active(chunk.data[position], active_selection_, kept, count, &scattered);
             output(position).reference(scattered);
         }
         return core::error_t::no_error();
@@ -1245,7 +1328,8 @@ namespace components::execution_dag {
         // What no row asks for is not computed; what is the same for every row is computed when any row asks.
         bool any_active = true;
         node->set_active_rows(nullptr);
-        if (constraint != invalid_slot && !node->input_indices().empty()) {
+        // A reduction without inputs (count(*) FILTER) still folds only the rows its mask marks.
+        if (constraint != invalid_slot && (!node->input_indices().empty() || node->reduces())) {
             const bool* mask = data_storage_[constraint].data<bool>();
             const bool constant_mask = slot_sizes_[constraint] == unconstrained_rows;
             const uint64_t mask_rows = constant_mask ? uint64_t{1} : slot_sizes_[constraint];

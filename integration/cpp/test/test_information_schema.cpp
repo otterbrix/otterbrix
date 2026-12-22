@@ -22,13 +22,14 @@ namespace {
 TEST_CASE("integration::cpp::information_schema::views_are_in_pg_class") {
     session_sql::fixture_t db("test_information_schema/pg_class");
     const otterbrix::session_id_t session;
-    CHECK(db.strings(session, views_of_main) == strings{"columns", "schemata", "tables"});
+    CHECK(db.strings(session, views_of_main) ==
+          strings{"columns", "key_column_usage", "referential_constraints", "schemata", "table_constraints", "tables"});
     // Main's views take FIRST_INFORMATION_SCHEMA_OID + their position: a new view is appended, so the
     // views an existing catalog already holds keep their OIDs.
     CHECK(db.ints(session,
                   "SELECT CAST(c.oid AS bigint) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = "
                   "c.relnamespace WHERE n.nspname = 'information_schema' AND n.nspdatabase = 5 AND c.relkind = 'v' "
-                  "ORDER BY c.oid;") == ints{12001, 12012, 12060});
+                  "ORDER BY c.oid;") == ints{12001, 12012, 12060, 12076, 12091, 12104});
     CHECK(db.strings(session,
                      "SELECT a.attname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = "
                      "a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspdatabase = 5 AND "
@@ -99,7 +100,7 @@ TEST_CASE("integration::cpp::information_schema::go_with_a_rolled_back_database"
     db.ok(session, "ROLLBACK;");
     CHECK(db.ints(session,
                   "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = "
-                  "c.relnamespace WHERE n.nspname = 'information_schema';") == ints{3});
+                  "c.relnamespace WHERE n.nspname = 'information_schema';") == ints{6});
 }
 
 TEST_CASE("integration::cpp::information_schema::build_information_schema_writes_refuses_a_short_include") {
@@ -160,7 +161,7 @@ TEST_CASE("integration::cpp::information_schema::survive_a_restart") {
     const std::string views = "SELECT CAST(c.oid AS text) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON "
                               "n.oid = c.relnamespace WHERE n.nspname = 'information_schema' ORDER BY c.oid;";
     const auto before = db.strings(session, views);
-    REQUIRE(before.size() == 6);
+    REQUIRE(before.size() == 12);
     db.restart();
     CHECK(db.strings(session, views) == before);
     CHECK(db.strings(session, "SELECT schema_name FROM d2.information_schema.schemata WHERE schema_name = 'public';") ==

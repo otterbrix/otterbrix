@@ -164,6 +164,10 @@ namespace components::operators {
         // it, or beside it, computes a row.
         [[nodiscard]] bool opens_at_start() const noexcept { return opens_at_start_impl(); }
 
+        // Does no further input change what this operator emits: is its LIMIT full? The executor asks after each batch
+        // it pushed, and ends the pipeline's input once an operator below the first write answers true.
+        [[nodiscard]] bool input_satisfied() const noexcept { return input_satisfied_impl(); }
+
         virtual actor_zeta::unique_future<void> await_async_and_resume(pipeline::context_t* ctx);
 
         // Default is `sink`; only a SOURCE or a STREAMING operator needs to override this.
@@ -278,6 +282,7 @@ namespace components::operators {
     private:
         virtual actor_zeta::unique_future<core::error_t> open_impl(pipeline::context_t* ctx);
         virtual bool opens_at_start_impl() const noexcept { return false; }
+        virtual bool input_satisfied_impl() const noexcept { return false; }
         virtual uint64_t flush_row_threshold_impl(uint64_t engine) const noexcept { return engine; }
 
         // Empty: the engine's name for type(), e.g. "Seq Scan", "Hash Join", "Remote Query".

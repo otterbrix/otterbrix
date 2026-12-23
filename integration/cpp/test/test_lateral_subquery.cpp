@@ -637,6 +637,11 @@ TEST_CASE("integration::cpp::lateral_subquery::body_evaluated_per_outer_row") {
         REQUIRE(count_rows("SELECT * FROM s.owners, LATERAL (SELECT items.amount FROM s.items "
                            "WHERE items.owner_id = owners.id LIMIT 1) sub;") == 2);
     }
+    SECTION("limit_over_a_filter_the_scan_does_not_take") {
+        // Expressions on both sides: the filter is otterbrix's own operator above the scan, which counts to the LIMIT.
+        REQUIRE(count_rows("SELECT * FROM s.owners, LATERAL (SELECT items.amount FROM s.items "
+                           "WHERE items.owner_id + 0 = owners.id + 0 LIMIT 1) sub;") == 2);
+    }
     SECTION("union") {
         // owner 1 -> {7}; owner 2 -> {7, 8}
         REQUIRE(count_rows("SELECT * FROM s.owners, LATERAL (SELECT items.amount FROM s.items "

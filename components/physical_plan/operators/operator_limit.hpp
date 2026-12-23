@@ -22,6 +22,9 @@ namespace components::operators {
     // after DISTINCT), so the window is applied once over the fully-merged stream. The
     // ORDER-BY path is untouched: its sort already applies the limit.
     //
+    // Once the window is full it answers input_satisfied(), and the executor ends the pipeline's input, as PostgreSQL's
+    // ExecLimit stops asking its subplan.
+    //
     // The executor's root count-cap re-fires over this already-windowed (<= limit)
     // output as a harmless no-op — it caps the count only.
     class operator_limit_t final : public read_only_operator_t {
@@ -42,6 +45,11 @@ namespace components::operators {
         // (recompute_limits). Every plan-time consumer reads only read_cap() and so never meets an invalid value.
         actor_zeta::unique_future<core::error_t> open_impl(pipeline::context_t* ctx) override;
         bool opens_at_start_impl() const noexcept override { return true; }
+        // A batch first, even for LIMIT 0: finalize builds the typed empty result from its columns. Without a count
+        // end_ is the maximum, so an OFFSET alone is never full.
+        bool input_satisfied_impl() const noexcept override {
+            return opened_ && !shape_.empty() && stream_pos_ >= end_;
+        }
 
         const logical_plan::limit_t limit_;
         // The window [begin_, end_) of stream positions that pass. Set by open_impl once limit_ is valid.

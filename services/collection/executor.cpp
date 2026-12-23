@@ -5761,6 +5761,14 @@ namespace services::collection::executor {
             return core::error_t::no_error();
         };
 
+        // Does an operator below the first write hold a full LIMIT, so that more input changes nothing? A write, and
+        // what is above it, is never asked: no write is cut short.
+        auto input_satisfied = [&]() -> bool {
+            return std::any_of(chain.begin() + static_cast<std::ptrdiff_t>(run.op_start),
+                               chain.begin() + static_cast<std::ptrdiff_t>(run.dml_idx),
+                               [](const ops::operator_t* op) { return op->input_satisfied(); });
+        };
+
         while (run.phase != phase_t::done && have < want) {
             switch (run.phase) {
                 case phase_t::input: {
@@ -5836,6 +5844,14 @@ namespace services::collection::executor {
                             co_await release_source_cursor(resource());
                             co_return flush_err;
                         }
+                        if (input_satisfied()) {
+                            // Under a write the cursor stays open until the write is done: the write names its rows
+                            // by the numbers this scan gave out, which a storage keeps while the scan lives.
+                            if (run.dml_idx == chain.size()) {
+                                co_await release_source_cursor(resource());
+                            }
+                            run.phase = phase_t::finalize;
+                        }
                         break;
                     }
                     // A materialized input: the sink at the bottom, or the operator that ran before this pipeline.
@@ -5852,6 +5868,9 @@ namespace services::collection::executor {
                     if (auto flush_err = co_await maybe_mid_flush(chain, run.dml_idx, ctx);
                         flush_err.contains_error()) {
                         co_return flush_err;
+                    }
+                    if (input_satisfied()) {
+                        run.phase = phase_t::finalize;
                     }
                     break;
                 }
@@ -5891,6 +5910,10 @@ namespace services::collection::executor {
                         if (analyze) {
                             op->record_analyze(op->output() ? count_rows(op->output()->chunks()) : 0, scope.elapsed());
                         }
+                    }
+                    // The source a write kept open under its full LIMIT.
+                    if (chain.front()->holds_open_cursor()) {
+                        co_await chain.front()->release_cursor(ctx);
                     }
                     run.phase = phase_t::done;
                     break;

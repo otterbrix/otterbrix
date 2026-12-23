@@ -35,6 +35,11 @@ namespace components::operators {
         void reset_pipeline_state() noexcept override { stream_limit_total_ = 0; }
 
     private:
+        // With no operator_limit above (UPDATE / DELETE ... LIMIT) this is the only one that knows the LIMIT is full.
+        bool input_satisfied_impl() const noexcept override {
+            return stream_ready_ && !cap_.admits(stream_limit_total_);
+        }
+
         const expressions::expression_ptr expression_;
         const logical_plan::row_cap_t cap_;
 

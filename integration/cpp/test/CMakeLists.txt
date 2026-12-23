@@ -159,6 +159,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_close_session.cpp
         test_udf_cast_in_block.cpp
         test_streaming_cursor.cpp
+        test_limit_stops_its_source.cpp
         test_describe.cpp
         test_host_pushdown.cpp
         test_host_multi_backend.cpp

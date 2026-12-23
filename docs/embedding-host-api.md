@@ -215,6 +215,11 @@ A WHERE over a connection's table is otterbrix's `operator_match` over the scan 
 LIMIT is the scan's `limit` only when no filter stands between. What a backend should filter itself it takes as a
 block (see "Pushdown").
 
+A scan under a full LIMIT is read no further and closed before its end: `storage_close_cursor`, or
+`storage_close_block` for a taken read (`a_filtered_scan_of_a_connection`). An UPDATE / DELETE ... LIMIT writes first
+and closes the scan after the write, so the row numbers it names are those of a scan still open
+(`a_write_to_a_connection_with_a_limit`). ORDER BY, an aggregate and the inputs of a join or a UNION are read whole.
+
 ## Writes
 
 - **INSERT.** otterbrix's own: column list, arity, an assignment cast to every declared type. `storage_append` gets

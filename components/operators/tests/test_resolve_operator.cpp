@@ -37,6 +37,25 @@ TEST_CASE("operators::resolve_operator: matching operand types") {
     REQUIRE_FALSE(resolve_operator(operator_code::add, integer, bigint).has_value());
 }
 
+TEST_CASE("operators::resolve_operator: uuid compares and has no arithmetic") {
+    const complex_logical_type uuid{logical_type::UUID};
+    const auto uuids = complex_logical_type::create_list(logical_type::UUID);
+    for (const auto code : {operator_code::equal,
+                            operator_code::not_equal,
+                            operator_code::less,
+                            operator_code::less_equal,
+                            operator_code::greater,
+                            operator_code::greater_equal}) {
+        CHECK(resolve_operator(code, uuid, uuid).has_value());
+        CHECK(resolve_operator(code, uuids, uuids).has_value());
+        CHECK_FALSE(resolve_operator(code, uuid, complex_logical_type{logical_type::UHUGEINT}).has_value());
+        CHECK_FALSE(resolve_operator(code, uuid, complex_logical_type{logical_type::TEXT}).has_value());
+    }
+    CHECK_FALSE(resolve_operator(operator_code::add, uuid, uuid).has_value());
+    CHECK_FALSE(resolve_operator(operator_code::bit_and, uuid, uuid).has_value());
+    CHECK_FALSE(resolve_operator(operator_code::negate, uuid).has_value());
+}
+
 TEST_CASE("operators::resolve_operator: temporal rules give a result unrelated to the operands") {
     complex_logical_type date{logical_type::DATE};
     complex_logical_type timestamp{logical_type::TIMESTAMP};

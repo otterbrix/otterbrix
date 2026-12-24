@@ -1570,7 +1570,7 @@ namespace components::compute {
     } // namespace
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries pg_current_xact_id (238) .. pg_stat_get_dead_tuples
-    // (246); this stage runs last, after register_definition_functions.
+    // (246); this stage runs after register_definition_functions.
     void register_engine_state_functions(function_registry_t& r) {
         auto* resource = r.resource();
         r.add_builtin(make_transaction_id_func(resource, pg_current_xact_id_name));

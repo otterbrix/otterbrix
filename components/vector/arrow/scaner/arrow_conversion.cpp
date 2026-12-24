@@ -1,6 +1,7 @@
 #include "arrow_conversion.hpp"
 
 #include <components/vector/arrow/arrow_string_view.hpp>
+#include <components/vector/arrow/arrow_uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 #include <components/vector/vector_operations.hpp>
 #include <cstring>
@@ -817,6 +818,19 @@ namespace components::vector::arrow::scaner {
             case types::logical_type::HUGEINT:
             case types::logical_type::UHUGEINT: {
                 direct_conversion(vector, array, chunk_offset, nested_offset, parent_offset);
+                break;
+            }
+            case types::logical_type::UUID: {
+                const auto offset =
+                    get_effective_offset(array, static_cast<int64_t>(parent_offset), chunk_offset, nested_offset);
+                // The buffer promises no 16-byte alignment.
+                const auto* source = arrow_buffer_data<std::byte>(array, 1) + offset * sizeof(types::uint128_t);
+                auto* target = vector.data<types::uint128_t>();
+                for (size_t row = 0; row < size; row++) {
+                    types::uint128_t value;
+                    std::memcpy(&value, source + row * sizeof(value), sizeof(value));
+                    target[row] = swap_uuid_bytes(value);
+                }
                 break;
             }
             case types::logical_type::DATE: {

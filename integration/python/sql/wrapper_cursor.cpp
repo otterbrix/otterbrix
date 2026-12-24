@@ -1,6 +1,7 @@
 #include "wrapper_cursor.hpp"
 #include "wrapper_client.hpp"
 #include <components/vector/vector.hpp>
+#include <util/convert_value.hpp>
 #include <util/util.hpp>
 
 // The bug related to the use of RTTI by the pybind11 library has been fixed: a
@@ -22,6 +23,7 @@ namespace {
 
         switch (leaf.type().type()) {
             case logical_type::UUID:
+                return otterbrix::util::uuid_to_python(leaf.data<uint128_t>()[index]);
             case logical_type::BLOB:
             case logical_type::BIT:
                 return core::error_t{core::error_code_t::unimplemented_yet,

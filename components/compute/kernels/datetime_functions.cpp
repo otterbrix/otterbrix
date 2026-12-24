@@ -1957,6 +1957,18 @@ namespace {
 
 namespace components::compute {
 
+    bool shift_instant(core::date::timestamptz_t instant,
+                       const core::date::interval_t& interval,
+                       const core::date::time_zone_t& zone,
+                       core::date::timestamptz_t* shifted) {
+        int64_t sum = 0;
+        if (!add_interval(instant.value.count(), interval, 1, &zone, &sum)) {
+            return false;
+        }
+        *shifted = core::date::timestamptz_t{core::date::microseconds{sum}};
+        return true;
+    }
+
     // WARNING: the uids must mirror DEFAULT_FUNCTIONS entries 24..28 in function.hpp — a uid is the registration
     // order.
     void register_datetime_functions(function_registry_t& r) {

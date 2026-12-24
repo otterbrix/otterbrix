@@ -166,6 +166,12 @@ TEST_CASE("components::compute::registry::basic") {
                 REQUIRE(fn->fn_arity().varargs == true);
                 REQUIRE(fn->num_kernels() == (name == "random" ? 2 : 3));
                 REQUIRE(fn->volatility() == volatility_t::volatile_);
+            } else if (name == "gen_random_uuid" || name == "uuidv4" || name == "uuidv7") {
+                // uuidv7([shift])
+                REQUIRE(fn->fn_arity().num_args == 0);
+                REQUIRE(fn->fn_arity().varargs == (name == "uuidv7"));
+                REQUIRE(fn->num_kernels() == (name == "uuidv7" ? 2 : 1));
+                REQUIRE(fn->volatility() == volatility_t::volatile_);
             } else if (name == "width_bucket") {
                 REQUIRE(fn->fn_arity().num_args == 4);
                 REQUIRE(fn->fn_arity().varargs == false);

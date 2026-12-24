@@ -12,6 +12,8 @@
 
 namespace otterbrix { namespace util {
 
+    py::object uuid_to_python(components::types::uint128_t value);
+
     // `declared` is the column's type: only a declared DOUBLE changes the answer (an integer or FLOAT cell
     // of such a column comes back as float). Errors are RuntimeErrors.
     py::object cell_to_python(const components::vector::vector_t& column,

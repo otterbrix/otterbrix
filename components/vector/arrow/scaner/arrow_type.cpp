@@ -1,6 +1,8 @@
 #include "arrow_type.hpp"
 #include "arrow_type_extension.hpp"
 
+#include <components/vector/arrow/arrow_uuid.hpp>
+
 #include <charconv>
 
 namespace components::vector::arrow {
@@ -503,6 +505,9 @@ namespace components::vector::arrow {
                                                                          ArrowSchema& schema) {
         auto format = std::string(schema.format);
         arrow_schema_metadata_t schema_metadata(schema.metadata);
+        if (schema_metadata.extension_name() == ARROW_UUID_EXTENSION && format == ARROW_UUID_FORMAT) {
+            return std::make_unique<arrow_type>(types::logical_type::UUID);
+        }
 
         return type_from_format(resource, schema, format);
     }

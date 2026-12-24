@@ -1285,11 +1285,12 @@ namespace components::sql::transform {
 
     namespace {
         // A target the literal stays unconverted for, the cast over it doing the work: a type the catalog resolves
-        // later, oid, whose casts (PostgreSQL's oidin range included) are the registry's, and a reg* type, whose input
-        // reads the catalog.
+        // later, oid and uuid, whose casts (PostgreSQL's oidin range included) are the registry's, and a reg* type,
+        // whose input reads the catalog.
         bool leaves_literal_to_cast(const types::complex_logical_type& target_type) noexcept {
             return target_type.type() == types::logical_type::UNKNOWN ||
-                   target_type.type() == types::logical_type::OID || types::is_reg_type(target_type.type());
+                   target_type.type() == types::logical_type::OID || target_type.type() == types::logical_type::UUID ||
+                   types::is_reg_type(target_type.type());
         }
 
         using core::date::interval_out_of_range;

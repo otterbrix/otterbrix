@@ -198,8 +198,6 @@ TEST_CASE("components::sql::narrowing::cast_targets_honoured") {
                            R"_(invalid input for a cast to BOOLEAN: 'nope')_");
     TEST_TRANSFORMER_ERROR("SELECT * FROM db.tbl WHERE x = CAST(1.5 AS BOOLEAN);",
                            R"_(invalid input for a cast to BOOLEAN: 1.5)_");
-    TEST_TRANSFORMER_ERROR("SELECT * FROM db.tbl WHERE x = CAST('x' AS UUID);",
-                           R"_(a literal cast to UUID is not supported yet)_");
     TEST_TRANSFORMER_ERROR("SELECT * FROM db.tbl WHERE x = CAST(1.5 AS NUMERIC);",
                            R"_(Incorrect modifiers for DECIMAL, width and scale required)_");
 }

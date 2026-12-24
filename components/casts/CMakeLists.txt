@@ -5,6 +5,8 @@ set(${PROJECT_NAME}_SOURCES
         cast_registry.cpp
         composite_cast.cpp
         default_casts.cpp
+
+        kernels/uuid_cast.cpp
 )
 
 add_library(otterbrix_${PROJECT_NAME}

@@ -10,6 +10,7 @@
 #include <components/casts/cast_registry.hpp>
 #include <components/casts/default_casts.hpp>
 #include <components/catalog/type_display.hpp>
+#include <components/types/uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 
 #include <algorithm>
@@ -353,7 +354,13 @@ namespace otterbrix {
                     return decimal.to_vector(resource);
                 }
                 case python_object_type_t::Uuid: {
-                    return components::vector::make_scalar(resource, py::str(ele).cast<std::string>());
+                    components::types::uint128_t value = 0;
+                    if (!components::types::parse_uuid(py::str(ele).cast<std::string>(), &value)) {
+                        return make_error(core::error_code_t::invalid_text_representation,
+                                          resource,
+                                          "a uuid.UUID whose text is no UUID");
+                    }
+                    return components::vector::make_scalar(resource, complex_logical_type{logical_type::UUID}, value);
                 }
                 case python_object_type_t::String: {
                     return components::vector::make_scalar(resource, ele.cast<std::string>());

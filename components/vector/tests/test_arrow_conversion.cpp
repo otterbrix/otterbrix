@@ -5,6 +5,7 @@
 #include <components/vector/arrow/arrow_appender.hpp>
 #include <components/vector/arrow/arrow_converter.hpp>
 #include <components/vector/arrow/scaner/arrow_conversion.hpp>
+#include <components/vector/arrow/schema_metadata.hpp>
 #include <components/vector/cell_equal.hpp>
 #include <core/date/date_types.hpp>
 
@@ -437,32 +438,87 @@ TEST_CASE("components::vector::arrow_scan::sparse_union_fills_tag_and_active_mem
     CHECK(vec.is_null(2));
 }
 
+TEST_CASE("components::vector::arrow_conversion::uuid") {
+    auto resource = core::pmr::otterbrix_resource();
+    std::pmr::vector<complex_logical_type> types(&resource);
+    types.emplace_back(logical_type::UUID, "id");
+    types.emplace_back(complex_logical_type::create_list(logical_type::UUID, "ids"));
+    constexpr size_t rows = 5;
+    const auto id_of = [](size_t row) { return absl::MakeUint128(0xF0EEBC999C0B4EF8ULL + row, 0xBB6D6BB9BD380A11ULL); };
+
+    data_chunk_t chunk(&resource, types, rows);
+    chunk.set_cardinality(rows);
+    for (size_t row = 0; row < rows; row++) {
+        if (row == 3) {
+            chunk.data[0].set_null(row, true);
+        } else {
+            chunk.set_value(0, row, id_of(row));
+        }
+        chunk.set_value(1, row, std::vector<uint128_t>(row, id_of(row)));
+    }
+
+    ArrowSchema schema;
+    ArrowArray array;
+    REQUIRE_FALSE(to_arrow_schema(&resource, &schema, types).contains_error());
+    REQUIRE_FALSE(to_arrow_array(chunk, &array).contains_error());
+    CHECK(std::string{schema.children[0]->format} == "w:16");
+    CHECK(arrow_schema_metadata_t{schema.children[0]->metadata}.extension_name() == "arrow.uuid");
+    const auto* bytes = static_cast<const uint8_t*>(array.children[0]->buffers[1]);
+    const uint8_t expected[] =
+        {0xF0, 0xEE, 0xBC, 0x99, 0x9C, 0x0B, 0x4E, 0xF8, 0xBB, 0x6D, 0x6B, 0xB9, 0xBD, 0x38, 0x0A, 0x11};
+    CHECK(std::equal(std::begin(expected), std::end(expected), bytes));
+
+    auto table = schema_from_arrow(&resource, &schema);
+    REQUIRE_FALSE(table.has_error());
+    CHECK(table.value().get_types()[0].type() == logical_type::UUID);
+    auto converted = data_chunks_from_arrow(&resource, &array, std::move(table.value()));
+    REQUIRE_FALSE(converted.has_error());
+    auto& result = only_single_chunk(converted.value());
+    REQUIRE(result.size() == rows);
+    for (size_t column = 0; column < types.size(); column++) {
+        for (size_t row = 0; row < rows; row++) {
+            CHECK(cells_equal(chunk.data[column], row, result.data[column], row));
+        }
+    }
+    schema.release(&schema);
+}
+
+TEST_CASE("components::vector::arrow_conversion::fixed-size binary without the uuid extension stays binary") {
+    auto resource = core::pmr::otterbrix_resource();
+    ArrowSchema schema{};
+    schema.format = "w:16";
+    schema.name = "raw";
+    auto type = arrow_logical_type(&resource, schema);
+    REQUIRE_FALSE(type.has_error());
+    CHECK(type.value()->type().type() == logical_type::BLOB);
+}
+
 TEST_CASE("components::vector::to_arrow_schema::unsupported_type_is_an_error") {
     auto resource = core::pmr::otterbrix_resource();
 
     SECTION("top level column") {
         std::pmr::vector<complex_logical_type> types(&resource);
         types.emplace_back(logical_type::INTEGER, "a");
-        types.emplace_back(logical_type::UUID, "u");
+        types.emplace_back(logical_type::REGCLASS, "u");
 
         ArrowSchema schema;
         auto err = to_arrow_schema(&resource, &schema, types);
         REQUIRE(err.contains_error());
         CHECK(err.type == core::error_code_t::unimplemented_yet);
-        CHECK(err.what == "Unsupported Arrow type 54");
+        CHECK(err.what == "Unsupported Arrow type 38");
         CHECK(schema.release == nullptr);
     }
     SECTION("struct field") {
         std::pmr::vector<complex_logical_type> fields(&resource);
         fields.emplace_back(logical_type::INTEGER, "a");
-        fields.emplace_back(logical_type::UUID, "u");
+        fields.emplace_back(logical_type::REGCLASS, "u");
         std::pmr::vector<complex_logical_type> types(&resource);
         types.emplace_back(complex_logical_type::create_struct("s", fields));
 
         ArrowSchema schema;
         auto err = to_arrow_schema(&resource, &schema, types);
         REQUIRE(err.contains_error());
-        CHECK(err.what == "Unsupported Arrow type 54");
+        CHECK(err.what == "Unsupported Arrow type 38");
         CHECK(schema.release == nullptr);
     }
 }
@@ -473,7 +529,7 @@ TEST_CASE("components::vector::to_arrow_array::unsupported_type_is_an_error") {
     SECTION("top level column") {
         std::pmr::vector<complex_logical_type> types(&resource);
         types.emplace_back(logical_type::INTEGER, "a");
-        types.emplace_back(logical_type::UUID, "u");
+        types.emplace_back(logical_type::REGCLASS, "u");
         data_chunk_t chunk(&resource, types, 4);
         chunk.set_cardinality(0);
 
@@ -486,7 +542,7 @@ TEST_CASE("components::vector::to_arrow_array::unsupported_type_is_an_error") {
     }
     SECTION("list element") {
         std::pmr::vector<complex_logical_type> types(&resource);
-        types.emplace_back(complex_logical_type::create_list(logical_type::UUID, "l"));
+        types.emplace_back(complex_logical_type::create_list(logical_type::REGCLASS, "l"));
         data_chunk_t chunk(&resource, types, 4);
         chunk.set_cardinality(0);
 

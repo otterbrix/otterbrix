@@ -179,12 +179,12 @@ TEST_CASE("make_scalar: explicit type keeps alias and uses the type's storage") 
 
 TEST_CASE("make_scalar: UUID is a full 128-bit payload") {
     auto resource = core::pmr::otterbrix_resource();
-    const int128_t id = (int128_t{0x0123456789abcdefLL} << 64) | int128_t{0x1122334455667788ULL};
-    auto built = make_scalar<int128_t>(&resource, complex_logical_type{logical_type::UUID}, id);
+    const uint128_t id = absl::MakeUint128(0xf123456789abcdefULL, 0x1122334455667788ULL);
+    auto built = make_scalar<uint128_t>(&resource, complex_logical_type{logical_type::UUID}, id);
     REQUIRE(built.type().type() == logical_type::UUID);
     REQUIRE(built.get_vector_type() == vector_type::CONSTANT);
     REQUIRE_FALSE(built.is_null(0));
-    REQUIRE(built.get_value<int128_t>(0) == id);
+    REQUIRE(built.get_value<uint128_t>(0) == id);
 }
 
 TEST_CASE("make_null: typed NULL of every type family") {

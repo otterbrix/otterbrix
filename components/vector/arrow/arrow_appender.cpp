@@ -9,6 +9,7 @@
 #include "appender/map_data.hpp"
 #include "appender/string_data.hpp"
 #include "appender/struct_data.hpp"
+#include "arrow_uuid.hpp"
 
 #include <absl/numeric/int128.h>
 
@@ -21,6 +22,15 @@ namespace components::vector::arrow {
     using types::complex_logical_type;
     using types::logical_type;
     using types::physical_type;
+
+    namespace {
+        struct uuid_converter_t : appender::arrow_scalar_converter_t {
+            template<class TGT, class SRC>
+            static TGT operation(SRC input) {
+                return swap_uuid_bytes(input);
+            }
+        };
+    } // namespace
 
     arrow_appender_t::arrow_appender_t(std::pmr::memory_resource* resource,
                                        const std::pmr::vector<complex_logical_type>& types)
@@ -167,6 +177,10 @@ namespace components::vector::arrow {
             case logical_type::UHUGEINT:
                 initialize_appender_templated<appender::arrow_scala_data<absl::uint128>>(append_data);
                 return core::error_t::no_error();
+            case logical_type::UUID:
+                initialize_appender_templated<
+                    appender::arrow_scala_data<absl::uint128, absl::uint128, uuid_converter_t>>(append_data);
+                return core::error_t::no_error();
             case logical_type::UTINYINT:
                 initialize_appender_templated<appender::arrow_scala_data<uint8_t>>(append_data);
                 return core::error_t::no_error();
@@ -281,7 +295,6 @@ namespace components::vector::arrow {
             case logical_type::INTEGER_LITERAL:
             case logical_type::POINTER:
             case logical_type::VALIDITY:
-            case logical_type::UUID:
             case logical_type::TABLE:
             case logical_type::ENUM:
             case logical_type::FUNCTION:

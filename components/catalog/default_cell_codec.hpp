@@ -174,6 +174,9 @@ namespace components::catalog::cell_codec {
             case logical_type::UBIGINT:
                 append_le<uint64_t>(out, cell->data<uint64_t>()[at]);
                 return true;
+            case logical_type::UUID:
+                append_le<types::uint128_t>(out, cell->data<types::uint128_t>()[at]);
+                return true;
             case logical_type::FLOAT:
                 append_le<float>(out, cell->data<float>()[at]);
                 return true;
@@ -306,6 +309,10 @@ namespace components::catalog::cell_codec {
             }
             case logical_type::UBIGINT: {
                 const auto v = read_le<uint64_t>(in, pos, &read_ok);
+                return read_ok ? scalar(v) : fail();
+            }
+            case logical_type::UUID: {
+                const auto v = read_le<types::uint128_t>(in, pos, &read_ok);
                 return read_ok ? scalar(v) : fail();
             }
             case logical_type::FLOAT: {

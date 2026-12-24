@@ -265,6 +265,21 @@ TEST_CASE("index key bytes: HUGEINT is written but never read back") {
     REQUIRE(decoded.error().type == core::error_code_t::data_corruption);
 }
 
+TEST_CASE("index key bytes: UUID") {
+    using components::types::uint128_t;
+    // f0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+    const uint128_t value = absl::MakeUint128(0xF0EEBC999C0B4EF8ULL, 0xBB6D6BB9BD380A11ULL);
+    const bytes_t
+        expected{0x36, 0x11, 0x0A, 0x38, 0xBD, 0xB9, 0x6B, 0x6D, 0xBB, 0xF8, 0x4E, 0x0B, 0x9C, 0x99, 0xBC, 0xEE, 0xF0};
+    pin_scalar<uint128_t>(logical_type::UUID, value, expected);
+
+    const std::string_view stored(reinterpret_cast<const char*>(expected.data()), expected.size());
+    const auto decoded = services::index::decode_key_bytes(arena(), stored);
+    REQUIRE_FALSE(decoded.has_error());
+    REQUIRE(decoded.value().get_value<uint128_t>(0) == value);
+    REQUIRE(services::index::decode_key_bytes(arena(), stored.substr(0, 9)).has_error());
+}
+
 TEST_CASE("index key bytes: UHUGEINT and composite keys have no encoding") {
     {
         components::vector::vector_t keys(arena(), logical_type::UHUGEINT, 1);

@@ -74,6 +74,42 @@ namespace core::date {
             return microseconds{frac};
         }
 
+        // The fraction after a decimal point, as part / whole.
+        struct decimal_fraction_t {
+            absl::int128 part{0};
+            absl::int128 whole{1};
+        };
+
+        // Parse an optional '.ddd', advance pos; digits past the 18th are dropped.
+        inline decimal_fraction_t parse_fraction(std::string_view s, size_t& pos) {
+            decimal_fraction_t result;
+            if (pos >= s.size() || s[pos] != '.')
+                return result;
+            const size_t start = ++pos;
+            for (; pos < s.size() && s[pos] >= '0' && s[pos] <= '9'; ++pos) {
+                if (pos - start < 18) {
+                    result.part = result.part * 10 + (s[pos] - '0');
+                    result.whole *= 10;
+                }
+            }
+            return result;
+        }
+
+        // The fraction of a unit `unit_us` long, to the nearest microsecond (a half rounds down, as PostgreSQL's).
+        inline absl::int128 fraction_of_time(const decimal_fraction_t& fraction, int64_t unit_us) {
+            const absl::int128 scaled = fraction.part * unit_us;
+            return scaled / fraction.whole + (scaled % fraction.whole * 2 > fraction.whole ? 1 : 0);
+        }
+
+        // The fraction of a year, to the nearest month (a half goes to the even one, as PostgreSQL's).
+        inline absl::int128 fraction_of_year(const decimal_fraction_t& fraction) {
+            const absl::int128 scaled = fraction.part * 12;
+            const absl::int128 months_down = scaled / fraction.whole;
+            const absl::int128 twice_left = scaled % fraction.whole * 2;
+            const bool up = twice_left > fraction.whole || (twice_left == fraction.whole && months_down % 2 != 0);
+            return months_down + (up ? 1 : 0);
+        }
+
         inline bool has_tz_offset(std::string_view s, size_t pos) {
             return pos < s.size() && (s[pos] == '+' || s[pos] == '-');
         }
@@ -257,8 +293,10 @@ namespace core::date {
                              std::pmr::string{"invalid INTERVAL literal: " + std::string(literal), resource}};
     }
 
-    // INTERVAL: 'N unit [N unit ...] [HH:MM:SS[.ffffff]]'
+    // INTERVAL: '[+-]N[.f] unit [[+-]N[.f] unit ...] [[+-]HH:MM:SS[.ffffff]] [ago]'
     // Supported units: year/yr, month/mon, week, day, hour, minute/min, second/sec
+    // The fraction of a year is months; of a month (30 days), a week or a day it is days and then time.
+    // A sign is of its own field only; a closing 'ago' turns the sign of the whole interval.
     inline core::result_wrapper_t<interval_t> parse_interval(std::pmr::memory_resource* resource, std::string_view s) {
         absl::int128 total_months = 0, total_days = 0, total_time = 0;
         size_t pos = 0;
@@ -269,41 +307,68 @@ namespace core::date {
             if (pos >= s.size())
                 break;
 
-            if (s[pos] < '0' || s[pos] > '9')
+            if (parsed_any && s.substr(pos, 3) == "ago") {
+                if (s.find_first_not_of(' ', pos + 3) != std::string_view::npos)
+                    return invalid_interval_literal(resource, s);
+                total_months = -total_months;
+                total_days = -total_days;
+                total_time = -total_time;
                 break;
+            }
+
+            int64_t sign = 1;
+            if (s[pos] == '+' || s[pos] == '-') {
+                sign = s[pos] == '-' ? -1 : 1;
+                ++pos;
+                while (pos < s.size() && s[pos] == ' ') ++pos;
+            }
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9')
+                return invalid_interval_literal(resource, s);
 
             int val = 0;
             size_t save = pos;
             if (!detail::parse_uint(s, pos, val))
-                break;
+                return interval_out_of_range(resource, s);
+            const bool has_fraction = pos < s.size() && s[pos] == '.';
+            const auto fraction = detail::parse_fraction(s, pos);
 
             while (pos < s.size() && s[pos] == ' ') ++pos;
 
-            if (pos < s.size() && s[pos] == ':') {
+            if (!has_fraction && pos < s.size() && s[pos] == ':') {
                 pos = save;
                 auto tu = detail::parse_time_us(s, pos);
                 if (!tu)
                     return invalid_interval_literal(resource, s);
-                total_time += tu->count();
+                total_time += sign * tu->count();
                 parsed_any = true;
-                break;
+                continue;
             }
 
+            const auto add_days = [&](int64_t whole_days, int64_t days_a_unit) {
+                const absl::int128 scaled = fraction.part * days_a_unit;
+                const detail::decimal_fraction_t of_day{scaled % fraction.whole, fraction.whole};
+                total_days += sign * (whole_days + scaled / fraction.whole);
+                total_time += sign * detail::fraction_of_time(of_day, 86'400'000'000);
+            };
+            const auto add_time = [&](int64_t unit_us) {
+                total_time += sign * (absl::int128{val} * unit_us + detail::fraction_of_time(fraction, unit_us));
+            };
+
             if (detail::try_keyword(s, pos, "year") || detail::try_keyword(s, pos, "yr")) {
-                total_months += absl::int128{val} * 12;
+                total_months += sign * (absl::int128{val} * 12 + detail::fraction_of_year(fraction));
             } else if (detail::try_keyword(s, pos, "month") || detail::try_keyword(s, pos, "mon")) {
-                total_months += val;
+                total_months += sign * val;
+                add_days(0, 30);
             } else if (detail::try_keyword(s, pos, "week")) {
-                total_days += absl::int128{val} * 7;
+                add_days(int64_t{val} * 7, 7);
             } else if (detail::try_keyword(s, pos, "day")) {
-                total_days += val;
+                add_days(val, 1);
             } else if (detail::try_keyword(s, pos, "hour")) {
-                total_time += int64_t(val) * 3600 * 1'000'000;
+                add_time(3'600'000'000);
             } else if (detail::try_keyword(s, pos, "minute") || detail::try_keyword(s, pos, "min")) {
-                total_time += int64_t(val) * 60 * 1'000'000;
+                add_time(60'000'000);
             } else if (detail::try_keyword(s, pos, "second") || detail::try_keyword(s, pos, "sec")) {
-                total_time += int64_t(val) * 1'000'000;
-                total_time += detail::parse_frac_us(s, pos).count();
+                add_time(1'000'000);
             } else {
                 return invalid_interval_literal(resource, s);
             }
@@ -312,8 +377,11 @@ namespace core::date {
 
         if (!parsed_any)
             return invalid_interval_literal(resource, s);
-        if (total_months > std::numeric_limits<int32_t>::max() || total_days > std::numeric_limits<int32_t>::max() ||
-            total_time > std::numeric_limits<int64_t>::max()) {
+        // The bounds are symmetric, so every interval read from text can be negated.
+        constexpr absl::int128 field_limit = std::numeric_limits<int32_t>::max();
+        constexpr absl::int128 time_limit = std::numeric_limits<int64_t>::max();
+        if (total_months > field_limit || total_months < -field_limit || total_days > field_limit ||
+            total_days < -field_limit || total_time > time_limit || total_time < -time_limit) {
             return interval_out_of_range(resource, s);
         }
         return interval_t{microseconds{static_cast<int64_t>(total_time)},

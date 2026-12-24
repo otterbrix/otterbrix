@@ -1329,7 +1329,25 @@ namespace components::sql::transform {
             }
         }
 
-        // Standard SQL `INTERVAL '<str>' unit`: bare signed integer, or full interval truncated to mask.
+        // The unit a mask of one field names, as parse_interval spells it.
+        std::string_view mask_unit(int32_t mask) {
+            switch (mask) {
+                case INTERVAL_MASK(YEAR):
+                    return "year";
+                case INTERVAL_MASK(MONTH):
+                    return "month";
+                case INTERVAL_MASK(DAY):
+                    return "day";
+                case INTERVAL_MASK(HOUR):
+                    return "hour";
+                case INTERVAL_MASK(MINUTE):
+                    return "minute";
+                default:
+                    return "second";
+            }
+        }
+
+        // Standard SQL `INTERVAL '<str>' unit`: bare signed number, or full interval truncated to mask.
         core::result_wrapper_t<core::date::interval_t>
         parse_masked_interval(std::pmr::memory_resource* resource, std::string_view str, int32_t mask) {
             std::string_view digits = str;
@@ -1345,7 +1363,12 @@ namespace components::sql::transform {
                 return interval_out_of_range(resource, str);
             }
             if (!whole || ec != std::errc{}) {
-                VALUE_OR_RETURN(auto parsed, core::date::parse_interval(resource, str));
+                std::pmr::string text{str, resource};
+                if (str.find('.') != std::string_view::npos &&
+                    str.find_first_not_of("+-.0123456789") == std::string_view::npos) {
+                    text += mask_unit(mask);
+                }
+                VALUE_OR_RETURN(auto parsed, core::date::parse_interval(resource, text));
                 return interval_truncate_to_mask(resource, str, parsed, mask);
             }
             using core::date::days;

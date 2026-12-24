@@ -66,6 +66,15 @@ namespace {
                 }
                 return py::object(std::move(result));
             }
+            case physical_type::ARRAY: {
+                const auto size = leaf.type().extension_as<array_logical_type_extension>()->size();
+                py::tuple result(static_cast<py::ssize_t>(size));
+                for (uint64_t i = 0; i < size; ++i) {
+                    VALUE_OR_RETURN(auto child, from_value(leaf.entry(), index * size + i));
+                    result[i] = child;
+                }
+                return py::object(std::move(result));
+            }
             case physical_type::STRUCT: {
                 py::dict result;
                 const auto& children = leaf.entries();

@@ -137,6 +137,9 @@ namespace otterbrix {
         if (parsed.has_error()) {
             return send_failed_plan(session, parsed.error());
         }
+        if (parsed.value() == nullptr) {
+            return execute_plan(session, components::logical_plan::execution_plan_t{resource()});
+        }
         transformer local_transformer(resource(), query.c_str(), &parser_extensions_);
         if (auto result = local_transformer.transform(*parsed.value()).finalize(); result.has_error()) {
             return send_failed_plan(session, result.error());
@@ -161,7 +164,7 @@ namespace otterbrix {
         if (parsed.has_error()) {
             return send_failed_plan(session, parsed.error());
         }
-        if (nodeTag(parsed.value()) != T_CopyStmt) {
+        if (parsed.value() == nullptr || nodeTag(parsed.value()) != T_CopyStmt) {
             return send_failed_plan(
                 session,
                 core::error_t{core::error_code_t::invalid_parameter,
@@ -187,6 +190,9 @@ namespace otterbrix {
         auto parsed = parse_statement_(&parser_arena, query);
         if (parsed.has_error()) {
             return send_failed_plan(session, parsed.error());
+        }
+        if (parsed.value() == nullptr) {
+            return execute_plan(session, components::logical_plan::execution_plan_t{resource()});
         }
         transformer local_transformer(resource(), query.c_str(), &parser_extensions_);
         auto binder = local_transformer.transform(*parsed.value());
@@ -217,10 +223,7 @@ namespace otterbrix {
         // parser.h: the list may be EMPTY (no statement, not an error) or hold MORE than one --
         // linitial() alone reads past the end on empty and silently drops all but the first.
         if (list_length(parse_tree) == 0) {
-            return core::error_t(core::error_code_t::sql_parse_error,
-                                 std::pmr::string{"the query contains no statement to execute (empty "
-                                                  "input, a comment, or a bare ';') — nothing was executed",
-                                                  resource()});
+            return static_cast<Node*>(nullptr);
         }
         if (list_length(parse_tree) > 1) {
             std::pmr::string msg{"the query contains ", resource()};
@@ -249,6 +252,9 @@ namespace otterbrix {
         auto parsed = parse_statement_(&parser_arena, query);
         if (parsed.has_error()) {
             return send_failed_plan(session, parsed.error());
+        }
+        if (parsed.value() == nullptr) {
+            return execute_plan(session, components::logical_plan::execution_plan_t{resource()});
         }
         transformer local_transformer(resource(), query.c_str(), &parser_extensions_);
         auto binder = local_transformer.transform(*parsed.value());
@@ -318,7 +324,7 @@ namespace otterbrix {
             trace(log_,
                   "wrapper_dispatcher_t::send_plan session: {}, {} ",
                   session.data(),
-                  plan.sub_queries.back()->to_string());
+                  plan.sub_queries.empty() ? "empty" : plan.sub_queries.back()->to_string());
         }
         assert(plan.parameters);
 

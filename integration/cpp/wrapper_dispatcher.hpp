@@ -112,7 +112,7 @@ namespace otterbrix {
         components::sql::parser::parser_extension_registry_t parser_extensions_;
         std::atomic_int i = 0;
 
-        // The one statement of `query`, parsed on `arena`.
+        // The one statement of `query`, parsed on `arena`; nullptr when it holds none (empty, a comment, a bare ';').
         auto parse_statement_(std::pmr::memory_resource* arena, const std::string& query)
             -> core::result_wrapper_t<Node*>;
         auto send_plan(const session_id_t& session, components::logical_plan::execution_plan_t node)

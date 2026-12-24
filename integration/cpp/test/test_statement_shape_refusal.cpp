@@ -18,27 +18,55 @@ namespace {
     std::string error_text(const cursor::cursor_t_ptr& cursor) { return std::string{cursor->get_error().what.c_str()}; }
 } // namespace
 
-TEST_CASE("integration::cpp::statement_shape::no_statement_is_a_named_refusal") {
+TEST_CASE("integration::cpp::statement_shape::no_statement") {
     auto config = test_create_config(integration_fixture_path("test_statement_shape_w3/no_statement"));
     test_clear_directory(config);
     test_spaces space(config);
     auto* dispatcher = space.dispatcher();
+    using session::transaction_status_t;
 
-    for (const char* text : {";", "", "   ", "-- only a comment", "/* only a comment */"}) {
-        auto session = otterbrix::session_id_t();
-        auto cursor = dispatcher->execute_sql(session, text);
-        INFO("query: '" << text << "'");
-        REQUIRE_FALSE(cursor->is_success());
-        CHECK(error_text(cursor).find("no statement") != std::string::npos);
-    }
+    const otterbrix::session_id_t session;
+    const auto run = [&](const char* text) { return dispatcher->execute_sql(session, text); };
+    const auto check_empty = [&](transaction_status_t status) {
+        for (const char* text : {";", "", "   ", ";;", " ; ; ", "-- only a comment", "/* only a comment */;"}) {
+            INFO("query: '" << text << "'");
+            for (const auto& cursor : {run(text),
+                                       dispatcher->execute_sql_with_params(session, text, {}),
+                                       dispatcher->describe_sql(session, text, {})}) {
+                REQUIRE(cursor->is_success());
+                CHECK(cursor->size() == 0);
+                CHECK(cursor->column_count() == 0);
+                CHECK(cursor->parameter_types().empty());
+                CHECK_FALSE(cursor->is_write());
+                CHECK(cursor->transaction_status() == status);
+            }
+        }
+    };
 
-    // The parameterized overload walks the same seam.
-    {
-        auto session = otterbrix::session_id_t();
-        auto cursor = dispatcher->execute_sql_with_params(session, ";", {});
-        REQUIRE_FALSE(cursor->is_success());
-        CHECK(error_text(cursor).find("no statement") != std::string::npos);
-    }
+    check_empty(transaction_status_t::idle);
+    REQUIRE(run("CREATE SCHEMA shapedb;")->is_success());
+    REQUIRE(run("CREATE TABLE shapedb.t (id INT);")->is_success());
+
+    REQUIRE(run("BEGIN;")->is_success());
+    REQUIRE(run("INSERT INTO shapedb.t (id) VALUES (1);")->is_success());
+    check_empty(transaction_status_t::in_transaction);
+    REQUIRE(run("COMMIT;")->is_success());
+    CHECK(run("SELECT id FROM shapedb.t;")->size() == 1);
+
+    REQUIRE(run("BEGIN;")->is_success());
+    REQUIRE(run("SELECT id FROM shapedb.missing;")->is_error());
+    check_empty(transaction_status_t::failed);
+    CHECK(run("SELECT id FROM shapedb.t;")->is_error());
+    REQUIRE(run("ROLLBACK;")->is_success());
+    check_empty(transaction_status_t::idle);
+
+    // Statements beside empty ones still run.
+    CHECK(run("; SELECT id FROM shapedb.t; ;")->size() == 1);
+    CHECK(dispatcher->copy_from(session, ";", "1\n")->is_error());
+
+    dispatcher->close_session(session);
+    const otterbrix::session_id_t other;
+    CHECK(dispatcher->execute_sql(other, ";")->is_success());
 }
 
 TEST_CASE("integration::cpp::statement_shape::multi_statement_is_refused_whole") {

@@ -68,6 +68,33 @@ def test_pyarrow_table_round_trips_through_arrow(conn):
     assert list(result["label"]) == ["p", "q", "r"]
 
 
+@pytest.mark.parametrize("with_null", [False, True])
+@pytest.mark.parametrize("layout", ["binary", "large_binary", "binary_view", "fixed"])
+def test_pyarrow_binary_column(conn, layout, with_null):
+    pa = pytest.importorskip("pyarrow")
+
+    arrow_type = pa.binary(16) if layout == "fixed" else getattr(pa, layout)()
+    values = [bytes(16), b"a\x00b\xff" * 4] + ([None] if with_null else [])
+    result = conn.from_object(pa.table({"v": pa.array(values, type=arrow_type)})).df()
+    assert list(result["v"]) == values
+
+
+def test_pandas_and_polars_binary_column(conn):
+    pa = pytest.importorskip("pyarrow")
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+
+    values = [b"a\x00b", b"", None]
+    arrow_backed = pd.array(values, dtype=pd.ArrowDtype(pa.binary()))
+    frames = [
+        pd.DataFrame({"v": values}),
+        pd.DataFrame({"v": arrow_backed}),
+        pl.DataFrame({"v": values}, schema={"v": pl.Binary}),
+    ]
+    for frame in frames:
+        assert list(conn.from_df(frame).df()["v"]) == values
+
+
 def test_pyarrow_record_batch_longer_than_a_vector(conn):
     pa = pytest.importorskip("pyarrow")
 

@@ -133,7 +133,10 @@ namespace otterbrix { namespace util {
                     return python_string(leaf.data<std::string_view>()[index]);
                 case logical_type::UUID:
                     return uuid_to_python(leaf.data<components::types::uint128_t>()[index]);
-                case logical_type::BLOB:
+                case logical_type::BLOB: {
+                    const auto blob = leaf.data<std::string_view>()[index];
+                    return py::object(py::bytes(blob.data(), blob.size()));
+                }
                 case logical_type::BIT:
                     return make_error(core::error_code_t::unimplemented_yet, r, "Unimplemented type for value access");
                 case logical_type::TIMESTAMP: {

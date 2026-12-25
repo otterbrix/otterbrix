@@ -283,7 +283,8 @@ namespace components::vector {
         validity_.set(row_index, true);
 
         if constexpr (std::is_same_v<value_type, std::string_view>) {
-            assert(type_.type() == types::logical_type::TEXT || type_.type() == types::logical_type::STRING_LITERAL);
+            assert(type_.type() == types::logical_type::TEXT || type_.type() == types::logical_type::STRING_LITERAL ||
+                   type_.type() == types::logical_type::BLOB);
             if (!auxiliary_) {
                 auxiliary_ = std::make_unique<string_vector_buffer_t>(resource());
             }

@@ -22,6 +22,7 @@ set(SOURCE_${PROJECT_NAME}
         arrow/scaner/arrow_conversion.cpp
         arrow/arrow_appender.cpp
         arrow/arrow_converter.cpp
+        arrow/arrow_int128.cpp
         arrow/arrow_uuid.cpp
         arrow/schema_metadata.cpp
         arrow/arrow_wrapper.cpp

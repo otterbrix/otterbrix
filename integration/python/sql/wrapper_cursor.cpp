@@ -24,7 +24,10 @@ namespace {
         switch (leaf.type().type()) {
             case logical_type::UUID:
                 return otterbrix::util::uuid_to_python(leaf.data<uint128_t>()[index]);
-            case logical_type::BLOB:
+            case logical_type::BLOB: {
+                const auto blob = leaf.data<std::string_view>()[index];
+                return py::object(py::bytes(blob.data(), blob.size()));
+            }
             case logical_type::BIT:
                 return core::error_t{core::error_code_t::unimplemented_yet,
                                      std::pmr::string{"Unimplemented type for value access", leaf.resource()}};

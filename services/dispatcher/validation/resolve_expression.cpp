@@ -802,7 +802,8 @@ namespace services::dispatcher::validation {
                     return;
                 }
                 if (complex_logical_type::contains(conversion->result_type(), [](const complex_logical_type& part) {
-                        return part.to_physical_type() == components::types::physical_type::INVALID;
+                        return part.type() == logical_type::BLOB ||
+                               part.to_physical_type() == components::types::physical_type::INVALID;
                     })) {
                     fail(core::error_code_t::unimplemented_yet,
                          message(context_.resource,

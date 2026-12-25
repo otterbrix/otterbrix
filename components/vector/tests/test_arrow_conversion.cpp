@@ -493,6 +493,175 @@ TEST_CASE("components::vector::arrow_conversion::fixed-size binary without the u
     CHECK(type.value()->type().type() == logical_type::BLOB);
 }
 
+TEST_CASE("components::vector::arrow_conversion::int128_and_blob") {
+    auto resource = core::pmr::otterbrix_resource();
+    std::pmr::vector<complex_logical_type> types(&resource);
+    types.emplace_back(logical_type::HUGEINT, "signed");
+    types.emplace_back(logical_type::UHUGEINT, "unsigned");
+    types.emplace_back(logical_type::BLOB, "blob");
+    types.emplace_back(complex_logical_type::create_list(logical_type::HUGEINT, "signed_list"));
+    types.emplace_back(complex_logical_type::create_list(logical_type::BLOB, "blob_list"));
+    constexpr size_t rows = 5;
+    constexpr size_t null_row = 3;
+    const auto wide = absl::MakeInt128(0x1234567890ABCDEF, 0xFEDCBA0987654321ULL);
+    const std::string bytes{"\0\xff middle \0 end\0", 16};
+
+    data_chunk_t chunk(&resource, types, rows);
+    chunk.set_cardinality(rows);
+    for (size_t row = 0; row < rows; row++) {
+        const int128_t number = (row % 2 == 0 ? wide : -wide) + static_cast<int64_t>(row);
+        const std::string_view blob{bytes.data(), bytes.size() - row};
+        if (row == null_row) {
+            for (size_t column = 0; column < 3; column++) {
+                chunk.data[column].set_null(row, true);
+            }
+        } else {
+            chunk.set_value(0, row, number);
+            chunk.set_value(1, row, static_cast<uint128_t>(wide) + row);
+            chunk.set_value(2, row, blob);
+        }
+        chunk.set_value(3, row, std::vector<int128_t>(row, number));
+        chunk.set_value(4, row, std::vector<std::string_view>(row, blob));
+    }
+
+    ArrowSchema schema;
+    ArrowArray array;
+    REQUIRE_FALSE(to_arrow_schema(&resource, &schema, types).contains_error());
+    REQUIRE_FALSE(to_arrow_array(chunk, &array).contains_error());
+    CHECK(std::string{schema.children[0]->format} == "d:38,0");
+    CHECK(std::string{schema.children[1]->format} == "d:38,0");
+    CHECK(std::string{schema.children[2]->format} == "Z");
+
+    auto table = schema_from_arrow(&resource, &schema);
+    REQUIRE_FALSE(table.has_error());
+    for (size_t column = 0; column < types.size(); column++) {
+        CHECK(table.value().get_types()[column] == types[column]);
+    }
+    auto converted = data_chunks_from_arrow(&resource, &array, std::move(table.value()));
+    REQUIRE_FALSE(converted.has_error());
+    auto& result = only_single_chunk(converted.value());
+    REQUIRE(result.size() == rows);
+    for (size_t column = 0; column < types.size(); column++) {
+        for (size_t row = 0; row < rows; row++) {
+            CHECK(result.data[column].is_null(row) == (column < 3 && row == null_row));
+            CHECK(cells_equal(chunk.data[column], row, result.data[column], row));
+        }
+    }
+    CHECK(result.data[2].data<std::string_view>()[0] == bytes);
+    schema.release(&schema);
+}
+
+TEST_CASE("components::vector::arrow_conversion::decimal from another producer stays decimal") {
+    auto resource = core::pmr::otterbrix_resource();
+    ArrowSchema schema{};
+    schema.format = "d:38,0";
+    schema.name = "number";
+    auto type = arrow_logical_type(&resource, schema);
+    REQUIRE_FALSE(type.has_error());
+    CHECK(type.value()->type().type() == logical_type::DECIMAL);
+}
+
+TEST_CASE("components::vector::to_arrow_array::int128_digit_limit") {
+    auto resource = core::pmr::otterbrix_resource();
+    int128_t limit = 1;
+    for (size_t digit = 0; digit < 38; digit++) {
+        limit *= 10;
+    }
+    const auto exports = [&](logical_type type, auto value) {
+        std::pmr::vector<complex_logical_type> types(&resource);
+        types.emplace_back(type, "number");
+        data_chunk_t chunk(&resource, types, 1);
+        chunk.set_cardinality(1);
+        chunk.set_value(0, 0, value);
+        ArrowArray array;
+        const bool exported = !to_arrow_array(chunk, &array).contains_error();
+        CHECK((array.release != nullptr) == exported);
+        if (exported) {
+            array.release(&array);
+        }
+        return exported;
+    };
+    CHECK(exports(logical_type::HUGEINT, int128_t{limit - 1}));
+    CHECK(exports(logical_type::HUGEINT, int128_t{1 - limit}));
+    CHECK_FALSE(exports(logical_type::HUGEINT, int128_t{limit}));
+    CHECK_FALSE(exports(logical_type::HUGEINT, int128_t{-limit}));
+    CHECK_FALSE(exports(logical_type::HUGEINT, absl::Int128Min()));
+    CHECK(exports(logical_type::UHUGEINT, static_cast<uint128_t>(limit - 1)));
+    CHECK_FALSE(exports(logical_type::UHUGEINT, static_cast<uint128_t>(limit)));
+    CHECK_FALSE(exports(logical_type::UHUGEINT, absl::Uint128Max()));
+}
+
+TEST_CASE("components::vector::arrow_conversion::binary_layouts") {
+    auto resource = core::pmr::otterbrix_resource();
+    // Three values of 14 bytes, zero bytes included; the middle row is NULL.
+    constexpr size_t width = 14;
+    const std::string data{"\0first\0value\0\0"
+                           "--------------"
+                           "third\0value\0\xff\0",
+                           3 * width};
+    const uint8_t validity[] = {0b101};
+
+    const auto check = [&](const char* format, std::vector<const void*> buffers) {
+        ArrowSchema child_schema{};
+        child_schema.format = format;
+        child_schema.name = "raw";
+        child_schema.release = [](ArrowSchema*) {};
+        ArrowSchema* schema_children[] = {&child_schema};
+        ArrowSchema schema{};
+        schema.format = "+s";
+        schema.n_children = 1;
+        schema.children = schema_children;
+
+        ArrowArray child{};
+        child.length = 3;
+        child.null_count = 1;
+        child.n_buffers = static_cast<int64_t>(buffers.size());
+        child.buffers = buffers.data();
+        ArrowArray* array_children[] = {&child};
+        ArrowArray array{};
+        array.length = 3;
+        array.n_children = 1;
+        array.children = array_children;
+
+        auto table = schema_from_arrow(&resource, &schema);
+        REQUIRE_FALSE(table.has_error());
+        auto converted = data_chunks_from_arrow(&resource, &array, std::move(table.value()));
+        REQUIRE_FALSE(converted.has_error());
+        auto& result = only_single_chunk(converted.value());
+        const auto& column = result.data[0];
+        REQUIRE(column.type().type() == logical_type::BLOB);
+        CHECK(column.data<std::string_view>()[0] == std::string_view(data).substr(0, width));
+        CHECK(column.is_null(1));
+        CHECK(column.data<std::string_view>()[2] == std::string_view(data).substr(2 * width, width));
+    };
+
+    SECTION("binary") {
+        const int32_t offsets[] = {0, 14, 28, 42};
+        check("z", {validity, offsets, data.data()});
+    }
+    SECTION("large binary") {
+        const int64_t offsets[] = {0, 14, 28, 42};
+        check("Z", {validity, offsets, data.data()});
+    }
+    SECTION("fixed-size binary") { check("w:14", {validity, data.data()}); }
+    SECTION("binary view") {
+        struct view_t {
+            int32_t length;
+            char prefix[4];
+            int32_t buffer_index;
+            int32_t offset;
+        };
+        view_t views[3]{};
+        for (int32_t row = 0; row < 3; row++) {
+            views[row].length = static_cast<int32_t>(width);
+            views[row].offset = row * static_cast<int32_t>(width);
+            std::copy_n(data.data() + views[row].offset, 4, views[row].prefix);
+        }
+        const int64_t buffer_sizes[] = {static_cast<int64_t>(data.size())};
+        check("vz", {validity, views, data.data(), buffer_sizes});
+    }
+}
+
 TEST_CASE("components::vector::to_arrow_schema::unsupported_type_is_an_error") {
     auto resource = core::pmr::otterbrix_resource();
 

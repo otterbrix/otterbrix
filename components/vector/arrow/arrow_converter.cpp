@@ -1,6 +1,7 @@
 #include "arrow_converter.hpp"
 
 #include "arrow_appender.hpp"
+#include "arrow_int128.hpp"
 #include "arrow_uuid.hpp"
 #include "scaner/arrow_conversion.hpp"
 #include "scaner/arrow_type_extension.hpp"
@@ -239,14 +240,24 @@ namespace components::vector::arrow {
                 child.format = ARROW_UUID_FORMAT;
                 return core::error_t::no_error();
             }
+            case logical_type::HUGEINT:
+            case logical_type::UHUGEINT: {
+                arrow_schema_metadata_t metadata;
+                metadata.add_option(ARROW_INT128_TYPE_KEY,
+                                    type.type() == logical_type::HUGEINT ? ARROW_HUGEINT_NAME : ARROW_UHUGEINT_NAME);
+                root_holder.metadata_info.push_back(metadata.serialize_metadata());
+                child.metadata = root_holder.metadata_info.back().get();
+                child.format = ARROW_INT128_FORMAT;
+                return core::error_t::no_error();
+            }
+            case logical_type::BLOB:
+                child.format = "Z";
+                return core::error_t::no_error();
             case logical_type::MAP:
                 return set_arrow_map_format(resource, root_holder, child, type);
             case logical_type::ANY:
             case logical_type::USER:
-            case logical_type::HUGEINT:
             case logical_type::TIME_TZ:
-            case logical_type::BLOB:
-            case logical_type::UHUGEINT:
             case logical_type::BIT:
             case logical_type::STRING_LITERAL:
             case logical_type::REGCLASS:

@@ -132,13 +132,16 @@ _REFUSE = (
 )
 
 
-def test_an_empty_query_is_refused_instead_of_taking_the_process_down(tmp_path):
-    """`execute_internal` called `linitial()` on the parse list without checking
-    it, so an empty statement dereferenced nothing and the process died with
-    SIGSEGV -- after `execute` had already told the caller all was well."""
-    proc = _run_probe(_REFUSE % '""' + "conn.close()\n", tmp_path / "empty_db")
+def test_an_empty_query(tmp_path):
+    """An empty query succeeds with no rows, and the connection keeps working."""
+    body = (
+        'for text in ("", ";", "-- only a comment"):\n'
+        "    assert conn.execute(text).fetchall() == []\n"
+        'assert len(conn.execute("SELECT 1;").fetchall()) == 1\n'
+        "conn.close()\n"
+    )
+    proc = _run_probe(body, tmp_path / "empty_db")
     assert proc.returncode == 0, "process died with %s\n%s" % (proc.returncode, proc.stderr[-2000:])
-    assert "REFUSED:" in proc.stdout, proc.stdout
 
 
 def test_a_statement_on_a_closed_connection_is_refused_instead_of_aborting(tmp_path):

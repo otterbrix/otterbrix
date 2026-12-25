@@ -1091,7 +1091,8 @@ namespace components::vector::arrow::scaner {
                             }
                             auto auxiliary = static_cast<string_vector_buffer_t*>(vector.auxiliary().get());
                             result[row_idx] =
-                                std::string_view(static_cast<char*>(auxiliary->insert(cdata + offset, blob_len)));
+                                std::string_view(static_cast<char*>(auxiliary->insert(cdata + offset, blob_len)),
+                                                 blob_len);
                             offset += blob_len;
                         }
                     }

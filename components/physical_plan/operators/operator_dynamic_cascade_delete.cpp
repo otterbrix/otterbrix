@@ -783,6 +783,11 @@ namespace components::operators {
                     group.names);
             auto marked = co_await std::move(msdf);
             if (marked.has_error()) {
+                // A backend whose tables are already gone has nothing to drop: only their catalog rows are left.
+                if (marked.error().type == core::error_code_t::table_not_exists &&
+                    !group.address.same_storage(ctx->disk_storage())) {
+                    continue;
+                }
                 co_return marked.error();
             }
             if (!marked.value().awaits_publish) {

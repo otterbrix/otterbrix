@@ -363,6 +363,11 @@ namespace host_actor {
             std::lock_guard<std::mutex> guard(state_mutex_);
             prepare_refusal_ = std::move(reason);
         }
+        // The table named connection.database.schema.table goes from the backend without otterbrix.
+        void lose_table(const std::string& name) {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            std::erase_if(tables_, [&name](const table_t& table) { return table.name == name; });
+        }
         // The host keeps its parameters (oid BIGINT, name TEXT) in this otterbrix table: DDL replies bring its rows.
         void set_parameters_table(components::catalog::oid_t table) {
             std::lock_guard<std::mutex> guard(state_mutex_);
@@ -810,6 +815,9 @@ namespace host_actor {
                     co_return refused_name(name.collection.t);
                 }
             }
+            if (std::none_of(oids.begin(), oids.end(), [this](auto oid) { return find(oid) != nullptr; })) {
+                co_return missing(oids.front());
+            }
             disk::ddl_reply_t reply{false, components::host_rows_t{}};
             std::vector<int64_t> dropped;
             for (std::size_t i = 0; i < oids.size(); ++i) {
@@ -904,9 +912,6 @@ namespace host_actor {
             if (!prepare_refusal_.empty()) {
                 co_return core::error_t{core::error_code_t::connection_closed,
                                         std::pmr::string{prepare_refusal_, resource_}};
-            }
-            if (auto found = transactions_.find(ctx.txn.transaction_id); found != transactions_.end()) {
-                found->second.undo.clear();
             }
             co_return core::error_t::no_error();
         }

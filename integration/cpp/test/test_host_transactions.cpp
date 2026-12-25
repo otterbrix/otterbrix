@@ -389,8 +389,45 @@ namespace {
 
 } // namespace
 
-// The WAL refuses the COMMIT's marker after the writing connection prepared: that connection only gets its release,
-// and a connection of the same actor that only read rolls back.
+// The WAL refuses the marker of a DDL the backend already prepared: the backend and the catalog keep what they had,
+// and the same DDL runs afterwards.
+TEST_CASE("integration::cpp::host_transactions::a_refused_marker_undoes_the_backends_ddl") {
+    wal_fault_scope_t fault;
+    host_t host("test_host_transactions/refused_marker_ddl");
+    shop(host);
+    const auto relations = [&host](const std::string& name) {
+        return host.db.ints(any(), "SELECT count(*) FROM pg_catalog.pg_class WHERE relname = '" + name + "';").front();
+    };
+    const auto run_refused = [&](const std::string& sql) {
+        host.backend().clear_journal();
+        fault.plan.fail_writes_from = fault.plan.writes_seen + 1;
+        auto refused = host.db.dispatcher()->execute_sql(any(), sql);
+        fault.plan.fail_writes_from = 0;
+        INFO(sql);
+        REQUIRE(refused->is_error());
+        CHECK(host.backend().journal("prepare") == strings{"prepare 1"});
+        CHECK(host.backend().journal("abort") == strings{"abort 0"});
+        CHECK(host.backend().journal("release").empty());
+        CHECK(host.backend().open_transactions() == 0);
+    };
+
+    run_refused("DROP TABLE m2.shop.public.orders;");
+    CHECK(relations("orders") == 1);
+    CHECK(host.db.ints(any(), "SELECT id FROM m2.shop.public.orders ORDER BY id;") ==
+          std::vector<std::int64_t>{1, 2, 3});
+    host.db.ok(any(), "DROP TABLE m2.shop.public.orders;");
+    CHECK(relations("orders") == 0);
+
+    run_refused("CREATE TABLE m2.shop.public.items (id BIGINT);");
+    CHECK(relations("items") == 0);
+    CHECK_FALSE(host.backend().has_table("m2.shop.public.items"));
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.items (id BIGINT);");
+    CHECK(relations("items") == 1);
+    CHECK(host.backend().has_table("m2.shop.public.items"));
+}
+
+// The WAL refuses the COMMIT's marker after the writing connection prepared: that connection rolls back what it
+// prepared, and so does a connection of the same actor that only read.
 TEST_CASE("integration::cpp::host_transactions::a_refused_marker_rolls_back_a_reader_of_the_writers_actor") {
     wal_fault_scope_t fault;
     host_t host("test_host_transactions/refused_marker", nullptr, {"pg", "pg2=pg"});
@@ -408,6 +445,8 @@ TEST_CASE("integration::cpp::host_transactions::a_refused_marker_rolls_back_a_re
     fault.plan.fail_writes_from = 0;
     REQUIRE(refused->is_error());
     CHECK(host.backend("pg").journal("prepare") == strings{"prepare 1"});
-    CHECK(host.backend("pg").journal("release") == strings{"release"});
-    CHECK(host.backend("pg").journal("abort") == strings{"abort 0"});
+    CHECK(host.backend("pg").journal("release").empty());
+    CHECK(host.backend("pg").journal("abort") == strings{"abort 0", "abort 0"});
+    CHECK(host.backend("pg").rows("pg.db.public.t").empty());
+    CHECK(local_rows(host) == 0);
 }

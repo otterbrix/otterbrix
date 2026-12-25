@@ -86,8 +86,6 @@ namespace components::operators {
         std::uint64_t commit_id_{0};
         services::dispatcher::txn_commit_drain_t drain_;
         commit_checks_t checks_;
-        // The backends whose part already committed (storage_prepare succeeded).
-        std::vector<table::storage_address_t> prepared_participants_;
     };
 
 } // namespace components::operators

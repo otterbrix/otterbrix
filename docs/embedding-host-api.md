@@ -281,7 +281,10 @@ plan: otterbrix's checks first (the name, its levels, RESTRICT), then the backen
   per backend with all its tables, and `stamp_column_dropped` per column, before any catalog row goes. A refusal is
   the statement's, and the catalog is not written (`a_backend_refusal_of_drop_keeps_the_table`).
 - Whether CREATE makes the object on the backend or takes one already there is the host's to decide; otterbrix has
-  no registration of its own. A table gone from the backend is taken away by an ordinary `DROP TABLE`.
+  no registration of its own. A table gone from the backend is taken away by an ordinary `DROP TABLE`: the backend
+  answers `table_not_exists` when it has none of the tables the message names, and their catalog rows go
+  (`a_drop_of_a_table_gone_from_the_backend`). Of a message that names several it drops those it has. An error carries
+  no `rows`: a host with rows of its own to delete answers success with them.
 - Only in autocommit: inside BEGIN or with `autocommit` off it is refused with `unimplemented_yet`, `connection "c"
   only supports DDL in autocommit`, and the backend is not asked (#663).
 - One ALTER TABLE with several subcommands is checked whole before its first message, each subcommand against the
@@ -300,12 +303,17 @@ published and reverted by the transaction's own steps. An autocommit statement i
 - **COMMIT** runs in this order: otterbrix's checks; the disk's prepare; the index's commit of inserts; the
   pg_attribute backfill; `storage_prepare` of every backend that wrote — the last step that may refuse; the WAL commit
   marker; the MVCC publication of the disk's rows; the publish barrier; `storage_release_prepared` to every
-  participant. A refusal before the marker rolls the transaction back: the disk's rows go, `abort_transaction` reaches
-  every participant that was not prepared, and a prepared one gets only its release
-  (`a_backend_refusing_its_commit_refuses_the_transaction`). A transaction that only read a backend sends it its
-  release, and no prepare (`a_reading_transaction_is_released`).
-- **The window of #663.** A backend that prepared has committed its part; when the WAL marker then fails, otterbrix
-  rolls back its own part only, and the backend's outcome is in doubt until #663.
+  participant. A refusal before the marker, or of the marker, rolls the transaction back: the disk's rows go and
+  `abort_transaction` reaches every participant, a prepared one included
+  (`a_backend_refusing_its_commit_refuses_the_transaction`, `a_refused_marker_undoes_the_backends_ddl`). A
+  transaction that only read a backend sends it its release, and no prepare (`a_reading_transaction_is_released`).
+- **`storage_prepare` is a promise, not the commit.** A backend that answers no error can commit its part and can
+  still undo it: `storage_release_prepared` is its commit, `abort_transaction` its rollback (PostgreSQL's PREPARE
+  TRANSACTION, COMMIT PREPARED and ROLLBACK PREPARED). A backend that cannot undo what it prepared (DDL of MySQL)
+  answers the abort with an error, which is logged, and keeps its part: after a CREATE it has a table the catalog does
+  not, after a DROP the catalog has a table it does not, and the same DROP again takes the entry away.
+- **A crash between the prepare and the end** sends the backend neither message: what it prepared stays in doubt until
+  #663.
 - **ROLLBACK** sends `abort_transaction(ctx, 0, tables)` to every participant; **ROLLBACK TO** a savepoint sends
   `abort_transaction(ctx, sub_id, tables)`: the backend undoes the writes of that level and above, and the savepoint
   stays (`a_storage_write_after_a_savepoint_is_rolled_back_to_it`). A statement that fails inside BEGIN leaves its

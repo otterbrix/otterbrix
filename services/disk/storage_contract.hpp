@@ -147,7 +147,8 @@ namespace services::disk {
                             qualified_name_t name,
                             std::vector<components::table::column_definition_t> columns,
                             bool is_computed);
-        // DROP of tables, in the statement; ctx.txn's id stands for the commit until COMMIT.
+        // DROP of tables, in the statement; ctx.txn's id stands for the commit until COMMIT. A backend that has some of
+        // them drops those; table_not_exists says it has none, and their catalog rows go all the same.
         unique_future<core::result_wrapper_t<ddl_reply_t>>
         mark_storage_dropped_many(execution_context_t ctx,
                                   std::pmr::vector<components::catalog::oid_t> table_oids,
@@ -159,14 +160,16 @@ namespace services::disk {
         unique_future<core::result_wrapper_t<ddl_reply_t>> stamp_column_dropped(execution_context_t ctx,
                                                                                 components::catalog::oid_t table_oid,
                                                                                 components::catalog::oid_t attoid);
-        // ctx.txn's COMMIT of `tables`: the last step that may refuse.
+        // ctx.txn is about to commit: the last step that may refuse. A storage that answers no error can commit its part
+        // and can still undo it; the storage_release_prepared or the abort_transaction that follows says which.
         unique_future<core::error_t> storage_prepare(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t> tables);
-        // ctx.txn ended: what it kept for `tables` goes.
+        // ctx.txn ended: a backend commits what it prepared, and what the storage kept for `tables` goes. The disk also
+        // gets it when the COMMIT was refused, before its abort_transaction.
         unique_future<void> storage_release_prepared(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t> tables);
         // ROLLBACK of ctx.txn, ROLLBACK TO one of its savepoints, or the undo of one of its statements: the writes to
-        // `tables` that `from` covers are undone.
+        // `tables` that `from` covers are undone, prepared ones included.
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
                                                        components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);

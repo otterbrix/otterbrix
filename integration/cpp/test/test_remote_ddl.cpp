@@ -157,6 +157,32 @@ TEST_CASE("integration::cpp::remote_ddl::a_backend_refusal_of_drop_keeps_the_tab
     CHECK(relations_named(host, "nodrop1") == 1);
 }
 
+// The backend has none of the tables a DROP names (dropped there by someone else, or by a DROP whose reply was lost):
+// their catalog rows go. One table of a schema missing does not keep the others.
+TEST_CASE("integration::cpp::remote_ddl::a_drop_of_a_table_gone_from_the_backend") {
+    host_t host("test_remote_ddl/drop_gone");
+    registered(host);
+    const auto columns_before = host.db.ints(any(), "SELECT count(*) FROM pg_catalog.pg_attribute;");
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.t2 (id BIGINT);");
+    host.backend().lose_table("m2.shop.public.t2");
+    host.db.ok(any(), "DROP TABLE m2.shop.public.t2;");
+    CHECK(relations_named(host, "t2") == 0);
+    CHECK(host.db.ints(any(), "SELECT count(*) FROM pg_catalog.pg_attribute;") == columns_before);
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.t2 (id BIGINT);");
+    CHECK(host.backend().has_table("m2.shop.public.t2"));
+
+    const auto session = otterbrix::session_id_t();
+    host.db.ok(session, "SET search_path = 'm2.shop.public';");
+    host.db.ok(session, "CREATE SCHEMA s;");
+    host.db.ok(any(), "CREATE TABLE m2.shop.s.here (id BIGINT);");
+    host.db.ok(any(), "CREATE TABLE m2.shop.s.gone (id BIGINT);");
+    host.backend().lose_table("m2.shop.s.gone");
+    host.db.ok(session, "DROP SCHEMA s CASCADE;");
+    CHECK_FALSE(host.backend().has_table("m2.shop.s.here"));
+    CHECK(relations_named(host, "here") == 0);
+    CHECK(relations_named(host, "gone") == 0);
+}
+
 TEST_CASE("integration::cpp::remote_ddl::through_the_place") {
     host_t host("test_remote_ddl/place");
     registered(host);

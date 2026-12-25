@@ -20,13 +20,16 @@ namespace components::expressions {
                           const param_storage& child,
                           const types::complex_logical_type& target,
                           casts::cast_t cast,
-                          casts::cast_kind kind);
+                          casts::cast_kind kind,
+                          bool inserted = false);
 
         const param_storage& child() const noexcept { return child_; }
         param_storage& child() noexcept { return child_; }
 
         const casts::cast_t& cast() const noexcept { return cast_; }
         casts::cast_kind kind() const noexcept { return kind_; }
+        // False for a cast the query spells, true for one the engine placed. Not part of equality or the hash.
+        bool is_inserted() const noexcept { return inserted_; }
 
         void set_cast(casts::cast_t cast) { cast_ = std::move(cast); }
 
@@ -34,6 +37,7 @@ namespace components::expressions {
         param_storage child_;
         casts::cast_t cast_;
         casts::cast_kind kind_;
+        bool inserted_;
 
         hash_t hash_impl() const override;
         std::string to_string_impl() const override;
@@ -46,6 +50,7 @@ namespace components::expressions {
                                              const param_storage& child,
                                              const types::complex_logical_type& target,
                                              casts::cast_t cast,
-                                             casts::cast_kind kind);
+                                             casts::cast_kind kind,
+                                             bool inserted = false);
 
 } // namespace components::expressions

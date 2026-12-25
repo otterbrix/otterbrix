@@ -630,8 +630,12 @@ namespace components::planner::optimizer {
                     param_storage constant{kc->param};
                     if (widening != nullptr) {
                         const auto* cast = static_cast<const cast_expression_t*>(as_expr(*widening).get());
-                        constant = param_storage{expression_ptr(
-                            make_cast_expression(resource, constant, cast->result_type(), cast->cast(), cast->kind()))};
+                        constant = param_storage{expression_ptr(make_cast_expression(resource,
+                                                                                     constant,
+                                                                                     cast->result_type(),
+                                                                                     cast->cast(),
+                                                                                     cast->kind(),
+                                                                                     /*inserted=*/true))};
                     }
                     derived.push_back(kc->key_on_left ? make_compare_expression(resource, kc->op, partner, constant)
                                                       : make_compare_expression(resource, kc->op, constant, partner));

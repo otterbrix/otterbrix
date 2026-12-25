@@ -118,7 +118,8 @@ namespace components::expressions {
                                             clone_param(resource, src->child()),
                                             src->result_type(),
                                             src->cast(),
-                                            src->kind());
+                                            src->kind(),
+                                            src->is_inserted());
                 copy->key() = key_t{src->key(), resource};
                 break;
             }

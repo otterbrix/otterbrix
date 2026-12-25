@@ -128,6 +128,31 @@ TEST_CASE("dispatcher::stamp_scalar_types::mixed_operands_stamp_the_common_targe
     REQUIRE(cast_over(expr->params()[1]) == nullptr);
 }
 
+TEST_CASE("dispatcher::stamp_scalar_types::cast_origin") {
+    auto schema = schema_of({logical_type::INTEGER, logical_type::DOUBLE});
+    components::logical_plan::storage_parameters parameters{resource()};
+
+    // CAST(c0 AS BIGINT) * c1: the query's own cast stays under the one validation places over it.
+    const components::expressions::expression_ptr written{
+        components::expressions::make_cast_expression(resource(),
+                                                      param_storage{column(0)},
+                                                      complex_logical_type{logical_type::BIGINT},
+                                                      components::casts::cast_t{},
+                                                      components::casts::cast_kind::cast)};
+    auto expr = binary(scalar_type::multiply, param_storage{written}, column(1));
+    REQUIRE_FALSE(resolve(expr.get(), schema, parameters).contains_error());
+
+    const auto* placed = cast_over(expr->params()[0]);
+    REQUIRE(placed != nullptr);
+    CHECK(placed->result_type().type() == logical_type::DOUBLE);
+    CHECK(placed->is_inserted());
+    const auto* from_query = cast_over(placed->child());
+    REQUIRE(from_query != nullptr);
+    CHECK(from_query->result_type().type() == logical_type::BIGINT);
+    CHECK(from_query->cast());
+    CHECK_FALSE(from_query->is_inserted());
+}
+
 TEST_CASE("dispatcher::stamp_scalar_types::interior_nodes_are_stamped_too") {
     auto schema = schema_of({logical_type::BIGINT, logical_type::INTEGER, logical_type::DOUBLE});
     components::logical_plan::storage_parameters parameters{resource()};

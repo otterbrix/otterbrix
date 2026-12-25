@@ -4534,7 +4534,8 @@ namespace services::dispatcher {
                                                                               param_storage{expr},
                                                                               target_type,
                                                                               *cast,
-                                                                              components::casts::cast_kind::cast);
+                                                                              components::casts::cast_kind::cast,
+                                                                              /*inserted=*/true);
                             conversion->key() = expr->key();
                             expr = components::expressions::expression_ptr{conversion.get()};
                         }

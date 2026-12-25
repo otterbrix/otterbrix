@@ -100,8 +100,12 @@ namespace services::dispatcher::validation {
             if (!cast) {
                 return;
             }
-            slot = param_storage{
-                expression_ptr{make_cast_expression(resource, slot, target, cast, components::casts::cast_kind::cast)}};
+            slot = param_storage{expression_ptr{make_cast_expression(resource,
+                                                                     slot,
+                                                                     target,
+                                                                     cast,
+                                                                     components::casts::cast_kind::cast,
+                                                                     /*inserted=*/true)}};
         }
 
         class resolver_t {

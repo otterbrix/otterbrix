@@ -828,7 +828,21 @@ namespace components::sql::transform {
                     auto values = pg_ptr_cast<List>(row_it->data)->lst;
                     size_t column_index = 0;
                     for (auto it_value = values.begin(); it_value != values.end(); ++it_value, ++column_index) {
-                        VALUE_OR_RETURN(auto value, get_value(resource_, pg_ptr_cast<Node>(it_value->data)));
+                        auto* cell = pg_ptr_cast<Node>(it_value->data);
+                        VALUE_OR_RETURN(auto value, get_value(resource_, cell));
+                        VALUE_OR_RETURN(const bool waits,
+                                        defer_written_cast(cell, value, global_row, column_index, deferred_cells));
+                        if (waits) {
+                            if (column_index >= chunk.data.size()) {
+                                chunk.data.emplace_back(
+                                    resource_,
+                                    types::complex_logical_type{types::logical_type::NA,
+                                                                "column" + std::to_string(column_index + 1)},
+                                    chunk.capacity());
+                            }
+                            chunk.data[column_index].set_null(chunk_row, true);
+                            continue;
+                        }
                         if (column_index >= chunk.data.size()) {
                             chunk.data.emplace_back(resource_, value.type(), chunk.capacity());
                             // PostgreSQL names unlabeled VALUES columns column1, column2, ... (unaliased
@@ -838,7 +852,7 @@ namespace components::sql::transform {
                             }
                         }
                         auto& column = chunk.data[column_index];
-                        if (value.is_null(0)) {
+                        if (value.type().type() == types::logical_type::NA) {
                             column.set_null(chunk_row, true);
                             continue;
                         }

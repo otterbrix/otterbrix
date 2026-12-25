@@ -11,6 +11,7 @@
 #include "logical_plan/node_insert_on_conflict.hpp"
 #include "logical_plan/node_update.hpp"
 #include "resolve_function.hpp"
+#include "resolve_type.hpp"
 #include "validation/resolve_expression.hpp"
 
 #include <atomic>
@@ -2453,14 +2454,26 @@ namespace services::dispatcher {
                 }
 
                 if (insert_target_relkind == 'g') {
+                    // A column whose cells wait for the cast they spell takes its type from them.
+                    const auto has_no_type = [data_node](const components::vector::vector_t& column,
+                                                         uint64_t position) {
+                        const auto& cells = data_node->deferred_cells();
+                        return column.type().type() == logical_type::NA &&
+                               std::none_of(cells.begin(), cells.end(), [position](const auto& cell) {
+                                   return cell.column == position && cell.written_type.type() != logical_type::NA;
+                               });
+                    };
                     for (auto& chunk : data_node->chunks()) {
                         auto& cols = chunk.data;
                         const bool names_readable = written_column_list != nullptr &&
                                                     written_column_list->key_translation().size() == cols.size();
                         std::string dropped_names;
                         std::size_t dropped_count = 0;
+                        std::vector<components::vector::vector_t> kept;
+                        kept.reserve(cols.size());
                         for (std::size_t i = 0; i < cols.size(); ++i) {
-                            if (cols[i].type().type() != logical_type::NA) {
+                            if (!has_no_type(cols[i], i)) {
+                                kept.push_back(std::move(cols[i]));
                                 continue;
                             }
                             ++dropped_count;
@@ -2474,12 +2487,7 @@ namespace services::dispatcher {
                             dropped_names += written_column_list->key_translation()[i].as_string();
                             dropped_names += '"';
                         }
-                        cols.erase(std::remove_if(cols.begin(),
-                                                  cols.end(),
-                                                  [](const components::vector::vector_t& c) {
-                                                      return c.type().type() == logical_type::NA;
-                                                  }),
-                                   cols.end());
+                        cols = std::move(kept);
                         if (dropped_count != 0 && names_readable) {
                             result = core::error_t(
                                 core::error_code_t::indeterminate_datatype,
@@ -2516,42 +2524,98 @@ namespace services::dispatcher {
         return core::error_t::no_error();
     }
 
+    // The type of the column's rows, then the type of each cell of it that waits.
+    [[nodiscard]] static std::pmr::vector<complex_logical_type>
+    values_column_types(std::pmr::memory_resource* resource, const node_data_t& values, uint64_t column) {
+        std::pmr::vector<complex_logical_type> types(resource);
+        types.push_back(values.data_chunk().data[column].type());
+        for (const auto& cell : values.deferred_cells()) {
+            if (cell.column == column) {
+                types.push_back(cell.value.type());
+            }
+        }
+        return types;
+    }
+
+    // The column and its waiting cells take the common type of `types`, its values_column_types.
+    [[nodiscard]] static core::error_t settle_values_column(const validation::validation_context_t& context,
+                                                            node_data_t* values,
+                                                            uint64_t column,
+                                                            const std::pmr::vector<complex_logical_type>& types) {
+        auto common = context.cast_registry.find_best_common_type(std::span<const complex_logical_type>{types});
+        if (!common.has_value()) {
+            std::string listed;
+            for (const auto& type : types) {
+                listed += (listed.empty() ? "" : ", ") + components::catalog::format_type_be(type, false);
+            }
+            return core::error_t(core::error_code_t::datatype_mismatch,
+                                 std::pmr::string{"VALUES column " + std::to_string(column + 1) +
+                                                      " holds types that cannot be matched: " + listed,
+                                                  context.resource});
+        }
+        size_t input = 1;
+        for (auto& cell : values->deferred_cells()) {
+            if (cell.column == column) {
+                cell.cast = std::move(common->casts[input++]);
+            }
+        }
+        return values->settle_column(column, common->type, common->casts[0], context.execution_context);
+    }
+
     [[nodiscard]] static core::error_t settle_values_columns(const validation::validation_context_t& context,
                                                              node_data_t* values) {
-        auto* resource = context.resource;
         auto column_count = values->data_chunk().column_count();
         for (uint64_t column = 0; column < column_count; ++column) {
-            const auto& written = values->data_chunk().data[column].type();
-            std::pmr::vector<complex_logical_type> types(resource);
-            types.push_back(written);
-            for (const auto& cell : values->deferred_cells()) {
-                if (cell.column == column) {
-                    types.push_back(cell.value.type());
-                }
-            }
-            if (types.size() == 1 && written.type() != logical_type::STRING_LITERAL) {
+            const auto types = values_column_types(context.resource, *values, column);
+            if (types.size() == 1 && types.front().type() != logical_type::STRING_LITERAL) {
                 continue;
             }
-            auto common = context.cast_registry.find_best_common_type(std::span<const complex_logical_type>{types});
-            if (!common.has_value()) {
-                std::string listed;
-                for (const auto& type : types) {
-                    listed += (listed.empty() ? "" : ", ") + components::catalog::format_type_be(type, false);
-                }
-                return core::error_t(core::error_code_t::datatype_mismatch,
-                                     std::pmr::string{"VALUES column " + std::to_string(column + 1) +
-                                                          " holds types that cannot be matched: " + listed,
-                                                      resource});
+            RETURN_IF_ERROR(settle_values_column(context, values, column, types));
+        }
+        return core::error_t::no_error();
+    }
+
+    // Applies the casts the cells spell. A column of one type, or of numbers only, then takes its type here, as the
+    // transformer gives it one when every cell is a constant; any other column waits as it does without them.
+    [[nodiscard]] static core::error_t apply_written_casts(const validation::validation_context_t& context,
+                                                           node_data_t* values) {
+        auto* resource = context.resource;
+        std::pmr::vector<uint64_t> columns(resource);
+        for (auto& cell : values->deferred_cells()) {
+            if (cell.written_type.type() == logical_type::NA) {
+                continue;
             }
-            size_t input = 1;
-            for (auto& cell : values->deferred_cells()) {
-                if (cell.column == column) {
-                    cell.cast = std::move(common->casts[input++]);
-                }
+            auto target = std::exchange(cell.written_type, complex_logical_type{});
+            resolve_one_type(target, context.resolves);
+            columns.push_back(cell.column);
+            VALUE_OR_RETURN(
+                auto cast,
+                validation::resolve_written_cast(resource, context.cast_registry, cell.value.type(), target));
+            components::vector::vector_t converted(resource, target, 1);
+            RETURN_IF_ERROR(cast(cell.written_kind,
+                                 components::vector::make_flat_copy(resource, cell.value, 1),
+                                 &converted,
+                                 context.execution_context,
+                                 1));
+            cell.value = std::move(converted);
+        }
+        std::sort(columns.begin(), columns.end());
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        for (const auto column : columns) {
+            const auto types = values_column_types(resource, *values, column);
+            const auto& first_cell = types[1];
+            const bool one_type = std::all_of(types.begin(), types.end(), [&first_cell](const auto& type) {
+                return type.type() == logical_type::NA || type == first_cell;
+            });
+            if (one_type) {
+                RETURN_IF_ERROR(values->settle_column(column, first_cell, {}, context.execution_context));
+                continue;
             }
-            if (auto error = values->settle_column(column, common->type, common->casts[0], context.execution_context);
-                error.contains_error()) {
-                return error;
+            const bool numbers = std::all_of(types.begin(), types.end(), [](const auto& type) {
+                return type.type() == logical_type::NA || components::types::is_arithmetic_numeric(type.type());
+            });
+            if (numbers) {
+                RETURN_IF_ERROR(settle_values_column(context, values, column, types));
             }
         }
         return core::error_t::no_error();
@@ -3785,6 +3849,7 @@ namespace services::dispatcher {
             }
             case node_type::data_t: {
                 auto* node_data = reinterpret_cast<node_data_t*>(node);
+                RETURN_IF_ERROR(apply_written_casts(context, node_data));
                 if (literals == untyped_literals::become_text) {
                     if (auto error = settle_values_columns(context, node_data); error.contains_error()) {
                         return error;

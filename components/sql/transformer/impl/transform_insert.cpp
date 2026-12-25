@@ -440,6 +440,20 @@ namespace components::sql::transform {
                                         nodeTag(it_value->data) == T_A_Expr
                                             ? evaluate_const_a_expr(resource_, pg_ptr_cast<A_Expr>(it_value->data))
                                             : get_value(resource_, pg_ptr_cast<Node>(it_value->data)));
+                        const auto cell_column = static_cast<uint64_t>(it - chunk.data.begin());
+                        VALUE_OR_RETURN(
+                            const bool waits,
+                            defer_written_cast(written_node, value, global_row, cell_column, deferred_cells));
+                        if (waits) {
+                            if (it == chunk.data.end()) {
+                                chunk.data.emplace_back(
+                                    resource_,
+                                    types::complex_logical_type{types::logical_type::NA, field_name},
+                                    chunk.capacity());
+                            }
+                            chunk.data[cell_column].set_null(chunk_row, true);
+                            continue;
+                        }
                         if (it == chunk.data.end()) {
                             auto column_type = value.type();
                             column_type.set_alias(field_name);
@@ -451,7 +465,7 @@ namespace components::sql::transform {
                         const auto col_type = column.type().type();
                         const auto val_type = value.type().type();
 
-                        if (value.is_null(0)) {
+                        if (val_type == types::logical_type::NA) {
                             column.set_null(chunk_row, true);
                             continue;
                         }

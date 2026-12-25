@@ -532,6 +532,14 @@ namespace components::sql::transform {
 
         void note_cast_type(const types::complex_logical_type& target);
 
+        // A VALUES cell whose cast get_value left undone waits in `deferred_cells`, `value` moved there, for
+        // validation, which has the types of the catalog and the session's zone. False when `value` is the cell's.
+        core::result_wrapper_t<bool> defer_written_cast(Node* cell,
+                                                        vector::vector_t& value,
+                                                        uint64_t row,
+                                                        uint64_t column,
+                                                        logical_plan::deferred_cells_t& deferred_cells);
+
         // LATERAL subquery correlation scope. Non-null only while transforming a
         // LATERAL subquery body. lateral_outer_names_ is the outer relation scope the
         // subquery may correlate against; lateral_join_ is the join the correlations

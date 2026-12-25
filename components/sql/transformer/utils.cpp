@@ -1,6 +1,7 @@
 #include "utils.hpp"
 
 #include <components/base/identifier_types.hpp>
+#include <components/casts/default_casts.hpp>
 #include <components/catalog/system_table_schemas.hpp>
 #include <components/catalog/type_display.hpp>
 #include <components/execution_context/graph_execution_context.hpp>
@@ -1457,12 +1458,6 @@ namespace components::sql::transform {
                             std::pmr::string{"invalid TIMESTAMPTZ literal: " + std::string(str), resource});
                     case types::logical_type::INTERVAL: {
                         if (interval_mask && *interval_mask != INTERVAL_FULL_RANGE) {
-                            if (std::popcount(static_cast<uint32_t>(*interval_mask)) != 1) {
-                                return core::error_t(
-                                    core::error_code_t::sql_parse_error,
-                                    std::pmr::string{"interval field range is not supported yet: " + std::string(str),
-                                                     resource});
-                            }
                             VALUE_OR_RETURN(auto parsed, parse_masked_interval(resource, str, *interval_mask));
                             return vector::make_scalar(resource,
                                                        types::complex_logical_type{types::logical_type::INTERVAL},
@@ -1492,6 +1487,62 @@ namespace components::sql::transform {
             }
             return vector::make_scalar(resource, value.get_value<std::string_view>(0));
         }
+
+        // Built on the first use, only read after it.
+        const casts::cast_registry_t& builtin_casts() {
+            static const auto registry = [] {
+                casts::cast_registry_t built(std::pmr::new_delete_resource());
+                casts::register_default_casts(built);
+                return built;
+            }();
+            return registry;
+        }
+
+        // TRY_CAST by the built-in cast a column goes through.
+        core::result_wrapper_t<vector::vector_t> try_cast_constant(std::pmr::memory_resource* resource,
+                                                                   A_Const* constant,
+                                                                   const types::complex_logical_type& target_type) {
+            VALUE_OR_RETURN(auto literal, get_value(resource, pg_ptr_cast<Node>(constant)));
+            const auto target = target_type.type();
+            // Only the catalog converts to these.
+            if (target == types::logical_type::UNKNOWN || types::is_reg_type(target)) {
+                return literal;
+            }
+            auto cast = builtin_casts().resolve(literal.type(), target_type, casts::cast_type::explicit_only);
+            if (!cast.has_value()) {
+                return core::error_t(core::error_code_t::cannot_coerce,
+                                     std::pmr::string{"no cast from " + catalog::format_type_be(literal.type(), false) +
+                                                          " to " + catalog::format_type_be(target_type, false),
+                                                      resource});
+            }
+            vector::vector_t converted(resource, target_type, 1);
+            RETURN_IF_ERROR((*cast)(casts::cast_kind::try_cast,
+                                    vector::make_flat_copy(resource, literal, 1),
+                                    &converted,
+                                    graph_execution_context{},
+                                    1));
+            // As in cast_string_literal: text without an offset reads in the session's zone, so it stays text.
+            if (constant->val.type == T_String && !converted.is_null(0) &&
+                ((target == types::logical_type::TIME_TZ && !core::date::timetz_names_offset(strVal(&constant->val))) ||
+                 (target == types::logical_type::TIMESTAMP_TZ &&
+                  !core::date::timestamptz_names_offset(strVal(&constant->val))))) {
+                return literal;
+            }
+            return vector::make_constant_copy(resource, converted);
+        }
+
+        // False for a numeric literal to a numeric type or text, whose digits are read exactly, and for an INTERVAL
+        // with fields, which the registry does not know.
+        bool registry_converts(const TypeCast& cast,
+                               const A_Const& constant,
+                               const types::complex_logical_type& target_type) {
+            const auto target = target_type.type();
+            if (constant.val.type == T_Integer || constant.val.type == T_Float) {
+                return !types::is_arithmetic_numeric(target) && target != types::logical_type::DECIMAL &&
+                       target != types::logical_type::TEXT;
+            }
+            return target != types::logical_type::INTERVAL || cast.typeName->typmods == NIL;
+        }
     } // namespace
 
     core::result_wrapper_t<vector::vector_t> get_value(std::pmr::memory_resource* resource, Node* node) {
@@ -1509,6 +1560,9 @@ namespace components::sql::transform {
                     return vector::make_null(resource, types::complex_logical_type{types::logical_type::NA});
                 }
                 VALUE_OR_RETURN(auto target_type, get_type(resource, cast->typeName));
+                if (cast->try_cast && registry_converts(*cast, *constant, target_type)) {
+                    return try_cast_constant(resource, constant, target_type);
+                }
                 if (constant->val.type != T_String) {
                     if (constant->val.type != T_Integer && constant->val.type != T_Float) {
                         return core::error_t(core::error_code_t::sql_parse_error,
@@ -1526,10 +1580,14 @@ namespace components::sql::transform {
                                                                   cast_target_name(target_type.type()),
                                                               resource});
                     }
-                    return cast_literal_text(resource,
-                                             target_type,
-                                             numeric_literal_text(&constant->val),
-                                             /*is_string_literal=*/false);
+                    auto converted = cast_literal_text(resource,
+                                                       target_type,
+                                                       numeric_literal_text(&constant->val),
+                                                       /*is_string_literal=*/false);
+                    if (cast->try_cast && converted.has_error()) {
+                        return vector::make_null(resource, target_type);
+                    }
+                    return converted;
                 }
                 std::optional<int32_t> interval_mask;
                 if (target_type.type() == types::logical_type::INTERVAL && cast->typeName->typmods != NIL) {
@@ -1545,8 +1603,19 @@ namespace components::sql::transform {
                                                                   std::string(strVal(&constant->val)),
                                                               resource});
                     }
+                    if (*interval_mask != INTERVAL_FULL_RANGE &&
+                        std::popcount(static_cast<uint32_t>(*interval_mask)) != 1) {
+                        return core::error_t(core::error_code_t::sql_parse_error,
+                                             std::pmr::string{"interval field range is not supported yet: " +
+                                                                  std::string(strVal(&constant->val)),
+                                                              resource});
+                    }
                 }
-                return cast_string_literal(resource, target_type, strVal(&constant->val), interval_mask);
+                auto converted = cast_string_literal(resource, target_type, strVal(&constant->val), interval_mask);
+                if (cast->try_cast && converted.has_error()) {
+                    return vector::make_null(resource, target_type);
+                }
+                return converted;
             }
             case T_A_Const: {
                 auto* value = &(pg_ptr_cast<A_Const>(node)->val);

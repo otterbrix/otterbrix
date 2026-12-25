@@ -164,6 +164,7 @@ namespace components::sql::transform {
                 break;
             case T_InsertStmt:
                 log_node = transform_insert(pg_cast<InsertStmt>(node), plan);
+                register_types(cast_type_names_);
                 break;
             case T_CopyStmt:
                 log_node = transform_copy_from(pg_cast<CopyStmt>(node));

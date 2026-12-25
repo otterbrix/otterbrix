@@ -455,7 +455,8 @@ namespace components::sql::transform {
     // The digits of a fractional numeric literal; a DECIMAL-typed caller re-reads them with parse_exact_decimal.
     std::string_view fractional_literal_text(Node* node);
 
-    // A one-row CONSTANT vector.
+    // A one-row CONSTANT vector. A cast that needs the catalog or the session's zone leaves its literal as written, of
+    // another type than the cast names; a TRY_CAST that fails gives a NULL of its type.
     core::result_wrapper_t<vector::vector_t> get_value(std::pmr::memory_resource* resource, Node* node);
     core::result_wrapper_t<vector::vector_t> get_array(std::pmr::memory_resource* resource, PGList* list);
 

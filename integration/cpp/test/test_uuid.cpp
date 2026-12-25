@@ -46,6 +46,12 @@ TEST_CASE("integration::cpp::uuid::casts") {
     CHECK(engine.strings(session, "SELECT CAST(TRY_CAST(lower('NOPE') AS uuid) AS text);") == texts{"<null>"});
     CHECK(engine.strings(session, "SELECT CAST(NULL::uuid AS text);") == texts{"<null>"});
     CHECK(engine.refused(session, "SELECT 'nope'::uuid;").type == core::error_code_t::invalid_text_representation);
+    CHECK(engine.strings(session,
+                         "SELECT CAST(v.column1 AS text) FROM (VALUES "
+                         "(CAST('{A0EEBC999C0B4EF8BB6D6BB9BD380A11}' AS uuid)), (TRY_CAST('nope' AS uuid))) AS v;") ==
+          texts{"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "<null>"});
+    CHECK(engine.refused(session, "VALUES (CAST('nope' AS uuid));").type ==
+          core::error_code_t::invalid_text_representation);
     check_error(engine, session, "SELECT CAST(1 AS uuid);");
     check_error(engine, session, std::string{"SELECT CAST('"} + low + "'::uuid AS bigint);");
 }

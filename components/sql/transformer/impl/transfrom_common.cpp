@@ -181,14 +181,15 @@ namespace components::sql::transform {
             return {get_compare_type(op_str), 0};
         }
 
-        // The forms get_value takes as one constant: a literal, a cast of one, and an ARRAY or ROW of those.
+        // The forms get_value takes as one constant: a literal, a CAST of one, and an ARRAY or ROW of those. A TRY_CAST
+        // is computed as an element is.
         bool holds_only_literals(Node* node) {
             switch (nodeTag(node)) {
                 case T_A_Const:
                     return true;
                 case T_TypeCast: {
-                    auto* arg = pg_ptr_cast<TypeCast>(node)->arg;
-                    return arg != nullptr && nodeTag(arg) == T_A_Const;
+                    auto* cast = pg_ptr_cast<TypeCast>(node);
+                    return !cast->try_cast && cast->arg != nullptr && nodeTag(cast->arg) == T_A_Const;
                 }
                 case T_A_ArrayExpr: {
                     auto* elements = pg_ptr_cast<A_ArrayExpr>(node)->elements;
@@ -481,14 +482,18 @@ namespace components::sql::transform {
                     }
                 }
                 VALUE_OR_RETURN(auto target_type, get_type(resource_, cast->typeName));
+                note_cast_type(target_type);
                 if (nodeTag(cast->arg) == T_A_Const) {
                     VALUE_OR_RETURN(auto value, get_value(resource_, node));
+                    if (value.is_null(0)) {
+                        // The cast gives the NULL its type; the optimizer does not fold it, as a constant NULL it would.
+                        value = vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA});
+                    }
                     const bool converts = value.type() != target_type;
                     param_storage bound{params->add_parameter(std::move(value), vector::parameter_kind::literal)};
                     if (!converts) {
                         return bound;
                     }
-                    note_cast_type(target_type);
                     return param_storage{
                         expression_ptr{make_cast_expression(resource_, bound, target_type, casts::cast_t{}, kind)}};
                 }
@@ -866,6 +871,31 @@ namespace components::sql::transform {
         if (std::find(cast_type_names_.begin(), cast_type_names_.end(), name) == cast_type_names_.end()) {
             cast_type_names_.push_back(std::move(name));
         }
+    }
+
+    core::result_wrapper_t<bool> transformer::defer_written_cast(Node* cell,
+                                                                 vector::vector_t& value,
+                                                                 uint64_t row,
+                                                                 uint64_t column,
+                                                                 logical_plan::deferred_cells_t& deferred_cells) {
+        if (nodeTag(cell) != T_TypeCast || value.type().type() == types::logical_type::NA) {
+            return false;
+        }
+        const auto* cast = pg_ptr_cast<TypeCast>(cell);
+        VALUE_OR_RETURN(auto target_type, get_type(resource_, cast->typeName));
+        // A reg* value is read by its input function, not by a cast.
+        if (value.type() == target_type || types::is_reg_type(target_type.type())) {
+            return false;
+        }
+        note_cast_type(target_type);
+        deferred_cells.push_back(
+            logical_plan::deferred_cell_t{row,
+                                          column,
+                                          std::move(value),
+                                          {},
+                                          std::move(target_type),
+                                          cast->try_cast ? casts::cast_kind::try_cast : casts::cast_kind::cast});
+        return true;
     }
 
     core::result_wrapper_t<core::parameter_id_t> transformer::add_param_value(Node* node,

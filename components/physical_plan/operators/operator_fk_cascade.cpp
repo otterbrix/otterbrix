@@ -235,7 +235,7 @@ namespace components::operators {
     actor_zeta::unique_future<void>
     operator_fk_cascade_t::apply_action_(pipeline::context_t* ctx,
                                          const std::pmr::vector<std::pmr::vector<std::int64_t>>& per_row_child_ids) {
-        execution_context_t exec_ctx{ctx->session, ctx->txn, ctx->execution_context.timezone_offset};
+        const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context);
         std::size_t absent = std::numeric_limits<std::size_t>::max();
         switch (fk_.del_action) {
             case 'a': // NO ACTION

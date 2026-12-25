@@ -41,10 +41,7 @@ namespace components::operators {
 
         // The storage evaluates the block's conditions, with the statement's zone and clock.
         components::execution_context_t block_context(const pipeline::context_t& ctx) {
-            components::execution_context_t block{ctx.session, ctx.txn, ctx.execution_context.timezone_offset};
-            block.transaction_time = ctx.execution_context.transaction_time;
-            block.statement_time = ctx.execution_context.statement_time;
-            return block;
+            return make_execution_context(ctx.session, ctx.txn, ctx.execution_context);
         }
 
     } // namespace
@@ -151,7 +148,7 @@ namespace components::operators {
             }
             auto [_g, gf] =
                 actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_total_rows>(address_,
-                                                                                                   ctx->session,
+                                                                                                   block_context(*ctx),
                                                                                                    tables_.front());
             if (auto ping = co_await std::move(gf); ping.has_error()) {
                 break;

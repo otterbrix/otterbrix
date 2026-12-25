@@ -333,10 +333,7 @@ namespace components::operators {
         }
 
         if (modified_ && modified_->size() > 0) {
-            components::execution_context_t exec_ctx{ctx->session,
-                                                     ctx->txn,
-                                                     ctx->execution_context.timezone_offset,
-                                                     table_oid_};
+            const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_);
             // DELETE writes its own WAL, unlike INSERT where the disk agent owns it.
             const bool mirror_index =
                 table_has_indexes_ && ctx->index_address != actor_zeta::address_t::empty_address();
@@ -407,7 +404,7 @@ namespace components::operators {
                         auto [_g, gf] =
                             actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_total_rows>(
                                 address_,
-                                ctx->session,
+                                exec_ctx,
                                 table_oid_);
                         auto ping = co_await std::move(gf);
                         if (ping.has_error()) {

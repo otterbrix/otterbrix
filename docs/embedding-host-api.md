@@ -155,9 +155,9 @@ publication at COMMIT). Every table's operator reaches its storage only by
 
 | Message | Reply | What |
 |---|---|---|
-| `storage_fetch_next_batch(session, oid, cursor, limit, projected, txn)` | `fetch_batch_t{batch, cursor_id}` | cursor 0 opens a scan; an EMPTY batch ends it |
-| `storage_close_cursor(session, oid, cursor)` | — | a scan left before its end |
-| `storage_total_rows(session, oid)` | rows | an estimate is an answer: it only orders the sides of a hash join |
+| `storage_fetch_next_batch(ctx, oid, cursor, limit, projected)` | `fetch_batch_t{batch, cursor_id}` | cursor 0 opens a scan; an EMPTY batch ends it |
+| `storage_close_cursor(ctx, oid, cursor)` | — | a scan left before its end |
+| `storage_total_rows(ctx, oid)` | rows | an estimate is an answer: it only orders the sides of a hash join |
 | `storage_append(ctx, oid, attoids, chunks, defaults, returning)` | `write_receipt_t` | INSERT; `attoids` name every column of the table, in its declared order; `defaults` names what the statement did not write |
 | `storage_update(ctx, oid, row_ids, chunks, returning)` | `update_receipt_t` | UPDATE of the rows the backend's scan numbered |
 | `storage_delete_rows(ctx, oid, row_ids, returning)` | `write_receipt_t` | DELETE by the same numbers |
@@ -174,6 +174,9 @@ publication at COMMIT). Every table's operator reaches its storage only by
 | `storage_release_block(ctx, request)` | — | the portal that took `request` finished: the storage forgets the take |
 | `storage_run_write(ctx, request, parameters, returning)` | `write_receipt_t` | a taken UPDATE / DELETE |
 
+- `ctx` is an `execution_context_t`, and every message carries it whole: the `session`, its transaction `txn`, its time
+  zone `session_tz`, and `transaction_time` / `statement_time`, when the two began. `storage_total_rows` alone does not
+  make the backend a participant of the transaction: a backend that keeps state for it gets no release.
 - `write_receipt_t{start_row, count, awaits_publish, returned, generated_id}`: `count` is what the backend applied (a
   short write is a smaller count, `the_count_is_what_the_sink_reports_written`); `awaits_publish` is the disk's: its
   rows wait for otterbrix's MVCC publication at COMMIT. A backend that commits its writes itself answers `false`, and

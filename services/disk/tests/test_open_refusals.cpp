@@ -377,7 +377,7 @@ TEST_CASE("services::disk::open::replayed_rows_with_nowhere_to_land_are_refused"
                                                           components::table::transaction_data::committed());
     REQUIRE_FALSE(landed.has_error());
     CHECK(landed.value() == 0);
-    auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
+    auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid));
     CHECK(rows == 5);
 
     cleanup_refusal_dir();
@@ -1047,7 +1047,7 @@ TEST_CASE("services::disk::open::a_replayed_update_with_mismatched_row_ids_is_re
         open_fixture fx(base);
         REQUIRE_FALSE(fx.boot.bootstrap_system_tables_sync().contains_error());
         REQUIRE_FALSE(fx.boot.load_user_table_storages_sync(read_ok(fx.boot.read_pg_class_sync())).contains_error());
-        auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
+        auto rows = read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid));
         CHECK(rows == 3);
         REQUIRE_NOTHROW(test_drop_table(fx, table_oid));
     }

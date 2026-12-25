@@ -550,18 +550,17 @@ namespace services::disk {
         unique_future<void> storage_recover_finish(session_id_t session, components::catalog::oid_t table_oid);
         // Every storage's blocks and rows, for pg_relation_size and pg_stat_get_live_tuples.
         unique_future<std::pmr::vector<storage_usage_t>> storage_usage(session_id_t session);
-        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
+        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(execution_context_t ctx,
                                                                            components::catalog::oid_t table_oid);
 
         unique_future<core::result_wrapper_t<fetch_batch_t>>
-        storage_fetch_next_batch(session_id_t session,
+        storage_fetch_next_batch(execution_context_t ctx,
                                  components::catalog::oid_t table_oid,
                                  uint64_t cursor_id,
                                  int64_t limit,
-                                 std::vector<size_t> projected_cols,
-                                 components::table::transaction_data txn);
+                                 std::vector<size_t> projected_cols);
         unique_future<void>
-        storage_close_cursor(session_id_t session, components::catalog::oid_t table_oid, uint64_t cursor_id);
+        storage_close_cursor(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t cursor_id);
         unique_future<core::result_wrapper_t<uint64_t>> storage_open_scan_hold(session_id_t session,
                                                                                components::catalog::oid_t table_oid);
         unique_future<core::result_wrapper_t<uint64_t>> storage_compact_epoch(session_id_t session,

@@ -136,12 +136,11 @@ namespace {
 
     uint64_t open_undrained_cursor(fresh_disk& fd, catalog::oid_t table_oid) {
         auto reply = fd.invoke(&manager_disk_t::storage_fetch_next_batch,
-                               session_id_t{},
+                               auto_ctx(),
                                table_oid,
                                uint64_t{0}, // 0 == OPEN
                                int64_t{-1},
-                               std::vector<size_t>{},
-                               with_open_snapshot(0, 0));
+                               std::vector<size_t>{});
         REQUIRE_FALSE(reply.has_error());
         auto batch = std::move(reply.value());
         REQUIRE(batch.batch != nullptr);
@@ -189,7 +188,7 @@ TEST_CASE("services::disk::wal_seal::floor_pinned_by_deferred_table") {
         REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync(read_ok(fd2.boot.read_pg_class_sync())).contains_error());
 
         const auto durable_rows =
-            disk_test_helpers::read_ok(fd2.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
+            disk_test_helpers::read_ok(fd2.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid));
         REQUIRE(durable_rows == kRowsBeforeSeal);
     }
 

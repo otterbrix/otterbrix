@@ -100,22 +100,23 @@ namespace services::disk {
     // A write message (storage_append, storage_update, storage_delete_rows) to a connection's table carries at most
     // the connection's max_rows_per_write rows (backend_address_t); the backend may run it as several remote
     // statements of the same transaction.
+    // Every message carries `ctx` whole: the session, its transaction, its time zone and when the two began.
     struct storage_contract {
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
 
         // `cursor_id` 0 opens. `projected_cols` empty: every column; a column outside the set is a buffer-less stub.
         unique_future<core::result_wrapper_t<fetch_batch_t>>
-        storage_fetch_next_batch(session_id_t session,
+        storage_fetch_next_batch(execution_context_t ctx,
                                  components::catalog::oid_t table_oid,
                                  uint64_t cursor_id,
                                  int64_t limit,
-                                 std::vector<size_t> projected_cols,
-                                 components::table::transaction_data txn);
+                                 std::vector<size_t> projected_cols);
         unique_future<void>
-        storage_close_cursor(session_id_t session, components::catalog::oid_t table_oid, uint64_t cursor_id);
-        // An estimate is an answer too: it only orders the sides of a hash join.
-        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
+        storage_close_cursor(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t cursor_id);
+        // An estimate is an answer too: it only orders the sides of a hash join. It does not make the storage a
+        // participant of ctx.txn.
+        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(execution_context_t ctx,
                                                                            components::catalog::oid_t table_oid);
         // `attoids` name every column of the table, in its order. `defaults`: what the statement did not write, the
         // columns it did not name and its DEFAULT cells, by attoid; a row is numbered from 0 at the statement's first,

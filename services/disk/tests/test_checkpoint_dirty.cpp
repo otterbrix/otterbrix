@@ -233,9 +233,9 @@ TEST_CASE("services::disk::checkpoint_dirty::round_rewrites_only_the_changed_tab
             REQUIRE(after.mtime_ns == before[i].mtime_ns);
         }
 
-        REQUIRE(disk_test_helpers::read_ok(fd.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, tables[0])) ==
+        REQUIRE(disk_test_helpers::read_ok(fd.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), tables[0])) ==
                 2 * kRows);
-        REQUIRE(disk_test_helpers::read_ok(fd.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, tables[1])) ==
+        REQUIRE(disk_test_helpers::read_ok(fd.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), tables[1])) ==
                 kRows);
     }
 
@@ -246,12 +246,12 @@ TEST_CASE("services::disk::checkpoint_dirty::round_rewrites_only_the_changed_tab
         REQUIRE_FALSE(fd2.boot.restore_oid_generator_sync().contains_error());
         REQUIRE_FALSE(fd2.boot.load_user_table_storages_sync(read_ok(fd2.boot.read_pg_class_sync())).contains_error());
 
-        REQUIRE(disk_test_helpers::read_ok(
-                    fd2.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, tables[0])) == 2 * kRows);
+        REQUIRE(disk_test_helpers::read_ok(fd2.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), tables[0])) ==
+                2 * kRows);
         for (std::size_t i = 1; i < tables.size(); i++) {
             INFO("table index " << i << " came back short after a restart");
             REQUIRE(disk_test_helpers::read_ok(
-                        fd2.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, tables[i])) == kRows);
+                        fd2.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), tables[i])) == kRows);
         }
     }
 
@@ -431,7 +431,7 @@ TEST_CASE("services::disk::checkpoint_dirty::a_refused_message_writes_none_of_it
         REQUIRE(refused.has_error());
         CHECK(refused.error().type == core::error_code_t::not_null_violation);
 
-        auto rows = fd.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid);
+        auto rows = fd.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid);
         REQUIRE_FALSE(rows.has_error());
         CHECK(rows.value() == 0);
 

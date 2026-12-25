@@ -117,7 +117,7 @@ namespace components::operators {
         if (prepares && !prepared_tables.empty()) {
             auto [_pr, prf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_prepare>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, txn_data, ctx->execution_context),
                 prepared_tables);
             if (auto refused = co_await std::move(prf); refused.contains_error()) {
                 co_await refuse_(ctx, std::move(undo), std::move(refused));
@@ -234,7 +234,7 @@ namespace components::operators {
                 }
                 auto [_hp, hpf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_prepare>(
                     participant.address,
-                    components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                    make_execution_context(ctx->session, txn_data, ctx->execution_context),
                     std::pmr::set<components::catalog::oid_t>{participant.tables.begin(),
                                                               participant.tables.end(),
                                                               resource_});
@@ -428,7 +428,7 @@ namespace components::operators {
         if (prepares && !prepared_tables.empty()) {
             auto [_rl, rlf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_release_prepared>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, txn_data, ctx->execution_context),
                 std::move(prepared_tables));
             co_await std::move(rlf);
         }
@@ -521,7 +521,7 @@ namespace components::operators {
         if (undo.txn.transaction_id != 0 && ctx->disk_address != actor_zeta::address_t::empty_address()) {
             auto [_rl, rlf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_release_prepared>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, undo.txn, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, undo.txn, ctx->execution_context),
                 tables_to_prepare(undo, resource_));
             co_await std::move(rlf);
         }
@@ -556,7 +556,7 @@ namespace components::operators {
             }
             auto [_rl, rlf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_release_prepared>(
                 participant.address,
-                components::execution_context_t{ctx->session, txn, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, txn, ctx->execution_context),
                 std::pmr::set<components::catalog::oid_t>{participant.tables.begin(),
                                                           participant.tables.end(),
                                                           resource_});

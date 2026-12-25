@@ -1,6 +1,7 @@
 #pragma once
 
 #include <components/catalog/catalog_oids.hpp>
+#include <components/execution_context/graph_execution_context.hpp>
 #include <components/session/session.hpp>
 #include <components/table/row_version_manager.hpp>
 #include <core/date/time_zone.hpp>
@@ -30,5 +31,18 @@ namespace components {
         core::date::timestamptz_t transaction_time{};
         core::date::timestamptz_t statement_time{};
     };
+
+    // What a message to a table's storage carries: the whole of the statement's session, transaction and settings.
+    inline execution_context_t make_execution_context(const session::session_id_t& session,
+                                                      const table::transaction_data& txn,
+                                                      const graph_execution_context& settings,
+                                                      catalog::oid_t table_oid = catalog::INVALID_OID) {
+        return {.session = session,
+                .txn = txn,
+                .session_tz = settings.timezone_offset,
+                .table_oid = table_oid,
+                .transaction_time = settings.transaction_time,
+                .statement_time = settings.statement_time};
+    }
 
 } // namespace components

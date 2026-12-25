@@ -84,6 +84,12 @@ namespace host_actor {
         uint64_t sub_id{0};
     };
 
+    // Any message of the contract, with the context it carried.
+    struct message_t {
+        std::string name;
+        services::disk::execution_context_t ctx;
+    };
+
     struct table_t {
         components::catalog::oid_t oid{components::catalog::INVALID_OID};
         std::string name;
@@ -189,6 +195,7 @@ namespace host_actor {
             journal_.clear();
             open_cursors_at_abort_.clear();
             calls_.clear();
+            received_.clear();
             oid_calls_.clear();
             write_rounds_.clear();
             appended_types_.clear();
@@ -198,6 +205,10 @@ namespace host_actor {
         std::vector<call_t> calls() const {
             std::lock_guard<std::mutex> guard(state_mutex_);
             return calls_;
+        }
+        std::vector<message_t> received() const {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            return received_;
         }
 
         // The rows of the table named connection.database.schema.table, in its order; a NULL cell reads -1.
@@ -397,12 +408,11 @@ namespace host_actor {
         // ---- storage_contract ----
 
         unique_future<core::result_wrapper_t<disk::fetch_batch_t>>
-        storage_fetch_next_batch(disk::session_id_t session,
+        storage_fetch_next_batch(execution_context_t ctx,
                                  components::catalog::oid_t oid,
                                  uint64_t cursor_id,
                                  int64_t limit,
-                                 std::vector<size_t> projected_cols,
-                                 components::table::transaction_data txn) {
+                                 std::vector<size_t> projected_cols) {
             if (cursor_id == 0) {
                 bool gated = false;
                 std::string fail;
@@ -430,6 +440,7 @@ namespace host_actor {
                 }
             }
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"fetch_next_batch", ctx});
             const auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -452,8 +463,8 @@ namespace host_actor {
                 }
                 cursor_id = next_cursor_id_++;
                 cursors_.emplace(cursor_id, std::move(cursor));
-                join(txn.transaction_id, oid, session);
-                note("scan " + table->name, session.data(), txn);
+                join(ctx.txn.transaction_id, oid, ctx.session);
+                note("scan " + table->name, ctx.session.data(), ctx.txn);
                 oid_calls_.push_back(oid_call_t{"scan", oid, components::catalog::INVALID_OID});
             }
             auto found = cursors_.find(cursor_id);
@@ -483,16 +494,19 @@ namespace host_actor {
                                           pages_without_cursor_ ? uint64_t{0} : cursor_id};
         }
 
-        unique_future<void> storage_close_cursor(disk::session_id_t, components::catalog::oid_t, uint64_t cursor_id) {
+        unique_future<void>
+        storage_close_cursor(execution_context_t ctx, components::catalog::oid_t, uint64_t cursor_id) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"close_cursor", ctx});
             ++cursor_closes_;
             cursors_.erase(cursor_id);
             co_return;
         }
 
-        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(disk::session_id_t,
+        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(execution_context_t ctx,
                                                                            components::catalog::oid_t oid) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"total_rows", ctx});
             const auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -508,6 +522,7 @@ namespace host_actor {
                        disk::insert_defaults_t defaults,
                        bool returning) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"append", ctx});
             auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -640,6 +655,7 @@ namespace host_actor {
                        std::pmr::vector<components::vector::data_chunk_t> data,
                        bool returning) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"update", ctx});
             auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -696,6 +712,7 @@ namespace host_actor {
                             components::table::row_id_batch_t row_ids,
                             bool returning) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"delete_rows", ctx});
             auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -747,6 +764,7 @@ namespace host_actor {
                             std::vector<components::table::column_definition_t> columns,
                             bool) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"create_storage_disk", ctx});
             if (name.collection.t.starts_with("bad")) {
                 co_return refused_name(name.collection.t);
             }
@@ -786,6 +804,7 @@ namespace host_actor {
                                   std::pmr::vector<components::catalog::oid_t> oids,
                                   std::pmr::vector<qualified_name_t> names) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"mark_storage_dropped_many", ctx});
             for (const auto& name : names) {
                 if (name.collection.t.starts_with("nodrop") || name.collection.t.starts_with("bad")) {
                     co_return refused_name(name.collection.t);
@@ -832,6 +851,7 @@ namespace host_actor {
                            components::catalog::oid_t oid,
                            components::table::column_definition_t column) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"add_storage_column", ctx});
             auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -853,6 +873,7 @@ namespace host_actor {
                              components::catalog::oid_t oid,
                              components::catalog::oid_t attoid) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"stamp_column_dropped", ctx});
             auto* table = find(oid);
             if (table == nullptr) {
                 co_return missing(oid);
@@ -878,6 +899,7 @@ namespace host_actor {
         unique_future<core::error_t> storage_prepare(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t> tables) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"prepare", ctx});
             journal_.push_back("prepare " + std::to_string(tables.size()));
             if (!prepare_refusal_.empty()) {
                 co_return core::error_t{core::error_code_t::connection_closed,
@@ -892,6 +914,7 @@ namespace host_actor {
         unique_future<void> storage_release_prepared(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t>) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"release_prepared", ctx});
             journal_.push_back("release");
             transactions_.erase(ctx.txn.transaction_id);
             co_return;
@@ -901,6 +924,7 @@ namespace host_actor {
                                                        components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t>) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"abort_transaction", ctx});
             journal_.push_back("abort " + std::to_string(from.sub_id));
             open_cursors_at_abort_.push_back(cursors_.size());
             auto found = transactions_.find(ctx.txn.transaction_id);
@@ -921,10 +945,11 @@ namespace host_actor {
         // Takes count(*) of one table, and an UPDATE / DELETE whose WHERE is `column = value` (or none) and whose
         // SET is one `column = value`, as its take policy says.
         unique_future<core::result_wrapper_t<std::pmr::vector<disk::block_take_t>>>
-        storage_offer(execution_context_t,
+        storage_offer(execution_context_t ctx,
                       components::logical_plan::detached_block_t block,
                       components::vector::storage_parameters parameters) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"offer", ctx});
             ++offers_;
             if (take_.refuse_offer) {
                 co_return core::error_t{core::error_code_t::connection_closed,
@@ -1006,6 +1031,7 @@ namespace host_actor {
                           uint64_t cursor_id,
                           components::vector::storage_parameters parameters) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"run_block", ctx});
             const std::string text{request};
             if (cursor_id != 0) {
                 auto found = block_cursors_.find(cursor_id);
@@ -1088,14 +1114,16 @@ namespace host_actor {
             co_return disk::fetch_batch_t{std::move(counted), pages_without_cursor_ ? uint64_t{0} : id};
         }
 
-        unique_future<void> storage_close_block(execution_context_t, uint64_t cursor_id) {
+        unique_future<void> storage_close_block(execution_context_t ctx, uint64_t cursor_id) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"close_block", ctx});
             block_cursors_.erase(cursor_id);
             co_return;
         }
 
-        unique_future<void> storage_release_block(execution_context_t, std::pmr::string request) {
+        unique_future<void> storage_release_block(execution_context_t ctx, std::pmr::string request) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"release_block", ctx});
             released_requests_.emplace_back(request);
             co_return;
         }
@@ -1106,6 +1134,7 @@ namespace host_actor {
                           components::vector::storage_parameters parameters,
                           bool returning) {
             std::lock_guard<std::mutex> guard(state_mutex_);
+            received_.push_back({"run_write", ctx});
             // update|delete <name> [where column <i>] [set column <j>] | <where parameter> | <set parameter>
             const std::string text{request};
             const auto first_bar = text.find('|');
@@ -2101,6 +2130,7 @@ namespace host_actor {
         std::vector<table_t> tables_;
         std::vector<std::string> journal_;
         std::vector<call_t> calls_;
+        std::vector<message_t> received_;
         std::map<uint64_t, transaction_state_t> transactions_;
         std::map<uint64_t, cursor_t> cursors_;
         std::vector<std::size_t> open_cursors_at_abort_;

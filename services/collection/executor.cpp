@@ -1315,7 +1315,7 @@ namespace services::collection::executor {
         if (candidates.empty()) {
             co_return core::error_t::no_error();
         }
-        const components::execution_context_t ctx{session, txn, settings.timezone_offset};
+        const auto ctx = components::make_execution_context(session, txn, settings);
         std::pmr::vector<unique_future<core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>>> offers{
             resource()};
         offers.reserve(candidates.size());
@@ -5095,9 +5095,8 @@ namespace services::collection::executor {
                                                                     context_storage.execution_context,
                                                                     context_storage.indexes);
         }
-        const components::execution_context_t statement_ctx{session,
-                                                            resolve_txn,
-                                                            context_storage.execution_context.timezone_offset};
+        const auto statement_ctx =
+            components::make_execution_context(session, resolve_txn, context_storage.execution_context);
         std::pmr::vector<held_take_t> held{resource()};
         if (auto offered = co_await offer_blocks_(session, plan, resolve_txn, context_storage.execution_context, held);
             offered.contains_error()) {
@@ -5115,7 +5114,7 @@ namespace services::collection::executor {
             }
             auto [_tr, trf] =
                 actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_total_rows>(address.value(),
-                                                                                                   session,
+                                                                                                   statement_ctx,
                                                                                                    oid);
             auto rows_r = co_await std::move(trf);
             if (!rows_r.has_error()) {
@@ -5303,8 +5302,7 @@ namespace services::collection::executor {
         const auto& settings = portal.tail.settings;
         auto& statement_changes = portal.tail.registry_changes;
         const auto registries = portal.registries;
-        release_takes_(components::execution_context_t{session, resolve_txn, settings.timezone_offset},
-                       portal.held_takes);
+        release_takes_(components::make_execution_context(session, resolve_txn, settings), portal.held_takes);
 
         auto revert_failed_txn = [this, session, resolve_txn, &session_ctx](
                                      [[maybe_unused]] executor_t* self,
@@ -5392,7 +5390,8 @@ namespace services::collection::executor {
                     undone_tables.insert(table_oid);
                 }
             }
-            components::execution_context_t abort_ctx{session, resolve_txn, session_ctx.settings.timezone_offset};
+            const auto abort_ctx =
+                components::make_execution_context(session, resolve_txn, session_ctx.execution_context());
             if (resolve_txn.transaction_id != 0 && !undone_tables.empty()) {
                 auto [_rd, rdf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::abort_transaction>(
                     components::table::storage_address_t{disk_address_, {}},

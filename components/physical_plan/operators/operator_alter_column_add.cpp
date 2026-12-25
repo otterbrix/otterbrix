@@ -216,16 +216,12 @@ namespace components::operators {
                                                       std::move(stored_default)};
         stored.set_attoid(attoid);
         stored.set_atttypid(atttypid);
-        components::execution_context_t add_ctx{ctx->session,
-                                                ctx->txn,
-                                                ctx->execution_context.timezone_offset,
-                                                table_oid_};
         ctx->join_transaction(address_, table_oid_, true);
-        auto [_a, af] =
-            actor_zeta::otterbrix::send<&services::disk::storage_contract::add_storage_column>(address_,
-                                                                                               add_ctx,
-                                                                                               table_oid_,
-                                                                                               std::move(stored));
+        auto [_a, af] = actor_zeta::otterbrix::send<&services::disk::storage_contract::add_storage_column>(
+            address_,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+            table_oid_,
+            std::move(stored));
         auto added = co_await std::move(af);
         if (added.has_error()) {
             set_error(added.error());

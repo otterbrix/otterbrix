@@ -361,7 +361,7 @@ namespace services::disk {
     }
 
     manager_disk_t::unique_future<core::result_wrapper_t<uint64_t>>
-    manager_disk_t::storage_total_rows(session_id_t /*session*/, catalog::oid_t table_oid) {
+    manager_disk_t::storage_total_rows(execution_context_t /*ctx*/, catalog::oid_t table_oid) {
         if (agents_.empty()) {
             co_return core::error_t{core::error_code_t::io_error,
                                     std::pmr::string{"storage_total_rows: no disk agents", resource()}};
@@ -381,13 +381,13 @@ namespace services::disk {
     }
 
     manager_disk_t::unique_future<void>
-    manager_disk_t::storage_close_cursor(session_id_t session, catalog::oid_t table_oid, uint64_t cursor_id) {
+    manager_disk_t::storage_close_cursor(execution_context_t ctx, catalog::oid_t table_oid, uint64_t cursor_id) {
         if (!agents_.empty()) {
             const std::size_t pool_idx = pool_idx_for_oid(table_oid, agents_.size());
             auto& agent = agents_[pool_idx];
             auto [needs_sched, fut] = actor_zeta::otterbrix::send(agent->address(),
                                                                   &agent_disk_t::storage_close_cursor_inner,
-                                                                  session,
+                                                                  ctx.session,
                                                                   table_oid,
                                                                   cursor_id);
             if (needs_sched) {
@@ -462,12 +462,11 @@ namespace services::disk {
     }
 
     manager_disk_t::unique_future<core::result_wrapper_t<fetch_batch_t>>
-    manager_disk_t::storage_fetch_next_batch(session_id_t session,
+    manager_disk_t::storage_fetch_next_batch(execution_context_t ctx,
                                              catalog::oid_t table_oid,
                                              uint64_t cursor_id,
                                              int64_t limit,
-                                             std::vector<size_t> projected_cols,
-                                             components::table::transaction_data txn) {
+                                             std::vector<size_t> projected_cols) {
         if (agents_.empty()) {
             co_return core::error_t{core::error_code_t::io_error,
                                     std::pmr::string{"storage_fetch_next_batch: no disk agents", resource()}};
@@ -481,12 +480,12 @@ namespace services::disk {
         }
         auto [needs_sched, fut] = actor_zeta::otterbrix::send(agent->address(),
                                                               &agent_disk_t::storage_fetch_next_batch_inner,
-                                                              session,
+                                                              ctx.session,
                                                               table_oid,
                                                               cursor_id,
                                                               limit,
                                                               projected_cols,
-                                                              txn);
+                                                              ctx.txn);
         if (needs_sched) {
             scheduler_disk_->enqueue(agent.get());
         }

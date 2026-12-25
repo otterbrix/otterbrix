@@ -57,16 +57,15 @@ namespace services::disk {
         // storage_contract's prefix, number for number (static_assert below).
         // An OPEN over an unowned oid REFUSES rather than the drained sentinel (misread as "empty table").
         unique_future<core::result_wrapper_t<fetch_batch_t>>
-        storage_fetch_next_batch(session_id_t session,
+        storage_fetch_next_batch(execution_context_t ctx,
                                  components::catalog::oid_t table_oid,
                                  uint64_t cursor_id,
                                  int64_t limit,
-                                 std::vector<size_t> projected_cols,
-                                 components::table::transaction_data txn);
+                                 std::vector<size_t> projected_cols);
         // A source that stops early otherwise leaks the active_scans_ entry and gates compact() forever. Idempotent.
         unique_future<void>
-        storage_close_cursor(session_id_t session, components::catalog::oid_t table_oid, uint64_t cursor_id);
-        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
+        storage_close_cursor(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t cursor_id);
+        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(execution_context_t ctx,
                                                                            components::catalog::oid_t table_oid);
         // An empty batch is a (0,0) success, an unowned oid is not; `attoids` must be the table's live columns.
         unique_future<core::result_wrapper_t<write_receipt_t>>

@@ -591,10 +591,7 @@ namespace components::operators {
         const bool is_final = ctx->dml_flush_is_final;
 
         if (output_ && output_->size() > 0) {
-            components::execution_context_t exec_ctx{ctx->session,
-                                                     ctx->txn,
-                                                     ctx->execution_context.timezone_offset,
-                                                     table_oid_};
+            const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_);
             constexpr auto db_oid = components::catalog::well_known_oid::main_database;
             const bool mirror_index =
                 table_has_indexes_ && ctx->index_address != actor_zeta::address_t::empty_address();

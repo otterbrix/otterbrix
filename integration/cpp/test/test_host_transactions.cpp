@@ -5,8 +5,11 @@
 #include "host_fixture.hpp"
 
 #include <components/table/test/fault_injection_file.hpp>
+#include <core/tests/wait_ready.hpp>
 #include <services/wal/wal_page.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <memory>
 
 #include <string>
@@ -289,6 +292,78 @@ TEST_CASE("integration::cpp::host_transactions::a_refused_first_write_still_ends
         CHECK(host.backend().journal("abort") == strings{"abort 0"});
     }
     CHECK(host.backend().open_transactions() == 0);
+}
+
+// Every message of the contract carries the statement's session, transaction, time zone and times.
+TEST_CASE("integration::cpp::host_transactions::every_message_carries_the_whole_context") {
+    host_t host("test_host_transactions/message_context");
+    shop(host);
+    // `statements` are one transaction.
+    const auto run = [&host](const strings& statements, const strings& messages) {
+        const auto session = otterbrix::session_id_t();
+        host.db.ok(session, "SET TIME ZONE '+03:00';");
+        host.backend().clear_journal();
+        for (const auto& sql : statements) {
+            host.db.ok(session, sql);
+        }
+        INFO(statements.back());
+        const auto has = [&host](const std::string& name) {
+            const auto received = host.backend().received();
+            return std::any_of(received.begin(), received.end(), [&name](const host_actor::message_t& message) {
+                return message.name == name;
+            });
+        };
+        for (const auto& name : messages) {
+            INFO(name);
+            CHECK(test_helpers::wait_until([&] { return has(name); }));
+        }
+        const auto received = host.backend().received();
+        REQUIRE_FALSE(received.empty());
+        const auto& first = received.front().ctx;
+        CHECK(first.txn.transaction_id != 0);
+        CHECK(first.transaction_time.value.count() != 0);
+        for (const auto& message : received) {
+            INFO(message.name);
+            CHECK(message.ctx.session == session);
+            CHECK(message.ctx.txn.transaction_id == first.txn.transaction_id);
+            CHECK(message.ctx.session_tz.offset_at({}) == std::chrono::hours{3});
+            CHECK(message.ctx.transaction_time.value == first.transaction_time.value);
+            CHECK(message.ctx.statement_time.value >= first.transaction_time.value);
+        }
+    };
+
+    run({"CREATE TABLE m2.shop.public.items (id BIGINT, qty BIGINT);"}, {"create_storage_disk"});
+    run({"ALTER TABLE m2.shop.public.items ADD COLUMN note BIGINT;"}, {"add_storage_column"});
+    run({"ALTER TABLE m2.shop.public.items DROP COLUMN note;"}, {"stamp_column_dropped"});
+
+    run({"BEGIN;",
+         "INSERT INTO m2.shop.public.items (id, qty) VALUES (1, 5), (2, 6), (3, 7);",
+         "UPDATE m2.shop.public.items SET qty = qty + 1 WHERE id = 1;",
+         "DELETE FROM m2.shop.public.items WHERE id = 2;",
+         "SELECT o.amount, i.qty FROM m2.shop.public.orders AS o JOIN m2.shop.public.items AS i ON o.id = i.id;",
+         "DECLARE c CURSOR FOR SELECT id FROM m2.shop.public.orders;",
+         "FETCH 1 FROM c;",
+         "CLOSE c;",
+         "COMMIT;"},
+        {"append",
+         "update",
+         "delete_rows",
+         "offer",
+         "total_rows",
+         "fetch_next_batch",
+         "close_cursor",
+         "prepare",
+         "release_prepared"});
+    run({"DROP TABLE m2.shop.public.items;"}, {"mark_storage_dropped_many"});
+
+    host.backend().set_take_policy({.simple_modify = true, .whole_select = true});
+    run({"BEGIN;",
+         "UPDATE m2.shop.public.orders SET amount = 101 WHERE id = 1;",
+         "DECLARE c CURSOR FOR SELECT * FROM m2.shop.public.orders;",
+         "FETCH 1 FROM c;",
+         "CLOSE c;",
+         "ROLLBACK;"},
+        {"offer", "run_write", "run_block", "close_block", "release_block", "abort_transaction"});
 }
 
 namespace {

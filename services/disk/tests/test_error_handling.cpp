@@ -534,12 +534,11 @@ TEST_CASE("services::disk::error::scan_open_refusal_is_not_a_drained_cursor") {
     INFO("an OPEN over a real but EMPTY table drains, and that is a SUCCESS");
     {
         auto r = fx.invoke(&manager_disk_t::storage_fetch_next_batch,
-                           session_id_t{},
+                           auto_ctx(),
                            table_oid,
                            std::uint64_t{0},
                            std::int64_t{-1},
-                           std::vector<size_t>{},
-                           with_open_snapshot(0, 0));
+                           std::vector<size_t>{});
         REQUIRE_FALSE(r.has_error());
         REQUIRE(r.value().batch);
         REQUIRE(r.value().batch->size() == 0);
@@ -548,12 +547,11 @@ TEST_CASE("services::disk::error::scan_open_refusal_is_not_a_drained_cursor") {
     INFO("an OPEN over an oid with no storage anywhere: the scan NEVER STARTED, and says so");
     {
         auto r = fx.invoke(&manager_disk_t::storage_fetch_next_batch,
-                           session_id_t{},
+                           auto_ctx(),
                            nowhere,
                            std::uint64_t{0},
                            std::int64_t{-1},
-                           std::vector<size_t>{},
-                           with_open_snapshot(0, 0));
+                           std::vector<size_t>{});
         REQUIRE(r.has_error());
     }
 }
@@ -587,14 +585,14 @@ TEST_CASE("services::disk::error::total_rows_refusal_is_not_a_zero_count") {
 
     INFO("a real EMPTY table counts zero rows, and that is a SUCCESS");
     {
-        auto r = fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid);
+        auto r = fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid);
         REQUIRE_FALSE(r.has_error());
         REQUIRE(r.value() == 0);
     }
 
     INFO("an oid with no storage anywhere: the count read DID NOT HAPPEN, and says so");
     {
-        auto r = fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, nowhere);
+        auto r = fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), nowhere);
         REQUIRE(r.has_error());
     }
 }
@@ -715,7 +713,7 @@ TEST_CASE("services::disk::error::a_manager_with_no_agents_refuses_instead_of_an
         const catalog::oid_t oid{FIRST_USER_OID};
 
         REQUIRE(call(&manager_disk_t::storage_types, session_id_t{}, oid).has_error());
-        REQUIRE(call(&manager_disk_t::storage_total_rows, session_id_t{}, oid).has_error());
+        REQUIRE(call(&manager_disk_t::storage_total_rows, auto_ctx(), oid).has_error());
         REQUIRE(call(&manager_disk_t::storage_fetch,
                      session_id_t{},
                      oid,
@@ -727,12 +725,11 @@ TEST_CASE("services::disk::error::a_manager_with_no_agents_refuses_instead_of_an
                      k_fetch_epoch_unchecked)
                     .has_error());
         REQUIRE(call(&manager_disk_t::storage_fetch_next_batch,
-                     session_id_t{},
+                     auto_ctx(),
                      oid,
                      std::uint64_t{0},
                      std::int64_t{-1},
-                     std::vector<size_t>{},
-                     with_open_snapshot(0, 0))
+                     std::vector<size_t>{})
                     .has_error());
         {
             components::execution_context_t ctx{session_id_t{},

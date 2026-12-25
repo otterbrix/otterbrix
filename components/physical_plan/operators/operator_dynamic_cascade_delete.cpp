@@ -776,10 +776,11 @@ namespace components::operators {
                 ctx->join_transaction(group.address, oid, true);
             }
             auto [_msd, msdf] =
-                actor_zeta::otterbrix::send<&services::disk::storage_contract::mark_storage_dropped_many>(group.address,
-                                                                                                          exec_ctx,
-                                                                                                          group.oids,
-                                                                                                          group.names);
+                actor_zeta::otterbrix::send<&services::disk::storage_contract::mark_storage_dropped_many>(
+                    group.address,
+                    make_execution_context(ctx->session, ctx->txn, ctx->execution_context),
+                    group.oids,
+                    group.names);
             auto marked = co_await std::move(msdf);
             if (marked.has_error()) {
                 co_return marked.error();
@@ -912,15 +913,12 @@ namespace components::operators {
         if (address.empty()) {
             co_return core::error_t::no_error();
         }
-        components::execution_context_t stamp_ctx{ctx->session,
-                                                  ctx->txn,
-                                                  ctx->execution_context.timezone_offset,
-                                                  table_oid};
         ctx->join_transaction(address, table_oid, true);
-        auto [_s, sf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::stamp_column_dropped>(address,
-                                                                                                             stamp_ctx,
-                                                                                                             table_oid,
-                                                                                                             attoid);
+        auto [_s, sf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::stamp_column_dropped>(
+            address,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid),
+            table_oid,
+            attoid);
         auto stamped = co_await std::move(sf);
         if (stamped.has_error()) {
             co_return stamped.error();

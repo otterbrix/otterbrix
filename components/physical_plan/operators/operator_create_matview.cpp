@@ -30,7 +30,7 @@ namespace components::operators {
             // A materialized view lives in a database of otterbrix's own: its storage is the disk.
             auto [_, f] = actor_zeta::otterbrix::send<&services::disk::storage_contract::create_storage_disk>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, ctx->txn, {}},
+                make_execution_context(ctx->session, ctx->txn, ctx->execution_context),
                 mv_oid_,
                 namespace_oid_,
                 qualified_name_t{},

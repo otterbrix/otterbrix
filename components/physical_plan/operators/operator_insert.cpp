@@ -173,10 +173,7 @@ namespace components::operators {
         using components::vector::data_chunk_t;
 
         const bool is_final = ctx->dml_flush_is_final;
-        components::execution_context_t exec_ctx{ctx->session,
-                                                 ctx->txn,
-                                                 ctx->execution_context.timezone_offset,
-                                                 table_oid_};
+        const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_);
 
         // WAL-first append_pg_catalog_row; must land in ctx->pg_catalog_appends for commit to publish.
         if (components::catalog::is_catalog_table(table_oid_)) {

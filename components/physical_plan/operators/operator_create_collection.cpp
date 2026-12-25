@@ -29,7 +29,7 @@ namespace components::operators {
         // (planner.cpp rewrite_create_table) on the same list plan-gen copied here, so this flag and the
         // pg_class row written below cannot disagree. relkind cannot be scanned instead: the pg_class row
         // does not exist yet at this point.
-        components::execution_context_t exec_ctx{ctx->session, ctx->txn, {}};
+        const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context);
         const bool is_computed = columns_.empty();
         ctx->join_transaction(address_, table_oid_, true);
         auto [_c, cf] =

@@ -875,6 +875,17 @@ TEST_CASE("integration::cpp::host_names::spelled_by_dots") {
         CHECK(host.backend().rows(orders).size() == 4);
     }
 
+    SECTION("a quoted search_path") {
+        const auto session = otterbrix::session_id_t();
+        auto set = run(dispatcher, session, "SET search_path = \"m2.shop.public\";");
+        INFO(error_of(set));
+        REQUIRE(set->is_success());
+        auto found = run(dispatcher, session, "SELECT id FROM orders;");
+        INFO(error_of(found));
+        REQUIRE(found->is_success());
+        CHECK(sorted_int_rows(found) == rows_t{{1}, {2}, {3}});
+    }
+
     SECTION("a name as written first") {
         REQUIRE(run(dispatcher, "CREATE SCHEMA \"m2.shop.public\";")->is_success());
         REQUIRE(run(dispatcher, "CREATE TABLE \"m2.shop.public\".orders (id BIGINT);")->is_success());

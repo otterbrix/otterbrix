@@ -82,7 +82,8 @@ so the array need not outlive the call. The backend actors belong to the host an
   as a write into the system catalog.
 - **The place** is the session's `search_path`, one value: `SET search_path = 's' | 'd.s' | 'c.s' | 'c.d.s'`, `d.s`
   and `c.s` read as the first two parts of `x.s.t`. SET checks its shape (a list, an empty part or more than three
-  parts is `invalid_parameter`), folds it to lower case, completes it with the current place, checks that it exists
+  parts is `invalid_parameter`), folds its unquoted parts to lower case (`'"A.b"'` and the identifier `"A.b"` are one
+  schema, dots and case as written), completes it with the current place, checks that it exists
   (`schema_not_exists`, `database_not_exists`) and keeps it by name, in its database's own names: `'c.s'` is kept as
   `c.d.s`. It
   rolls back with the transaction like any setting. `ALTER SYSTEM SET search_path` stores the text as written,

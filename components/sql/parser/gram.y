@@ -2236,7 +2236,16 @@ var_list:	var_value								{ $$ = list_make1(resource, $1); }
 			| var_list ',' var_value				{ $$ = lappend(resource, $1, $3); }
 		;
 
-var_value:	opt_boolean_or_string
+/* A word is a column reference, not a string: search_path takes it as one name, dots and case included. */
+var_value:	TRUE_P
+				{ $$ = makeStringConst(resource, pstrdup(resource, "true"), @1); }
+			| FALSE_P
+				{ $$ = makeStringConst(resource, pstrdup(resource, "false"), @1); }
+			| ON
+				{ $$ = makeStringConst(resource, pstrdup(resource, "on"), @1); }
+			| NonReservedWord
+				{ $$ = makeColumnRef(resource, $1, NIL, @1, yyscanner); }
+			| Sconst
 				{ $$ = makeStringConst(resource, $1, @1); }
 			| NumericOnly
 				{ $$ = makeAConst(resource, $1, @1); }

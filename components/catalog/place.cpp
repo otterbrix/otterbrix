@@ -1,10 +1,11 @@
 #include "place.hpp"
 
-#include <algorithm>
+#include <components/compute/kernel_utils.hpp>
+
 #include <array>
-#include <cctype>
 #include <cstddef>
 #include <initializer_list>
+#include <vector>
 
 namespace components::catalog {
 
@@ -35,20 +36,34 @@ namespace components::catalog {
         }
     } // namespace
 
-    std::string place_t::to_string() const {
-        std::string written;
+    std::pmr::string place_t::to_string(std::pmr::memory_resource* resource) const {
+        std::pmr::string written{resource};
         if (database.t.empty() && schema.t.empty()) {
             return written;
         }
         if (!connection.t.empty()) {
-            written += connection.t;
+            compute::append_identifier(connection.t, &written);
             written += '.';
         }
-        written += database.t;
+        compute::append_identifier(database.t, &written);
         written += '.';
-        written += schema.t;
+        compute::append_identifier(schema.t, &written);
         return written;
     }
+
+    namespace {
+        bool has_unquoted_comma(std::string_view text) {
+            bool quoted = false;
+            for (const char symbol : text) {
+                if (symbol == '"') {
+                    quoted = !quoted;
+                } else if (symbol == ',' && !quoted) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    } // namespace
 
     core::result_wrapper_t<std::pmr::string> canonical_search_path(std::string_view raw,
                                                                    std::pmr::memory_resource* resource) {
@@ -56,48 +71,31 @@ namespace components::catalog {
         if (raw.empty()) {
             return std::pmr::string{resource};
         }
-        const auto parts = parts_of(raw);
-        const bool shaped =
-            parts.count <= 3 && std::none_of(parts.part.begin(),
-                                             parts.part.begin() + static_cast<std::ptrdiff_t>(parts.count),
-                                             [](auto part) {
-                                                 return part.empty() ||
-                                                        std::any_of(part.begin(), part.end(), [](unsigned char c) {
-                                                            return c == ',' || std::isspace(c);
-                                                        });
-                                             });
-        if (!shaped) {
+        std::pmr::vector<std::pmr::string> parts{resource};
+        if (has_unquoted_comma(raw) || !compute::split_qualified_name(raw, &parts) || parts.size() > 3) {
             return core::error_t{
                 core::error_code_t::invalid_parameter,
                 std::pmr::string{"search_path takes one place: [[connection.]database.]schema", resource}};
         }
-        std::pmr::string canonical{raw, resource};
-        std::transform(canonical.begin(), canonical.end(), canonical.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
+        std::pmr::string canonical{resource};
+        for (const auto& part : parts) {
+            if (!canonical.empty()) {
+                canonical += '.';
+            }
+            compute::append_identifier(part, &canonical);
+        }
         return canonical;
     }
 
-    place_t place_of(std::string_view search_path) {
-        if (search_path.empty()) {
-            return place_t{};
-        }
-        const auto parts = parts_of(search_path);
-        const auto& part = parts.part;
-        switch (parts.count) {
-            case 1:
-                return place_t{core::connection_name_t{},
-                               core::dbname_t{std::string{main_database}},
-                               core::schema_t{std::string{part[0]}}};
-            case 2:
-                return place_t{core::connection_name_t{},
-                               core::dbname_t{std::string{part[0]}},
-                               core::schema_t{std::string{part[1]}}};
-            default:
-                return place_t{core::connection_name_t{std::string{part[0]}},
-                               core::dbname_t{std::string{part[1]}},
-                               core::schema_t{std::string{part[2]}}};
-        }
+    bool names_schema_alone(std::string_view search_path, std::pmr::memory_resource* resource) {
+        std::pmr::vector<std::pmr::string> parts{resource};
+        return compute::split_qualified_name(search_path, &parts) && parts.size() == 1;
+    }
+
+    place_t place_of(std::string_view search_path, std::pmr::memory_resource* resource) {
+        return complete_place(search_path,
+                              place_t{core::connection_name_t{}, core::dbname_t{std::string{main_database}}, {}},
+                              resource);
     }
 
     place_t complete_name(const place_t& place,
@@ -197,12 +195,24 @@ namespace components::catalog {
         return true;
     }
 
-    place_t complete_place(std::string_view value, const place_t& current) {
-        const auto parts = parts_of(value);
-        if (parts.count == 1) {
-            return place_t{current.connection, current.database, core::schema_t{std::string{parts.part[0]}}};
+    place_t complete_place(std::string_view value, const place_t& current, std::pmr::memory_resource* resource) {
+        std::pmr::vector<std::pmr::string> parts{resource};
+        // The empty search_path: no place.
+        if (!compute::split_qualified_name(value, &parts)) {
+            return place_t{};
         }
-        return place_of(value);
+        switch (parts.size()) {
+            case 1:
+                return place_t{current.connection, current.database, core::schema_t{std::string{parts[0]}}};
+            case 2:
+                return place_t{core::connection_name_t{},
+                               core::dbname_t{std::string{parts[0]}},
+                               core::schema_t{std::string{parts[1]}}};
+            default:
+                return place_t{core::connection_name_t{std::string{parts[0]}},
+                               core::dbname_t{std::string{parts[1]}},
+                               core::schema_t{std::string{parts[2]}}};
+        }
     }
 
 } // namespace components::catalog

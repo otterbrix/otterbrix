@@ -19,8 +19,9 @@ namespace components::catalog {
         core::dbname_t database;
         core::schema_t schema;
 
-        // The full spelling the session keeps: database.schema, or connection.database.schema.
-        std::string to_string() const;
+        // The full spelling the session keeps: database.schema, or connection.database.schema, a part quoted when it
+        // must be.
+        std::pmr::string to_string(std::pmr::memory_resource* resource) const;
         bool operator==(const place_t&) const = default;
     };
 
@@ -58,16 +59,21 @@ namespace components::catalog {
                                                 place_t* place,
                                                 core::relname_t* spelled);
 
-    // A search_path value as written ('s' | 'd.s' | 'c.d.s'), its parts lower-cased; one place, no list.
+    // A search_path value as written ('s' | 'd.s' | 'c.d.s'): an unquoted part is lower-cased, a quoted one ('"A.b"')
+    // is one part as it is; one place, no list.
     [[nodiscard]] core::result_wrapper_t<std::pmr::string> canonical_search_path(std::string_view raw,
                                                                                  std::pmr::memory_resource* resource);
 
+    // True when a canonical search_path is one part.
+    [[nodiscard]] bool names_schema_alone(std::string_view search_path, std::pmr::memory_resource* resource);
+
     // The place a canonical search_path names; one part ('s', as ALTER SYSTEM keeps it) is a schema of main, two a
     // schema of a local database.
-    [[nodiscard]] place_t place_of(std::string_view search_path);
+    [[nodiscard]] place_t place_of(std::string_view search_path, std::pmr::memory_resource* resource);
 
     // A SET's canonical value completed with the current place: one part takes its connection and database; two
     // parts name a local database, as a three-part relation name does.
-    [[nodiscard]] place_t complete_place(std::string_view value, const place_t& current);
+    [[nodiscard]] place_t
+    complete_place(std::string_view value, const place_t& current, std::pmr::memory_resource* resource);
 
 } // namespace components::catalog

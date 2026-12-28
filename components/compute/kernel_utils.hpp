@@ -28,6 +28,10 @@ namespace components::compute {
     // keyword that is reserved to some extent.
     void append_identifier(std::string_view name, std::pmr::string* text);
 
+    // PostgreSQL's SplitIdentifierString on '.': an unquoted part is trimmed and folded to lower case, a quoted one
+    // keeps its case, "" standing for a quote. False on a malformed name.
+    [[nodiscard]] bool split_qualified_name(std::string_view text, std::pmr::vector<std::pmr::string>* parts);
+
     // The engine of the volatile functions that draw at random, one per thread.
     std::mt19937_64& random_engine();
 

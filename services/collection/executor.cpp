@@ -3542,6 +3542,8 @@ namespace services::collection::executor {
         struct set_place_t {
             bool sets{false};
             components::catalog::place_t place;
+            // The name the place is looked up by.
+            qualified_name_t name{};
         };
 
         core::result_wrapper_t<set_place_t> place_set_by(std::pmr::memory_resource* resource,
@@ -3563,12 +3565,19 @@ namespace services::collection::executor {
                     return set_place_t{true, components::catalog::place_t{}};
                 }
                 // A schema alone is completed with the session's database: a session without a place has none.
-                if (canonical.find('.') == std::pmr::string::npos && current.database.t.empty()) {
+                const bool schema_alone = components::catalog::names_schema_alone(canonical, resource);
+                if (schema_alone && current.database.t.empty()) {
                     return core::error_t{
                         core::error_code_t::invalid_parameter,
                         std::pmr::string{"search_path takes one place: [[connection.]database.]schema", resource}};
                 }
-                return set_place_t{true, components::catalog::complete_place(canonical, current)};
+                auto place = components::catalog::complete_place(canonical, current, resource);
+                qualified_name_t name{place.connection, place.database, place.schema, core::relname_t{}};
+                // A schema alone that holds dots stays as written: the resolve may read it as the place they spell.
+                if (schema_alone && place.schema.t.find('.') != std::string::npos) {
+                    name = qualified_name_t{place.schema, core::relname_t{}};
+                }
+                return set_place_t{true, std::move(place), std::move(name)};
             }
             return set_place_t{};
         }
@@ -3584,7 +3593,7 @@ namespace services::collection::executor {
                     assignments.push_back(
                         components::catalog::setting_assignment_t::to_default(assignment.id, resource));
                 } else if (assignment.id == components::catalog::setting_id::search_path) {
-                    assignments.emplace_back(assignment.id, place.to_string(), resource);
+                    assignments.emplace_back(assignment.id, place.to_string(resource), resource);
                 } else {
                     assignments.emplace_back(assignment.id, assignment.value, resource);
                 }
@@ -4081,7 +4090,7 @@ namespace services::collection::executor {
                                                resource()}})};
         }
 
-        const auto place = components::catalog::place_of(session_ctx.settings.search_path);
+        const auto place = components::catalog::place_of(session_ctx.settings.search_path, resource());
         plan.catalog_resolves.place = place;
         if (auto* root = plan.sub_queries.back().get()) {
             complete_create_target(*root, place);
@@ -4090,10 +4099,7 @@ namespace services::collection::executor {
         if (set_place.has_error()) {
             co_return execute_result_t{make_cursor(resource(), set_place.error())};
         }
-        const qualified_name_t set_place_name{set_place.value().place.connection,
-                                              set_place.value().place.database,
-                                              set_place.value().place.schema,
-                                              core::relname_t{}};
+        const auto& set_place_name = set_place.value().name;
         if (set_place.value().sets) {
             components::sql::transform::register_catalog_resolve_namespace(resource(),
                                                                            &plan.catalog_resolves,

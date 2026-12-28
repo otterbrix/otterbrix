@@ -1194,7 +1194,7 @@ namespace services::dispatcher {
     }
 
     components::catalog::place_t manager_dispatcher_t::place_of(components::session::session_id_t session) const {
-        return components::catalog::place_of(session_settings(session).search_path);
+        return components::catalog::place_of(session_settings(session).search_path, resource());
     }
 
     manager_dispatcher_t::settings_statement_t

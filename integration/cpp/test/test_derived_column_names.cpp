@@ -81,7 +81,7 @@ TEST_CASE("integration::cpp::test_derived_column_names::subquery_list") {
                   {"SELECT x.k, x.b FROM (SELECT 1 AS a, 2 AS b) AS x (k);", {"k", "b"}, nullptr},
                   {"SELECT * FROM (SELECT 1 AS a) AS x (k);", {"k"}, nullptr},
                   // The inner name is hidden: only the new one resolves.
-                  {"SELECT x.a FROM (SELECT 1 AS a) AS x (k);", {}, "was not found"},
+                  {"SELECT x.a FROM (SELECT 1 AS a) AS x (k);", {}, "column x.a does not exist"},
                   // More names than columns is a refusal before any execution (DuckDB's wording).
                   {"SELECT * FROM (SELECT 1 AS a) AS x (k, m);",
                    {},
@@ -160,7 +160,7 @@ TEST_CASE("integration::cpp::test_derived_column_names::view_list") {
                   // A partial list: the first column renamed, the second keeps its name.
                   {"SELECT k, b FROM g.v2;", {"k", "b"}, nullptr},
                   // The body's own name is hidden behind the list.
-                  {"SELECT a FROM g.v1;", {}, "was not found"},
+                  {"SELECT a FROM g.v1;", {}, "column \"a\" does not exist"},
                   // More names than the body answers is a refusal, as for a subquery.
                   {"CREATE VIEW g.v3 (k, n, m) AS SELECT 1 AS a;",
                    {},
@@ -194,7 +194,7 @@ TEST_CASE("integration::cpp::test_derived_column_names::view_list_survives_resta
         run_cases(d,
                   {
                       {"SELECT k, n FROM g.v1;", {"k", "n"}, nullptr},
-                      {"SELECT a FROM g.v1;", {}, "was not found"},
+                      {"SELECT a FROM g.v1;", {}, "column \"a\" does not exist"},
                       {"SELECT k, n FROM g.\"v s\";", {"k", "n"}, nullptr},
                   });
     }

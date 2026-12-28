@@ -556,8 +556,9 @@ namespace components::sql::transform {
                             }
                         } else if (val_type == types::logical_type::STRING_LITERAL ||
                                    col_type == types::logical_type::DECIMAL ||
-                                   val_type == types::logical_type::DECIMAL) {
-                            // DECIMAL has no promotion path: the cell waits for the table column's type.
+                                   val_type == types::logical_type::DECIMAL ||
+                                   types::promotion_narrows_unsigned(col_type, val_type)) {
+                            // No promotion holds both types: the cell waits for the table column's type.
                             defer(std::move(value), global_row);
                             continue;
                         } else if (types::is_arithmetic_numeric(col_type) && types::is_arithmetic_numeric(val_type)) {
@@ -583,7 +584,8 @@ namespace components::sql::transform {
                             auto element = value_element;
                             if (column_element != value_element) {
                                 if (!types::is_arithmetic_numeric(column_element.type()) ||
-                                    !types::is_arithmetic_numeric(value_element.type())) {
+                                    !types::is_arithmetic_numeric(value_element.type()) ||
+                                    types::promotion_narrows_unsigned(column_element.type(), value_element.type())) {
                                     defer(std::move(value), global_row);
                                     continue;
                                 }

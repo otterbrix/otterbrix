@@ -9,6 +9,7 @@
 
 #include <components/catalog/catalog_codes.hpp>
 #include <components/catalog/system_table_schemas.hpp>
+#include <components/catalog/type_display.hpp>
 #include <components/cursor/cursor.hpp>
 #include <components/expressions/aggregate_expression.hpp>
 #include <components/expressions/cast_expression.hpp>
@@ -329,6 +330,15 @@ namespace services::dispatcher { namespace {
             auto& binding = node->column_bindings()[column];
             if (auto error = data->settle_column(column, binding.target_type, binding.cast, settings);
                 error.contains_error()) {
+                // Worded as PostgreSQL words an INSERT overflow.
+                if (error.type == core::error_code_t::numeric_value_out_of_range &&
+                    components::types::is_arithmetic_numeric(binding.target_type.type())) {
+                    return core::error_t(
+                        error.type,
+                        std::pmr::string{components::catalog::format_type_be(binding.target_type, false) +
+                                             " out of range",
+                                         resource});
+                }
                 return error;
             }
             auto target_type = binding.target_type;

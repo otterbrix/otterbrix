@@ -2614,7 +2614,15 @@ namespace services::dispatcher {
             const bool numbers = std::all_of(types.begin(), types.end(), [](const auto& type) {
                 return type.type() == logical_type::NA || components::types::is_arithmetic_numeric(type.type());
             });
-            if (numbers) {
+            // No integer type holds both UHUGEINT and a signed type: such a column waits too.
+            const bool narrows_uhugeint =
+                std::any_of(types.begin(),
+                            types.end(),
+                            [](const auto& type) { return type.type() == logical_type::UHUGEINT; }) &&
+                std::any_of(types.begin(), types.end(), [](const auto& type) {
+                    return components::types::is_signed(type.type());
+                });
+            if (numbers && !narrows_uhugeint) {
                 RETURN_IF_ERROR(settle_values_column(context, values, column, types));
             }
         }

@@ -268,7 +268,8 @@ namespace components::sql::transform {
             }
             const auto col_type = column->type().type();
             const auto val_type = bound.type().type();
-            const bool deferrable_decimal = is_decimal_numeric_pair(col_type, val_type);
+            const bool waits_for_target =
+                is_decimal_numeric_pair(col_type, val_type) || types::promotion_narrows_unsigned(col_type, val_type);
             if (!deferred.empty()) {
                 const uint64_t global_row = global_row_of(param.chunk_index, param.row);
                 std::erase_if(deferred,
@@ -288,7 +289,7 @@ namespace components::sql::transform {
                         }
                     }
                 }
-                if (foreign_cells_present && deferrable_decimal) {
+                if (foreign_cells_present && waits_for_target) {
                     column->set_null(param.row, true);
                     const uint64_t global_row = global_row_of(param.chunk_index, param.row);
                     deferred.push_back(logical_plan::deferred_cell_t{global_row, column_index, bound, {}});

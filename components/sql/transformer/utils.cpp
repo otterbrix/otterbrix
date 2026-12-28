@@ -1228,6 +1228,35 @@ namespace components::sql::transform {
                 return make_integer_value(resource, t, exact);
             }
             switch (t) {
+                case LT::UHUGEINT: {
+                    types::int128_t exact{0};
+                    switch (parse_exact_integer(text, exact)) {
+                        case integer_text_t::exact:
+                            break;
+                        case integer_text_t::out_of_range: {
+                            types::uint128_t upper_half{0};
+                            if (parse_exact_unsigned_integer(text, upper_half) != integer_text_t::exact) {
+                                return cast_out_of_range(resource, t, text);
+                            }
+                            return vector::make_scalar(resource, upper_half);
+                        }
+                        case integer_text_t::not_an_integer: {
+                            if (is_string_literal) {
+                                return invalid_cast_input(resource, t, "'" + text + "'");
+                            }
+                            auto rounded = parse_exact_decimal(resource, text, types::DECIMAL_MAX_WIDTH, 0);
+                            if (rounded.has_error()) {
+                                return invalid_cast_input(resource, t, text);
+                            }
+                            exact = rounded.value();
+                            break;
+                        }
+                    }
+                    if (exact < types::int128_t{0}) {
+                        return cast_out_of_range(resource, t, text);
+                    }
+                    return vector::make_scalar(resource, static_cast<types::uint128_t>(exact));
+                }
                 case LT::DOUBLE:
                 case LT::FLOAT: {
                     double parsed = 0.0;

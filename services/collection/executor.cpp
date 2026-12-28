@@ -4185,6 +4185,11 @@ namespace services::collection::executor {
                 }
             }
         }
+        if (auto misqualified =
+                services::catalog_resolve::refuse_misqualified_columns(resource(), plan.catalog_resolves);
+            misqualified.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(misqualified))};
+        }
         // PostgreSQL 18 checks a search_path's schemas on use; a place is checked when it is set and
         // kept by name.
         if (set_place.value().sets) {

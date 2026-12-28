@@ -76,6 +76,7 @@ namespace components::sql::transform {
             VALUE_OR_RETURN(source_child, transform_from_source(node.fromClause, source_names, plan));
             names.right_name = source_names.left_name;
             names.right_alias = source_names.left_alias;
+            names.cte_names = source_names.cte_names;
             names.right_element = number_source_element(*source_child);
         }
         VALUE_OR_RETURN(updates, transform_set_list(node.targetList, names, plan));

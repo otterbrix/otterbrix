@@ -166,6 +166,26 @@ TEST_CASE("integration::cpp::connection_names::a_name_that_names_nothing_or_two_
         });
 }
 
+TEST_CASE("integration::cpp::connection_names::a_column_names_its_table_by_any_of_its_names") {
+    catalog_t host("test_connection_names/column");
+    check(host,
+          {
+              {"pg.shop", "SELECT pg.shop.customers.v FROM customers;", "21"},
+              {"pg.shop", "SELECT pg.shop_db.shop.customers.v FROM customers;", "21"},
+              {"", "SELECT pg.shop_db.shop.customers.v FROM pg.shop.customers;", "21"},
+              {"", "SELECT pg.shop.customers.v FROM pg.shop_db.shop.customers;", "21"},
+              {"local.eg", "SELECT local.eg.regions.v FROM regions;", "1"},
+          });
+    for (const std::string sql : {"SELECT pg2.shop.customers.v FROM customers;",
+                                  "SELECT shop_db.shop.customers.v FROM customers;",
+                                  "SELECT pg.other.shop.customers.v FROM pg.shop.customers;"}) {
+        INFO(sql);
+        const auto session = otterbrix::session_id_t();
+        host.db.ok(session, "SET search_path = 'pg.shop';");
+        CHECK(host.db.refused(session, sql).type == code::table_not_exists);
+    }
+}
+
 TEST_CASE("integration::cpp::connection_names::a_place_in_a_connection_by_its_name") {
     catalog_t host("test_connection_names/place");
     const auto session = otterbrix::session_id_t();

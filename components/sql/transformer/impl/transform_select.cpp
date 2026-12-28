@@ -239,6 +239,7 @@ namespace components::sql::transform {
                 if (unqualified) {
                     if (const auto* cte = visible_cte(written.collection.t); cte != nullptr) {
                         slot_name.collection = written.collection.t;
+                        names.cte_names.push_back(written.collection.t);
                         auto agg = logical_plan::make_node_aggregate(resource_, qualified_name_t{});
                         hidden_ctes_.push_back(hidden_ctes_t{cte->clause, cte->position});
                         auto transformed = transform_select(*cte->body, plan);
@@ -250,6 +251,7 @@ namespace components::sql::transform {
                     }
                     if (recursive_cte_queries_.count(written.collection.t)) {
                         slot_name.collection = written.collection.t;
+                        names.cte_names.push_back(written.collection.t);
                         VALUE_OR_RETURN(auto agg, build_recursive_cte_ref(written.collection.t, visible, plan));
                         return agg;
                     }
@@ -380,6 +382,7 @@ namespace components::sql::transform {
             for (const auto& element : inner.extra_left) {
                 carry(element.name, element.alias, element.source_element);
             }
+            names.cte_names.insert(names.cte_names.end(), inner.cte_names.begin(), inner.cte_names.end());
 
             auto prev = node_join;
             names.left_element = number_source_element(*prev);
@@ -753,14 +756,18 @@ namespace components::sql::transform {
                     const auto order = is_desc ? sort_order::desc : sort_order::asc;
                     column_ref_t field(resource_);
                     if (nodeTag(sortby->node) == T_ColumnRef) {
-                        VALUE_OR_RETURN(
-                            auto resolved,
-                            columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(sortby->node), union_names));
+                        VALUE_OR_RETURN(auto resolved,
+                                        columnref_to_field(resource_,
+                                                           pg_ptr_cast<ColumnRef>(sortby->node),
+                                                           union_names,
+                                                           &catalog_resolves_));
                         field = std::move(resolved);
                     } else if (nodeTag(sortby->node) == T_A_Indirection) {
-                        VALUE_OR_RETURN(
-                            field,
-                            indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(sortby->node), union_names));
+                        VALUE_OR_RETURN(field,
+                                        indirection_to_field(resource_,
+                                                             pg_ptr_cast<A_Indirection>(sortby->node),
+                                                             union_names,
+                                                             &catalog_resolves_));
                     } else if (nodeTag(sortby->node) == T_A_Const) {
                         auto* value = &(pg_ptr_cast<A_Const>(sortby->node)->val);
                         if (nodeTag(value) != T_Integer) {
@@ -1075,7 +1082,8 @@ namespace components::sql::transform {
                         }
                         has_non_star = true;
                         {
-                            VALUE_OR_RETURN(auto col, columnref_to_field(resource_, col_ref, names));
+                            VALUE_OR_RETURN(auto col,
+                                            columnref_to_field(resource_, col_ref, names, &catalog_resolves_));
                             if (nodeTag(col_ref->fields->lst.back().data) == T_A_Star && col.is_qualified()) {
                                 std::pmr::vector<std::pmr::string> star_path{resource_};
                                 star_path.emplace_back(std::pmr::string{col.table.collection.t, resource_});
@@ -1121,7 +1129,10 @@ namespace components::sql::transform {
                         if (cast->arg && nodeTag(cast->arg) == T_ColumnRef) {
                             VALUE_OR_RETURN(auto target_type_res, get_type(resource_, cast->typeName));
                             VALUE_OR_RETURN(auto col_ref,
-                                            columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(cast->arg), names));
+                                            columnref_to_field(resource_,
+                                                               pg_ptr_cast<ColumnRef>(cast->arg),
+                                                               names,
+                                                               &catalog_resolves_));
                             auto field_name = std::string(col_ref.field.storage().back());
                             std::string alias = res->name ? res->name : field_name;
                             has_non_star = true;
@@ -1303,7 +1314,7 @@ namespace components::sql::transform {
                                 core::error_code_t::unimplemented_yet,
                                 std::pmr::string{"struct field wildcard (alias.struct).* not supported", resource_});
                         }
-                        VALUE_OR_RETURN(auto col, node_to_field(resource_, res->val, names));
+                        VALUE_OR_RETURN(auto col, node_to_field(resource_, res->val, names, &catalog_resolves_));
                         auto& field = col.field;
                         if (field.storage().size() == 1 && field.storage().front() == "*") {
                             break;
@@ -1888,11 +1899,17 @@ namespace components::sql::transform {
                 for (auto on_it : node.distinctClause->lst) {
                     if (nodeTag(on_it.data) == T_ColumnRef) {
                         VALUE_OR_RETURN(auto key,
-                                        columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(on_it.data), names));
+                                        columnref_to_field(resource_,
+                                                           pg_ptr_cast<ColumnRef>(on_it.data),
+                                                           names,
+                                                           &catalog_resolves_));
                         on_keys.emplace_back(std::move(key.field));
                     } else if (nodeTag(on_it.data) == T_A_Indirection) {
                         VALUE_OR_RETURN(auto res,
-                                        indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(on_it.data), names));
+                                        indirection_to_field(resource_,
+                                                             pg_ptr_cast<A_Indirection>(on_it.data),
+                                                             names,
+                                                             &catalog_resolves_));
                         on_keys.emplace_back(std::move(res.field));
                     } else {
                         return core::error_t(
@@ -1907,12 +1924,17 @@ namespace components::sql::transform {
                         auto* sortby = pg_ptr_cast<SortBy>(sort_it.data);
                         if (nodeTag(sortby->node) == T_ColumnRef) {
                             VALUE_OR_RETURN(auto key,
-                                            columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(sortby->node), names));
+                                            columnref_to_field(resource_,
+                                                               pg_ptr_cast<ColumnRef>(sortby->node),
+                                                               names,
+                                                               &catalog_resolves_));
                             lead_sort_names.emplace_back(key.field.as_pmr_string());
                         } else if (nodeTag(sortby->node) == T_A_Indirection) {
-                            VALUE_OR_RETURN(
-                                auto res,
-                                indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(sortby->node), names));
+                            VALUE_OR_RETURN(auto res,
+                                            indirection_to_field(resource_,
+                                                                 pg_ptr_cast<A_Indirection>(sortby->node),
+                                                                 names,
+                                                                 &catalog_resolves_));
                             lead_sort_names.emplace_back(res.field.as_pmr_string());
                         } else {
                             lead_sort_names

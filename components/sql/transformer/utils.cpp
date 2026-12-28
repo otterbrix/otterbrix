@@ -56,18 +56,44 @@ namespace components::sql::transform {
             return elements;
         }
 
-        bool answers(const element_view_t& element, const column_ref_t& ref) {
+        bool answers(const element_view_t& element, const qualified_name_t& table) {
             auto slot_answers = [](const std::string& reference, const std::string& element) {
                 return reference.empty() || reference == element;
             };
 
             if (!element.alias->empty()) {
-                return ref.table == qualified_name_t{core::relname_t{*element.alias}};
+                return table == qualified_name_t{core::relname_t{*element.alias}};
             }
-            return slot_answers(ref.table.connection.t, element.name->connection.t) &&
-                   slot_answers(ref.table.database.t, element.name->database.t) &&
-                   slot_answers(ref.table.schema.t, element.name->schema.t) &&
-                   slot_answers(ref.table.collection.t, element.name->collection.t);
+            return slot_answers(table.connection.t, element.name->connection.t) &&
+                   slot_answers(table.database.t, element.name->database.t) &&
+                   slot_answers(table.schema.t, element.name->schema.t) &&
+                   slot_answers(table.collection.t, element.name->collection.t);
+        }
+
+        // Whether `table`, of more parts than `element` is written with, can still name it. The first of three parts is
+        // a local database or a connection, so it may stand for either of the other name's.
+        bool may_answer(const element_view_t& element, const qualified_name_t& table) {
+            const auto& name = *element.name;
+            if (!element.alias->empty() || name.collection != table.collection) {
+                return false;
+            }
+            if (!name.schema.t.empty() && name.schema != table.schema) {
+                return false;
+            }
+            if (name.database.t.empty() || table.database.t.empty()) {
+                return true;
+            }
+            if (name.connection.t.empty() == table.connection.t.empty()) {
+                return name.connection == table.connection && name.database == table.database;
+            }
+            return name.connection.t.empty() ? name.database.t == table.connection.t
+                                             : name.connection.t == table.database.t;
+        }
+
+        bool is_cte(const name_collection_t& names, const element_view_t& element) {
+            return element.name->schema.t.empty() &&
+                   std::find(names.cte_names.begin(), names.cte_names.end(), element.name->collection.t) !=
+                       names.cte_names.end();
         }
 
         std::string spell(const element_view_t& element) {
@@ -210,15 +236,30 @@ namespace components::sql::transform {
         return expressions::NO_SOURCE_ELEMENT;
     }
 
+    bool name_collection_t::may_hold(const qualified_name_t& table) const {
+        const auto elements = elements_of(*this);
+        return std::any_of(elements.begin(), elements.end(), [&](const element_view_t& element) {
+            return element.exists() &&
+                   (answers(element, table) || (!is_cte(*this, element) && may_answer(element, table)));
+        });
+    }
+
+    bool from_element_t::may_be(const qualified_name_t& table) const {
+        const element_view_t element{&name, &alias, source_element};
+        return answers(element, table) || may_answer(element, table);
+    }
+
     core::result_wrapper_t<expressions::source_element_id_t>
-    name_collection_t::resolve(std::pmr::memory_resource* resource, const column_ref_t& ref) const {
+    name_collection_t::resolve(std::pmr::memory_resource* resource,
+                               const column_ref_t& ref,
+                               logical_plan::catalog_resolves_t* resolves) const {
         const auto elements = elements_of(*this);
 
         const element_view_t* answered = nullptr;
         std::string answering;
         size_t count = 0;
         for (const auto& element : elements) {
-            if (!element.exists() || !answers(element, ref)) {
+            if (!element.exists() || !answers(element, ref.table)) {
                 continue;
             }
             ++count;
@@ -233,6 +274,24 @@ namespace components::sql::transform {
         }
         if (count > 1) {
             return refusal(resource, ref, refusal_reason::ambiguous, answering);
+        }
+
+        // Of `t` and `s.t`, `d.s.t` is `s.t`: the place completes both, so `t` is it only when they are one table.
+        const element_view_t* nearest = nullptr;
+        for (const auto& element : elements) {
+            if (!is_cte(*this, element) && may_answer(element, ref.table) &&
+                (nearest == nullptr || (nearest->name->schema.t.empty() && !element.name->schema.t.empty()))) {
+                nearest = &element;
+            }
+        }
+        if (nearest != nullptr) {
+            logical_plan::qualified_reference_t reference{ref.table, *nearest->name};
+            auto& references = resolves->qualified_references;
+            if (std::find(references.begin(), references.end(), reference) == references.end()) {
+                register_catalog_resolve_table(resource, resolves, reference.element);
+                references.push_back(std::move(reference));
+            }
+            return nearest->source_element;
         }
 
         for (const auto& element : elements) {
@@ -283,8 +342,40 @@ namespace components::sql::transform {
         return found == using_columns.end() ? nullptr : &*found;
     }
 
-    core::result_wrapper_t<column_ref_t>
-    columnref_to_field(std::pmr::memory_resource* resource, ColumnRef* ref, const name_collection_t& names) {
+    qualified_name_t qualification_of(const ColumnRef* ref) {
+        qualified_name_t table;
+        const auto& segments = ref->fields->lst;
+        if (segments.size() > MAX_COLUMN_REF_SEGMENTS) {
+            return table;
+        }
+        auto it = segments.begin();
+        auto take = [&](auto& slot) {
+            slot = std::string{strVal(it->data)};
+            ++it;
+        };
+        switch (segments.size()) {
+            case 5:
+                take(table.connection);
+                [[fallthrough]];
+            case 4:
+                take(table.database);
+                [[fallthrough]];
+            case 3:
+                take(table.schema);
+                [[fallthrough]];
+            case 2:
+                take(table.collection);
+                break;
+            default:
+                break;
+        }
+        return table;
+    }
+
+    core::result_wrapper_t<column_ref_t> columnref_to_field(std::pmr::memory_resource* resource,
+                                                            ColumnRef* ref,
+                                                            const name_collection_t& names,
+                                                            logical_plan::catalog_resolves_t* resolves) {
         const auto& segments = ref->fields->lst;
         if (segments.empty()) {
             return column_ref_t(resource);
@@ -295,37 +386,12 @@ namespace components::sql::transform {
         }
 
         column_ref_t out(resource);
-        auto it = segments.begin();
-        auto take = [&](auto& slot) {
-            slot = std::string{strVal(it->data)};
-            ++it;
-        };
-        switch (segments.size()) {
-            case 5:
-                take(out.table.connection);
-                take(out.table.database);
-                take(out.table.schema);
-                take(out.table.collection);
-                break;
-            case 4:
-                take(out.table.database);
-                take(out.table.schema);
-                take(out.table.collection);
-                break;
-            case 3:
-                take(out.table.schema);
-                take(out.table.collection);
-                break;
-            case 2:
-                take(out.table.collection);
-                break;
-            default:
-                break;
-        }
+        out.table = qualification_of(ref);
 
         std::pmr::vector<std::pmr::string> field_path(resource);
-        field_path.emplace_back(nodeTag(it->data) == T_A_Star ? std::pmr::string{"*", resource}
-                                                              : pmrStrVal(it->data, resource));
+        auto* column = segments.back().data;
+        field_path.emplace_back(nodeTag(column) == T_A_Star ? std::pmr::string{"*", resource}
+                                                            : pmrStrVal(column, resource));
         out.field = expressions::key_t{std::move(field_path)};
 
         if (!out.is_qualified()) {
@@ -345,19 +411,23 @@ namespace components::sql::transform {
             return out;
         }
         out.field.set_qualifier(out.table.collection.t);
-        VALUE_OR_RETURN(auto element, names.resolve(resource, out));
+        VALUE_OR_RETURN(auto element, names.resolve(resource, out, resolves));
         out.field.set_source_element(element);
         return out;
     }
 
     core::result_wrapper_t<column_ref_t> indirection_to_field(std::pmr::memory_resource* resource,
                                                               A_Indirection* indirection,
-                                                              const name_collection_t& names) {
+                                                              const name_collection_t& names,
+                                                              logical_plan::catalog_resolves_t* resolves) {
         column_ref_t ref(resource);
         if (nodeTag(indirection->arg) == T_ColumnRef) {
-            VALUE_OR_RETURN(ref, columnref_to_field(resource, pg_ptr_cast<ColumnRef>(indirection->arg), names));
+            VALUE_OR_RETURN(ref,
+                            columnref_to_field(resource, pg_ptr_cast<ColumnRef>(indirection->arg), names, resolves));
         } else if (nodeTag(indirection->arg) == T_A_Indirection) {
-            VALUE_OR_RETURN(ref, indirection_to_field(resource, pg_ptr_cast<A_Indirection>(indirection->arg), names));
+            VALUE_OR_RETURN(
+                ref,
+                indirection_to_field(resource, pg_ptr_cast<A_Indirection>(indirection->arg), names, resolves));
         } else {
             return core::error_t{core::error_code_t::sql_parse_error,
                                  std::pmr::string{"field selection is supported only on a column reference", resource}};
@@ -375,13 +445,15 @@ namespace components::sql::transform {
         return ref;
     }
 
-    core::result_wrapper_t<column_ref_t>
-    node_to_field(std::pmr::memory_resource* resource, Node* node, const name_collection_t& names) {
+    core::result_wrapper_t<column_ref_t> node_to_field(std::pmr::memory_resource* resource,
+                                                       Node* node,
+                                                       const name_collection_t& names,
+                                                       logical_plan::catalog_resolves_t* resolves) {
         if (nodeTag(node) == T_ColumnRef) {
-            return columnref_to_field(resource, pg_ptr_cast<ColumnRef>(node), names);
+            return columnref_to_field(resource, pg_ptr_cast<ColumnRef>(node), names, resolves);
         }
         if (nodeTag(node) == T_A_Indirection) {
-            return indirection_to_field(resource, pg_ptr_cast<A_Indirection>(node), names);
+            return indirection_to_field(resource, pg_ptr_cast<A_Indirection>(node), names, resolves);
         }
         return core::error_t{core::error_code_t::sql_parse_error,
                              std::pmr::string{"expected a column reference", resource}};

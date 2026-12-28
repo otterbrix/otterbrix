@@ -24,7 +24,7 @@ namespace components::sql::transform {
                     continue;
                 }
                 if (nodeTag(col_ref->fields->lst.back().data) == T_A_Star) {
-                    VALUE_OR_RETURN(auto col, columnref_to_field(resource_, col_ref, names));
+                    VALUE_OR_RETURN(auto col, columnref_to_field(resource_, col_ref, names, &catalog_resolves_));
                     // RETURNING table.* — carry the table qualifier so the validator
                     // can expand it by result_alias.
                     if (col.is_qualified()) {

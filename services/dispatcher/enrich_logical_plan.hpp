@@ -55,6 +55,11 @@ namespace services::catalog_resolve {
     core::error_t refuse_cross_database_references(std::pmr::memory_resource* resource,
                                                    const components::logical_plan::catalog_resolves_t& resolves);
 
+    // A column qualified with another table than the one its FROM element was found as is refused; a table that was
+    // not found is left to the check of its own name.
+    core::error_t refuse_misqualified_columns(std::pmr::memory_resource* resource,
+                                              const components::logical_plan::catalog_resolves_t& resolves);
+
 } // namespace services::catalog_resolve
 
 namespace services::dispatcher {

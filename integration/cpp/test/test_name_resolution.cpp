@@ -416,9 +416,66 @@ TEST_CASE("name_resolution::column_ref::relname_qualifier") {
     require_resolved(result, "t", "t");
 }
 
-TEST_CASE("name_resolution::qualification::empty_element_slot_is_not_wildcard") {
+// Only the catalog knows the schema of a bare `t`: the element is bound here and confirmed by the executor.
+TEST_CASE("name_resolution::qualification::schema_the_element_leaves_out") {
     auto result = probe("SELECT d.t.id FROM t;", "id");
-    require_rejected(result, core::error_code_t::table_not_exists);
+    require_resolved(result, "t", "t");
+}
+
+TEST_CASE("name_resolution::qualification::column_qualified_by_more_than_its_table") {
+    database_t db(integration_fixture_path("test_name_resolution/column_qualified_by_more"));
+    db.seed({"CREATE SCHEMA s;",
+             "CREATE TABLE t (id BIGINT, v BIGINT);",
+             "CREATE TABLE s.t (id BIGINT, v BIGINT);",
+             "CREATE TABLE s.u (id BIGINT);",
+             "INSERT INTO t (id, v) VALUES (1, 10), (2, 20);",
+             "INSERT INTO s.t (id, v) VALUES (1, 100);",
+             "INSERT INTO s.u (id) VALUES (1);"});
+
+    for (const std::string sql : {
+             "SELECT public.t.id FROM t;",
+             "SELECT main.public.t.id FROM t;",
+             "SELECT main.public.t.id FROM public.t;",
+             "SELECT public.t.* FROM t WHERE public.t.v > 5 ORDER BY main.public.t.id;",
+             "SELECT public.t.v, count(public.t.id) FROM t GROUP BY public.t.v;",
+             "SELECT x FROM (SELECT public.t.id AS x FROM t) q;",
+         }) {
+        INFO(sql);
+        CHECK(run_ok(db, sql)->size() == 2);
+    }
+    CHECK(run_ok(db, "SELECT pg_catalog.pg_class.relname FROM pg_class WHERE pg_catalog.pg_class.relname = 'u';")
+              ->size() == 1);
+
+    {
+        INFO("each qualification reaches its own of two same-named tables");
+        auto cur = run_ok(db, "SELECT public.t.v, main.s.t.v FROM t JOIN s.t ON public.t.id = s.t.id;");
+        REQUIRE(cur->size() == 1);
+        CHECK(cur->chunks().front().get_value<int64_t>(0, 0) == 10);
+        CHECK(cur->chunks().front().get_value<int64_t>(1, 0) == 100);
+    }
+
+    for (const std::string sql : {
+             "SELECT s.t.id FROM t;",
+             "SELECT nosuch.public.t.id FROM t;",
+             "SELECT nosuch.s.t.id FROM s.t;",
+             "SELECT id FROM t WHERE s.t.v = 10;",
+             "SELECT id FROM t WHERE id = (SELECT max(public.u.id) FROM s.u);",
+             "SELECT id FROM t WHERE id = (SELECT max(nosuch.s.u.id) FROM s.u);",
+             "UPDATE t SET v = 0 WHERE s.t.id = 1;",
+             "CREATE VIEW bad AS SELECT s.t.id FROM t;",
+             "WITH w AS (SELECT id FROM t) SELECT public.w.id FROM w;",
+             "WITH w AS (SELECT id FROM t) SELECT public.w.id FROM w JOIN s.u ON w.id = u.id JOIN s.t ON t.id = u.id;",
+         }) {
+        INFO(sql);
+        CHECK(run_refused(db, sql).type == core::error_code_t::table_not_exists);
+    }
+
+    run_ok(db, "CREATE VIEW good AS SELECT public.t.id FROM t;");
+    CHECK(run_ok(db, "SELECT public.good.id FROM good;")->size() == 2);
+    run_ok(db, "UPDATE t SET v = 11 WHERE public.t.id = 1;");
+    CHECK(run_ok(db, "SELECT id FROM t WHERE v = 11;")->size() == 1);
+    run_ok(db, "DELETE FROM t WHERE main.public.t.id = 1 RETURNING public.t.id;");
+    CHECK(run_ok(db, "SELECT id FROM t;")->size() == 1);
 }
 
 TEST_CASE("name_resolution::qualification::two_part_from_answers_bare_relname") {
@@ -1427,9 +1484,11 @@ namespace {
                                            core::relname_t{"t"}};
         return with_parsed(sql, [&names](SelectStmt* select, std::pmr::memory_resource* resource) {
             auto* target = sql::transform::pg_ptr_cast<ResTarget>(select->targetList->lst.front().data);
+            logical_plan::catalog_resolves_t resolves;
             auto parsed = sql::transform::columnref_to_field(resource,
                                                              sql::transform::pg_ptr_cast<ColumnRef>(target->val),
-                                                             names);
+                                                             names,
+                                                             &resolves);
             REQUIRE_FALSE(parsed.has_error());
             const auto& ref = parsed.value();
             return reference_slots_t{ref.table.connection.t,

@@ -618,6 +618,14 @@ session runs in one executor, so `CLOSE ALL` reaches them there.
   gets a copy of the values in effect (`context_storage_t::execution_context`), with the time its transaction and the
   statement began.
 
+The settings MySQL's clients send (`test_set_config.cpp`):
+
+- `sql_mode` takes the modes that name what the engine always does, and refuses the others. A list without
+  `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES` (also `''`) is refused: a value that does not fit its column always is.
+- `sql_auto_is_null` takes 0, `sql_select_limit` takes `DEFAULT` or 18446744073709551615 (no limit).
+- `wait_timeout`, `net_read_timeout` and `net_write_timeout` take 1 to 31536000 seconds. The engine only keeps them:
+  the host that holds the client's connection reads them (`SHOW wait_timeout`) and applies them.
+
 ## Error position
 
 `core::error_t::position` is the 1-based character of the statement text the error points at, PostgreSQL's error

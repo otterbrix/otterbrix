@@ -17,7 +17,7 @@ namespace components::catalog {
 
     namespace {
 
-        constexpr std::array<setting_def_t, 9> known_settings{
+        constexpr std::array<setting_def_t, 15> known_settings{
             setting_def_t{"timezone",
                           "TimeZone",
                           setting_id::timezone,
@@ -54,9 +54,63 @@ namespace components::catalog {
                           "transaction_deferrable",
                           setting_id::transaction_deferrable,
                           "Whether to defer a read-only serializable transaction until it can be executed with no "
-                          "possible serialization failures."}};
+                          "possible serialization failures."},
+            setting_def_t{"sql_mode",
+                          "sql_mode",
+                          setting_id::sql_mode,
+                          "MySQL's SQL modes; only the ones the engine always follows can be set."},
+            setting_def_t{"sql_select_limit",
+                          "sql_select_limit",
+                          setting_id::sql_select_limit,
+                          "MySQL's limit on the rows of a SELECT; only no limit can be set."},
+            setting_def_t{"sql_auto_is_null",
+                          "sql_auto_is_null",
+                          setting_id::sql_auto_is_null,
+                          "MySQL's IS NULL finding the last generated id; only off can be set."},
+            setting_def_t{"wait_timeout",
+                          "wait_timeout",
+                          setting_id::wait_timeout,
+                          "Seconds the host waits for a statement on an idle connection."},
+            setting_def_t{"net_read_timeout",
+                          "net_read_timeout",
+                          setting_id::net_read_timeout,
+                          "Seconds the host waits for more data while it reads from a connection."},
+            setting_def_t{"net_write_timeout",
+                          "net_write_timeout",
+                          setting_id::net_write_timeout,
+                          "Seconds the host waits for a block to be written to a connection."}};
 
         constexpr std::string_view repeatable_read = "repeatable read";
+
+        // MySQL's default of sql_select_limit: the most rows a table may have.
+        constexpr std::string_view no_select_limit = "18446744073709551615";
+
+        // The bounds MySQL gives wait_timeout: a second to a year.
+        constexpr uint32_t max_timeout_seconds = 31536000;
+
+        core::result_wrapper_t<uint32_t>
+        timeout_seconds(std::string_view sql_name, std::string_view raw, std::pmr::memory_resource* resource) {
+            uint32_t seconds = 0;
+            const auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), seconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != raw.data() + raw.size() || seconds == 0 ||
+                seconds > max_timeout_seconds) {
+                return core::error_t(core::error_code_t::invalid_parameter,
+                                     std::pmr::string{std::string(sql_name) + " takes 1 to " +
+                                                          std::to_string(max_timeout_seconds) + " seconds, not '" +
+                                                          std::string(raw) + "'",
+                                                      resource});
+            }
+            return seconds;
+        }
+
+        core::result_wrapper_t<std::pmr::string>
+        canonical_timeout(std::string_view sql_name, std::string_view raw, std::pmr::memory_resource* resource) {
+            auto seconds = timeout_seconds(sql_name, raw, resource);
+            if (seconds.has_error()) {
+                return seconds.error();
+            }
+            return std::pmr::string{std::to_string(seconds.value()), resource};
+        }
 
         std::string to_lower(std::string_view text) {
             std::string lowered(text);
@@ -137,6 +191,18 @@ namespace components::catalog {
             case setting_id::default_transaction_deferrable:
             case setting_id::transaction_deferrable:
                 return std::pmr::string{"off", resource};
+            case setting_id::sql_mode:
+                return cache.sql_mode.to_string(resource);
+            case setting_id::sql_select_limit:
+                return std::pmr::string{no_select_limit, resource};
+            case setting_id::sql_auto_is_null:
+                return std::pmr::string{"off", resource};
+            case setting_id::wait_timeout:
+                return std::pmr::string{std::to_string(cache.wait_timeout), resource};
+            case setting_id::net_read_timeout:
+                return std::pmr::string{std::to_string(cache.net_read_timeout), resource};
+            case setting_id::net_write_timeout:
+                return std::pmr::string{std::to_string(cache.net_write_timeout), resource};
         }
         assert(false && "a setting_id with no value in the cache");
         std::abort();
@@ -172,6 +238,35 @@ namespace components::catalog {
                 return canonical_boolean("default_transaction_deferrable", raw, resource);
             case setting_id::transaction_deferrable:
                 return canonical_boolean("transaction_deferrable", raw, resource);
+            case setting_id::sql_mode: {
+                auto mode = parse_sql_mode(raw, resource);
+                if (mode.has_error()) {
+                    return mode.error();
+                }
+                return mode.value().to_string(resource);
+            }
+            case setting_id::sql_select_limit:
+                if (raw != no_select_limit) {
+                    return core::error_t(core::error_code_t::unimplemented_yet,
+                                         std::pmr::string{"sql_select_limit is not supported: it takes DEFAULT or " +
+                                                              std::string(no_select_limit) + ", no limit",
+                                                          resource});
+                }
+                return std::pmr::string{no_select_limit, resource};
+            case setting_id::sql_auto_is_null: {
+                auto value = canonical_boolean("sql_auto_is_null", raw, resource);
+                if (!value.has_error() && boolean_setting_value(value.value())) {
+                    return core::error_t(core::error_code_t::unimplemented_yet,
+                                         std::pmr::string{"sql_auto_is_null = 1 is not supported", resource});
+                }
+                return value;
+            }
+            case setting_id::wait_timeout:
+                return canonical_timeout("wait_timeout", raw, resource);
+            case setting_id::net_read_timeout:
+                return canonical_timeout("net_read_timeout", raw, resource);
+            case setting_id::net_write_timeout:
+                return canonical_timeout("net_write_timeout", raw, resource);
         }
         return core::error_t(core::error_code_t::internal_error, std::pmr::string{"unknown setting", resource});
     }
@@ -230,6 +325,31 @@ namespace components::catalog {
             case setting_id::transaction_deferrable:
                 // Deferring only waits out a read-only serializable transaction's snapshot, and none runs serializable.
                 return core::error_t::no_error();
+            case setting_id::sql_mode: {
+                auto mode = parse_sql_mode(value, resource);
+                if (mode.has_error()) {
+                    return mode.error();
+                }
+                cache.sql_mode = mode.value();
+                return core::error_t::no_error();
+            }
+            case setting_id::sql_select_limit:
+            case setting_id::sql_auto_is_null:
+                // The one value each takes is what the engine does.
+                return core::error_t::no_error();
+            case setting_id::wait_timeout:
+            case setting_id::net_read_timeout:
+            case setting_id::net_write_timeout: {
+                auto seconds = timeout_seconds(find_setting_by_id(id).sql_name, value, resource);
+                if (seconds.has_error()) {
+                    return seconds.error();
+                }
+                auto& timeout = id == setting_id::wait_timeout       ? cache.wait_timeout
+                                : id == setting_id::net_read_timeout ? cache.net_read_timeout
+                                                                     : cache.net_write_timeout;
+                timeout = seconds.value();
+                return core::error_t::no_error();
+            }
         }
         return core::error_t(core::error_code_t::internal_error, std::pmr::string{"unknown setting", resource});
     }

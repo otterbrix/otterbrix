@@ -1,5 +1,6 @@
 #pragma once
 
+#include <components/catalog/sql_mode.hpp>
 #include <core/date/time_zone.hpp>
 
 #include <cstdint>
@@ -18,6 +19,11 @@ namespace components::catalog {
         // What a transaction starts as, and what the current one is
         bool default_transaction_read_only{false};
         bool transaction_read_only{false};
+        sql_mode_t sql_mode{};
+        // Seconds, for the host that holds the client's connection to read: the engine has no connection to time out.
+        uint32_t wait_timeout{28800};
+        uint32_t net_read_timeout{30};
+        uint32_t net_write_timeout{60};
     };
 
 } // namespace components::catalog

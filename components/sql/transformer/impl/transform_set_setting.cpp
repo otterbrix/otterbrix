@@ -57,6 +57,9 @@ namespace components::sql::transform {
                     core::error_code_t::invalid_parameter,
                     std::pmr::string{"search_path takes one place: [[connection.]database.]schema", resource});
             }
+            if (node.args->lst.size() > 1) {
+                return refused("one value");
+            }
             auto* first_arg = pg_ptr_cast<Node>(node.args->lst.front().data);
             if (nodeTag(first_arg) == T_ColumnRef) {
                 const std::string_view word = strVal(pg_ptr_cast<ColumnRef>(first_arg)->fields->lst.front().data);
@@ -71,7 +74,13 @@ namespace components::sql::transform {
                 return refused("a constant");
             }
             auto* constant = pg_ptr_cast<A_Const>(first_arg);
-            if (constant->val.type != T_String) {
+            const bool takes_number =
+                setting.id != catalog::setting_id::timezone && setting.id != catalog::setting_id::search_path;
+            if (takes_number && constant->val.type == T_Integer) {
+                return std::pmr::string{std::to_string(intVal(&constant->val)), resource};
+            }
+            // A number past 32 bits is a T_Float, kept as it is written.
+            if (constant->val.type != T_String && !(takes_number && constant->val.type == T_Float)) {
                 return refused("a string constant");
             }
             return std::pmr::string{strVal(&constant->val), resource};

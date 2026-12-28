@@ -323,6 +323,20 @@ TEST_CASE("components::sql::empty_parse_is_not_a_failed_parse") {
         }
     }
 
+    SECTION("MySQL's SET forms are left to an extension") {
+        parser_extension_registry_t registry;
+        REQUIRE_FALSE(registry.add(parser_extension_t{"quiet", &quiet_parse}).has_error());
+        for (const char* text : {"SET autocommit = 1, wait_timeout = 5;",
+                                 "SET @@wait_timeout = 5;",
+                                 "SET @@SESSION.wait_timeout = 5;",
+                                 "SET @@GLOBAL.wait_timeout = 5;"}) {
+            INFO(text);
+            quiet_was_called = false;
+            CHECK(raw_parser(&arena, text, registry).has_error());
+            CHECK(quiet_was_called);
+        }
+    }
+
     SECTION("nothing to parse is an empty list, a failure is an error") {
         for (const char* text : {"", "   ", "-- only a comment", ";"}) {
             // list_length(), not linitial(): linitial has no emptiness guard (pg_std_list.h:

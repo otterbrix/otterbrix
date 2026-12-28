@@ -188,6 +188,7 @@ namespace host_actor {
             std::lock_guard<std::mutex> guard(state_mutex_);
             journal_.clear();
             open_cursors_at_abort_.clear();
+            open_cursors_at_write_.clear();
             calls_.clear();
             oid_calls_.clear();
             write_rounds_.clear();
@@ -387,6 +388,11 @@ namespace host_actor {
         std::vector<std::size_t> open_cursors_at_abort() const {
             std::lock_guard<std::mutex> guard(state_mutex_);
             return open_cursors_at_abort_;
+        }
+        // The open cursors at each storage_update and storage_delete_rows, in order.
+        std::vector<std::size_t> open_cursors_at_write() const {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            return open_cursors_at_write_;
         }
         // Transactions with state here (not yet released or aborted whole).
         std::size_t open_transactions() const {
@@ -658,6 +664,7 @@ namespace host_actor {
                 co_return refused;
             }
             note("update " + table->name + " rows " + std::to_string(rows), ctx.session.data(), ctx.txn);
+            open_cursors_at_write_.push_back(cursors_.size());
             std::vector<row_t> written;
             std::size_t budget = applied(table->name, rows);
             for (std::size_t chunk_index = 0; chunk_index < data.size(); ++chunk_index) {
@@ -716,6 +723,7 @@ namespace host_actor {
                 co_return refused;
             }
             delete_windows_.push_back(std::move(windows));
+            open_cursors_at_write_.push_back(cursors_.size());
             note("delete " + table->name + " rows " + std::to_string(ids.size()), ctx.session.data(), ctx.txn);
             std::vector<row_t> removed;
             const auto budget = applied(table->name, ids.size());
@@ -2104,6 +2112,7 @@ namespace host_actor {
         std::map<uint64_t, transaction_state_t> transactions_;
         std::map<uint64_t, cursor_t> cursors_;
         std::vector<std::size_t> open_cursors_at_abort_;
+        std::vector<std::size_t> open_cursors_at_write_;
         std::map<uint64_t, block_cursor_t> block_cursors_;
         std::map<std::string, std::vector<complex_logical_type>> block_types_;
         std::map<std::string, std::vector<size_t>> block_columns_;

@@ -452,14 +452,8 @@ namespace components::sql::transform {
                         variant.set_variant_select(true);
                         return variant;
                     }
-                    if (context.cast_annotates_key) {
-                        note_cast_type(target_type);
-                    }
-                    return param_storage{expression_ptr{make_cast_expression(resource_,
-                                                                             param_storage{std::move(col.field)},
-                                                                             target_type,
-                                                                             casts::cast_t{},
-                                                                             kind)}};
+                    return param_storage{
+                        expression_ptr{make_written_cast(param_storage{std::move(col.field)}, target_type, kind)}};
                 }
                 if (nodeTag(cast->arg) == T_A_Expr) {
                     auto* sub = pg_ptr_cast<A_Expr>(cast->arg);
@@ -474,15 +468,11 @@ namespace components::sql::transform {
                             }
                             return navigated;
                         }
-                        return param_storage{expression_ptr{make_cast_expression(resource_,
-                                                                                 param_storage{std::move(navigated)},
-                                                                                 target_type,
-                                                                                 casts::cast_t{},
-                                                                                 kind)}};
+                        return param_storage{
+                            expression_ptr{make_written_cast(param_storage{std::move(navigated)}, target_type, kind)}};
                     }
                 }
                 VALUE_OR_RETURN(auto target_type, get_type(resource_, cast->typeName));
-                note_cast_type(target_type);
                 if (nodeTag(cast->arg) == T_A_Const) {
                     VALUE_OR_RETURN(auto value, get_value(resource_, node));
                     if (value.is_null(0)) {
@@ -494,12 +484,10 @@ namespace components::sql::transform {
                     if (!converts) {
                         return bound;
                     }
-                    return param_storage{
-                        expression_ptr{make_cast_expression(resource_, bound, target_type, casts::cast_t{}, kind)}};
+                    return param_storage{expression_ptr{make_written_cast(bound, target_type, kind)}};
                 }
                 VALUE_OR_RETURN(auto operand, recurse(cast->arg));
-                return param_storage{
-                    expression_ptr{make_cast_expression(resource_, operand, target_type, casts::cast_t{}, kind)}};
+                return param_storage{expression_ptr{make_written_cast(operand, target_type, kind)}};
             }
             case T_A_Expr: {
                 auto* sub = pg_ptr_cast<A_Expr>(node);
@@ -871,6 +859,13 @@ namespace components::sql::transform {
         if (std::find(cast_type_names_.begin(), cast_type_names_.end(), name) == cast_type_names_.end()) {
             cast_type_names_.push_back(std::move(name));
         }
+    }
+
+    cast_expression_ptr transformer::make_written_cast(const param_storage& operand,
+                                                       const types::complex_logical_type& target,
+                                                       casts::cast_kind kind) {
+        note_cast_type(target);
+        return make_cast_expression(resource_, operand, target, casts::cast_t{}, kind);
     }
 
     core::result_wrapper_t<bool> transformer::defer_written_cast(Node* cell,

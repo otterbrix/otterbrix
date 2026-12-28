@@ -584,6 +584,29 @@ TEST_CASE("integration::cpp::correctness_bugs::enum_scan_predicate") {
         REQUIRE(cur->size() == 0);
     }
 
+    SECTION("6g a column cast to ENUM, in the select list and in SET") {
+        auto session = otterbrix::session_id_t();
+        REQUIRE(dispatcher->execute_sql(session, "CREATE TABLE t.s (label TEXT, kind oddness_t);")->is_success());
+        REQUIRE(dispatcher->execute_sql(session, "INSERT INTO t.s VALUES ('odd', 'even'), ('nope', 'even');")
+                    ->is_success());
+        auto selected = dispatcher->execute_sql(session, "SELECT TRY_CAST(label AS oddness_t) FROM t.s;");
+        REQUIRE(selected->is_success());
+        REQUIRE(selected->size() == 2);
+        CHECK_FALSE(selected->chunks().front().data[0].is_null(0));
+        CHECK(selected->chunks().front().data[0].is_null(1));
+
+        REQUIRE(dispatcher->execute_sql(session, "UPDATE t.s SET kind = TRY_CAST(label AS oddness_t);")->is_success());
+        auto updated = dispatcher->execute_sql(session, "SELECT label FROM t.s WHERE kind = 'odd';");
+        REQUIRE(updated->is_success());
+        CHECK(updated->size() == 1);
+
+        auto matched =
+            dispatcher->execute_sql(session,
+                                    "SELECT n FROM t.e WHERE kind IN (SELECT TRY_CAST(label AS oddness_t) FROM t.s);");
+        REQUIRE(matched->is_success());
+        CHECK(matched->size() == 2);
+    }
+
     SECTION("6f TRY_CAST of a valid label still converts") {
         auto session = otterbrix::session_id_t();
         auto cur = dispatcher->execute_sql(session, "SELECT * FROM t.e WHERE kind=TRY_CAST('even' AS oddness_t);");

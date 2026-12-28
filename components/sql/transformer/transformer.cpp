@@ -74,6 +74,7 @@ namespace components::sql::transform {
         logical_plan::execution_plan_t plan(resource_);
 
         auto root = transform(node, &plan);
+        register_types(cast_type_names_);
         plan.catalog_resolves = std::move(catalog_resolves_);
         if (root.has_error()) {
             return {resource_, core::error_t(root.error())};
@@ -155,7 +156,6 @@ namespace components::sql::transform {
                     const auto* agg = static_cast<const logical_plan::node_aggregate_t*>(selected.get());
                     register_written_table(*agg);
                 }
-                register_types(cast_type_names_);
                 log_node = std::move(selected);
                 break;
             }
@@ -164,7 +164,6 @@ namespace components::sql::transform {
                 break;
             case T_InsertStmt:
                 log_node = transform_insert(pg_cast<InsertStmt>(node), plan);
-                register_types(cast_type_names_);
                 break;
             case T_CopyStmt:
                 log_node = transform_copy_from(pg_cast<CopyStmt>(node));

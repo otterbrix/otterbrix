@@ -40,17 +40,14 @@ namespace components::sql::transform {
         }
 
         const std::vector<std::string> no_columns;
-        VALUE_OR_RETURN(auto matview,
-                        create_view_node(pg_cast<SelectStmt>(*cs.query),
-                                         cs.query_location,
-                                         cs.query_end_location,
-                                         cs.into->rel,
-                                         true,
-                                         false,
-                                         plan,
-                                         no_columns));
-        register_types(cast_type_names_);
-        return matview;
+        return create_view_node(pg_cast<SelectStmt>(*cs.query),
+                                cs.query_location,
+                                cs.query_end_location,
+                                cs.into->rel,
+                                true,
+                                false,
+                                plan,
+                                no_columns);
     }
 
     core::result_wrapper_t<logical_plan::node_ptr> transformer::transform_refresh_matview(RefreshMatViewStmt& rs) {

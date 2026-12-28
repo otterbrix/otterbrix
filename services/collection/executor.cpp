@@ -3873,6 +3873,16 @@ namespace services::collection::executor {
             }
             components::logical_plan::execution_plan_t sub_plan{resource(), plan.sub_queries[i], plan.parameters};
             sub_plan.external_parameters = plan.external_parameters;
+            if (plan.catalog_resolves.types) {
+                // The types of the whole statement's casts; the sub-query's own are among them.
+                std::vector<qualified_name_t> type_names;
+                for (const auto& entry : plan.catalog_resolves.types->entries()) {
+                    type_names.push_back(entry.written);
+                }
+                components::sql::transform::register_catalog_resolve_types(resource(),
+                                                                           &sub_plan.catalog_resolves,
+                                                                           type_names);
+            }
             if (describe) {
                 sub_plan.explain = components::logical_plan::explain_type::describe;
             } else if (plan_only) {

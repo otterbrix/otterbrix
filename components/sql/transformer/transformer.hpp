@@ -532,6 +532,11 @@ namespace components::sql::transform {
 
         void note_cast_type(const types::complex_logical_type& target);
 
+        // The cast the query spells over `operand`
+        expressions::cast_expression_ptr make_written_cast(const expressions::param_storage& operand,
+                                                           const types::complex_logical_type& target,
+                                                           casts::cast_kind kind);
+
         // A VALUES cell whose cast get_value left undone waits in `deferred_cells`, `value` moved there, for
         // validation, which has the types of the catalog and the session's zone. False when `value` is the cell's.
         core::result_wrapper_t<bool> defer_written_cast(Node* cell,

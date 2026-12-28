@@ -1137,12 +1137,10 @@ namespace components::sql::transform {
                                                            std::move(field_key)));
                                 break;
                             }
-                            auto conversion = make_cast_expression(resource_,
-                                                                   param_storage{std::move(col_ref.field)},
-                                                                   target_type_res,
-                                                                   casts::cast_t{},
-                                                                   cast->try_cast ? casts::cast_kind::try_cast
-                                                                                  : casts::cast_kind::cast);
+                            auto conversion =
+                                make_written_cast(param_storage{std::move(col_ref.field)},
+                                                  target_type_res,
+                                                  cast->try_cast ? casts::cast_kind::try_cast : casts::cast_kind::cast);
                             conversion->key() = expressions::key_t{resource_, alias};
                             select_node->append_expression(conversion);
                             break;

@@ -1860,6 +1860,24 @@ TEST_CASE("name_resolution::if_exists::subcommand_skips_only_itself") {
     run_ok(db, "INSERT INTO d.t (id) VALUES (1), (1);");
 }
 
+TEST_CASE("name_resolution::if_not_exists::add_column") {
+    database_t db(integration_fixture_path("test_name_resolution/if_not_exists_add_column"));
+    db.seed({"CREATE SCHEMA d;", "CREATE TABLE d.t (id BIGINT, a BIGINT);", "INSERT INTO d.t VALUES (1, 7);"});
+
+    // The column that is there keeps its values, whatever the clause declares; the other clause still applies.
+    run_ok(db, "ALTER TABLE d.t ADD COLUMN IF NOT EXISTS a TEXT DEFAULT 'x', ADD COLUMN IF NOT EXISTS b BIGINT;");
+    CHECK(run_ok(db, "SELECT * FROM d.t;")->column_count() == 3);
+    CHECK(run_ok(db, "SELECT id FROM d.t WHERE a = 7 AND b IS NULL;")->size() == 1);
+
+    run_ok(db, "ALTER TABLE d.t ADD COLUMN IF NOT EXISTS a BIGINT;");
+    auto duplicate = run_refused(db, "ALTER TABLE d.t ADD COLUMN a BIGINT;");
+    CHECK(duplicate.type == core::error_code_t::duplicate_column);
+
+    // An earlier clause dropped it, so it is added anew.
+    run_ok(db, "ALTER TABLE d.t DROP COLUMN a, ADD COLUMN IF NOT EXISTS a BIGINT;");
+    CHECK(run_ok(db, "SELECT id FROM d.t WHERE a IS NULL;")->size() == 1);
+}
+
 TEST_CASE("name_resolution::if_exists::subcommand_on_a_computed_table") {
     database_t db(integration_fixture_path("test_name_resolution/if_exists_subcommand_computed"));
     db.seed({"CREATE SCHEMA d;", "CREATE TABLE d.g ();", "INSERT INTO d.g (id, x) VALUES (1, 2);"});

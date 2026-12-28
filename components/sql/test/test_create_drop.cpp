@@ -677,6 +677,17 @@ TEST_CASE("components::sql::alter_drop_column_carries_written_behavior") {
         REQUIRE(subs[1].if_exists);
         REQUIRE_FALSE(subs[2].if_exists);
     }
+    SECTION("ADD [COLUMN] IF NOT EXISTS is the clause's too") {
+        auto subs = subcommands_of("ALTER TABLE db.t ADD COLUMN IF NOT EXISTS a bigint, ADD IF NOT EXISTS b bigint, "
+                                   "ADD COLUMN c bigint, ADD d bigint;");
+        REQUIRE(subs.size() == 4);
+        REQUIRE(subs[0].if_not_exists);
+        REQUIRE(subs[0].column_name == "a");
+        REQUIRE(subs[1].if_not_exists);
+        REQUIRE(subs[1].column_name == "b");
+        REQUIRE_FALSE(subs[2].if_not_exists);
+        REQUIRE_FALSE(subs[3].if_not_exists);
+    }
 }
 
 // ALTER TABLE IF EXISTS is the table's flag (AlterTableStmt.missing_ok): it rides whichever node the statement

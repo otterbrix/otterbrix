@@ -2292,8 +2292,8 @@ namespace services::collection::executor {
 
     // ALTER TABLE's subcommands against what resolve found, before any operator runs. A DROP CONSTRAINT gets its
     // constraint's oid here; a missing one is refused. A subcommand written with IF EXISTS whose column / constraint is
-    // missing is skipped alone (PostgreSQL: a notice); the others still apply, and the operators keep refusing a
-    // missing column.
+    // missing is skipped alone (PostgreSQL: a notice), as is an ADD COLUMN IF NOT EXISTS of a column that is there; the
+    // others still apply, and the operators keep refusing a missing or duplicate column.
     core::result_wrapper_t<executor_t::alter_subcommands_t>
     executor_t::check_alter_subcommands_(const components::logical_plan::catalog_resolves_t& resolves,
                                          const components::logical_plan::resolved_table_metadata_t& table,
@@ -2324,6 +2324,14 @@ namespace services::collection::executor {
                     msg.append("\" does not exist; use DROP COLUMN IF EXISTS to ignore it");
                     return core::error_t{core::error_code_t::undefined_column, std::move(msg)};
                 }
+            } else if (sub.kind == alter_table_kind::add_column && sub.if_not_exists &&
+                       std::find(names.begin(), names.end(), sub.column.name()) != names.end()) {
+                info(log_,
+                     "notice: column \"{}\" of relation \"{}\" already exists, skipping",
+                     sub.column.name(),
+                     table.name.t);
+                subcommands.erase(subcommands.begin() + static_cast<std::ptrdiff_t>(index));
+                continue;
             } else if (sub.kind == alter_table_kind::add_column && ordinary) {
                 if (auto duplicate =
                         components::catalog::alter_column_validators::validate_column_not_duplicate(resource(),

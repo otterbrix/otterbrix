@@ -50,4 +50,28 @@ namespace components::operators {
         return core::error_t{core::error_code_t::protocol_violation, std::move(what)};
     }
 
+    core::error_t check_awaits_publish(std::pmr::memory_resource* resource,
+                                       const pipeline::context_t& ctx,
+                                       const table::storage_address_t& address,
+                                       bool awaits_publish) {
+        if (!awaits_publish || ctx.is_disk(address)) {
+            return core::error_t::no_error();
+        }
+        std::pmr::string what{address.owner(), resource};
+        what += " answered awaits_publish, which only the disk may";
+        return core::error_t{core::error_code_t::protocol_violation, std::move(what)};
+    }
+
+    core::error_t check_journaled_versions(std::pmr::memory_resource* resource,
+                                           const pipeline::context_t& ctx,
+                                           const table::storage_address_t& address,
+                                           const std::pmr::vector<vector::data_chunk_t>& written) {
+        if (written.empty() || ctx.is_disk(address)) {
+            return core::error_t::no_error();
+        }
+        std::pmr::string what{address.owner(), resource};
+        what += " answered row versions to journal, which only the disk may";
+        return core::error_t{core::error_code_t::protocol_violation, std::move(what)};
+    }
+
 } // namespace components::operators

@@ -372,6 +372,10 @@ namespace components::operators {
                 bool stamped_deletes = false;
                 if (deleted_r.has_error()) {
                     outcome.error = deleted_r.error();
+                } else if (auto foreign =
+                               check_awaits_publish(resource_, *ctx, address_, deleted_r.value().awaits_publish);
+                           foreign.contains_error()) {
+                    outcome.error = std::move(foreign);
                 } else {
                     auto& receipt = deleted_r.value();
                     stamped_deletes = receipt.awaits_publish;

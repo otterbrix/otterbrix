@@ -242,6 +242,10 @@ namespace components::operators {
                 dml_detail::flush_outcome_t outcome{};
                 if (append_result.has_error()) {
                     outcome.error = append_result.error();
+                } else if (auto foreign =
+                               check_awaits_publish(resource_, *ctx, address_, append_result.value().awaits_publish);
+                           foreign.contains_error()) {
+                    outcome.error = std::move(foreign);
                 } else {
                     auto& receipt = append_result.value();
                     if (receipt.awaits_publish) {

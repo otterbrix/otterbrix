@@ -354,6 +354,16 @@ namespace host_actor {
             std::lock_guard<std::mutex> guard(state_mutex_);
             wide_returned_ = wide;
         }
+        // Its writes and DDL answer awaits_publish, as only otterbrix's disk may.
+        void set_awaits_publish(bool awaits) {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            awaits_publish_ = awaits;
+        }
+        // Its storage_update answers the new row versions to journal, as only otterbrix's disk may.
+        void set_journaled_versions(bool versions) {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            journaled_versions_ = versions;
+        }
         // A CREATE's reply brings this many rows of the parameters table, in one chunk.
         void set_parameters_rows(std::size_t rows) {
             std::lock_guard<std::mutex> guard(state_mutex_);
@@ -708,6 +718,9 @@ namespace host_actor {
             if (returning) {
                 reply.receipt.returned = returned_of(*table, written);
             }
+            if (journaled_versions_) {
+                reply.written = std::move(data);
+            }
             co_return std::move(reply);
         }
 
@@ -785,7 +798,7 @@ namespace host_actor {
             journal_.push_back(std::move(line));
             tables_.push_back(table);
             remember(ctx, undo_t{undo_t::kind_t::created, oid, {}, 0});
-            disk::ddl_reply_t reply{false, components::host_rows_t{}};
+            disk::ddl_reply_t reply{awaits_publish_, components::host_rows_t{}};
             if (parameters_table_ != components::catalog::INVALID_OID) {
                 reply.rows.table = parameters_table_;
                 reply.rows.insert = std::pmr::vector<components::vector::data_chunk_t>{resource_};
@@ -818,7 +831,7 @@ namespace host_actor {
             if (std::none_of(oids.begin(), oids.end(), [this](auto oid) { return find(oid) != nullptr; })) {
                 co_return missing(oids.front());
             }
-            disk::ddl_reply_t reply{false, components::host_rows_t{}};
+            disk::ddl_reply_t reply{awaits_publish_, components::host_rows_t{}};
             std::vector<int64_t> dropped;
             for (std::size_t i = 0; i < oids.size(); ++i) {
                 auto found = std::find_if(tables_.begin(), tables_.end(), [&oids, i](const table_t& table) {
@@ -873,7 +886,7 @@ namespace host_actor {
                 row.values.emplace_back();
             }
             remember(ctx, undo_t{undo_t::kind_t::column_added, oid, {}, table->columns.size() - 1});
-            co_return disk::ddl_reply_t{false, components::host_rows_t{}};
+            co_return disk::ddl_reply_t{awaits_publish_, components::host_rows_t{}};
         }
 
         unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
@@ -901,7 +914,7 @@ namespace host_actor {
             for (auto& row : table->rows) {
                 row.values.erase(row.values.begin() + static_cast<std::ptrdiff_t>(position));
             }
-            co_return disk::ddl_reply_t{false, components::host_rows_t{}};
+            co_return disk::ddl_reply_t{awaits_publish_, components::host_rows_t{}};
         }
 
         unique_future<core::error_t> storage_prepare(execution_context_t ctx,
@@ -1972,7 +1985,11 @@ namespace host_actor {
             return short_writing_.count(name) != 0 && received > 0 ? received - 1 : received;
         }
         disk::write_receipt_t start_receipt() const {
-            return disk::write_receipt_t{0, 0, false, std::pmr::vector<components::vector::data_chunk_t>{resource_}, 0};
+            return disk::write_receipt_t{0,
+                                         0,
+                                         awaits_publish_,
+                                         std::pmr::vector<components::vector::data_chunk_t>{resource_},
+                                         0};
         }
 
         void note(std::string line, uint64_t session, const components::table::transaction_data& txn) {
@@ -2165,6 +2182,8 @@ namespace host_actor {
         std::vector<std::vector<std::size_t>> delete_windows_;
         int block_pages_{0};
         bool wide_returned_{false};
+        bool awaits_publish_{false};
+        bool journaled_versions_{false};
         std::size_t parameters_rows_{0};
         std::string prepare_refusal_;
         components::catalog::oid_t parameters_table_{components::catalog::INVALID_OID};

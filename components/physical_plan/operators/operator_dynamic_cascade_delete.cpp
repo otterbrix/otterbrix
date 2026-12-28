@@ -1,5 +1,7 @@
 #include "operator_dynamic_cascade_delete.hpp"
 
+#include "scan/guard_chunk.hpp"
+
 #include <components/catalog/cascade_planner.hpp>
 #include <components/catalog/catalog_codes.hpp>
 #include <components/catalog/catalog_oids.hpp>
@@ -790,6 +792,10 @@ namespace components::operators {
                 }
                 co_return marked.error();
             }
+            if (auto foreign = check_awaits_publish(resource, *ctx, group.address, marked.value().awaits_publish);
+                foreign.contains_error()) {
+                co_return foreign;
+            }
             if (!marked.value().awaits_publish) {
                 if (!marked.value().rows.empty()) {
                     ctx->host_rows.push_back(std::move(marked.value().rows));
@@ -927,6 +933,10 @@ namespace components::operators {
         auto stamped = co_await std::move(sf);
         if (stamped.has_error()) {
             co_return stamped.error();
+        }
+        if (auto foreign = check_awaits_publish(resource, *ctx, address, stamped.value().awaits_publish);
+            foreign.contains_error()) {
+            co_return foreign;
         }
         if (!stamped.value().awaits_publish) {
             if (!stamped.value().rows.empty()) {

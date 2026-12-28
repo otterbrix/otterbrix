@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "alter_validators.hpp"
+#include "scan/guard_chunk.hpp"
 
 #include <components/catalog/alter_column_validators.hpp>
 #include <components/catalog/ddl_metadata_builder.hpp>
@@ -225,6 +226,12 @@ namespace components::operators {
         auto added = co_await std::move(af);
         if (added.has_error()) {
             set_error(added.error());
+            mark_failed();
+            co_return;
+        }
+        if (auto foreign = check_awaits_publish(resource_, *ctx, address_, added.value().awaits_publish);
+            foreign.contains_error()) {
+            set_error(std::move(foreign));
             mark_failed();
             co_return;
         }

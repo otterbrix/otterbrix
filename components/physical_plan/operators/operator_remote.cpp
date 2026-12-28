@@ -236,6 +236,12 @@ namespace components::operators {
             co_return;
         }
         auto& receipt = reply.value();
+        if (auto foreign = check_awaits_publish(resource_, *ctx, address_, receipt.awaits_publish);
+            foreign.contains_error()) {
+            set_error(std::move(foreign));
+            mark_failed();
+            co_return;
+        }
         written_ = receipt.count;
         if (returning_.empty()) {
             set_output(nullptr);

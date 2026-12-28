@@ -180,8 +180,12 @@ publication at COMMIT). Every table's operator reaches its storage only by
   make the backend a participant of the transaction: a backend that keeps state for it gets no release.
 - `write_receipt_t{start_row, count, awaits_publish, returned, generated_id}`: `count` is what the backend applied (a
   short write is a smaller count, `the_count_is_what_the_sink_reports_written`); `awaits_publish` is the disk's: its
-  rows wait for otterbrix's MVCC publication at COMMIT. A backend that commits its writes itself answers `false`, and
-  the transaction has it as a participant. `returned`, when asked for, holds every column of each written row (of each
+  rows wait for otterbrix's MVCC publication at COMMIT. A backend commits its writes itself, as a participant of the
+  transaction, and always answers `false`, in a `ddl_reply_t` too: `true` is refused with `protocol_violation` and the
+  statement is rolled back (`a_write_awaiting_publication_is_refused`, `ddl_awaiting_publication_is_refused`).
+  `update_receipt_t`'s `written` and `attoids` are the disk's as well, the row versions it journals: a backend leaves
+  them empty, and a `written` with chunks is refused the same way
+  (`row_versions_to_journal_are_refused`). `returned`, when asked for, holds every column of each written row (of each
   deleted row, as it was), in the order the rows were sent. `generated_id`, of an append, is the first value the
   backend generated for an auto-increment column of its rows (MySQL's `LAST_INSERT_ID`), 0 when it generated none:
   the statement's is its first message's that is not 0, and the cursor reports it as `generated_id()`, what a MySQL

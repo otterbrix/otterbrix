@@ -1,5 +1,7 @@
 #include "operator_create_collection.hpp"
 
+#include "scan/guard_chunk.hpp"
+
 #include <components/context/context.hpp>
 #include <services/disk/manager_disk.hpp>
 #include <services/index/manager_index.hpp>
@@ -47,6 +49,11 @@ namespace components::operators {
             co_return;
         }
         const bool awaits_publish = created.value().awaits_publish;
+        if (auto foreign = check_awaits_publish(resource_, *ctx, address_, awaits_publish); foreign.contains_error()) {
+            set_error(std::move(foreign));
+            mark_failed();
+            co_return;
+        }
         if (awaits_publish) {
             // CREATE back-channel: record the storage oid this statement brought into
             // being so the COMMIT can publish it and a same-txn ABORT can drop it (a

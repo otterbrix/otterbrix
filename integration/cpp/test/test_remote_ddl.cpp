@@ -313,6 +313,29 @@ TEST_CASE("integration::cpp::remote_ddl::host_rows_wider_than_a_chunk_are_refuse
 }
 #endif
 
+// Only otterbrix's disk leaves DDL to its COMMIT: a backend that says so of its own is refused, and the catalog keeps
+// what it had.
+TEST_CASE("integration::cpp::remote_ddl::ddl_awaiting_publication_is_refused") {
+    host_t host("test_remote_ddl/awaits_publish");
+    registered(host);
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.t1 (id BIGINT, note TEXT);");
+    host.backend().set_awaits_publish(true);
+    for (const std::string sql : {"CREATE TABLE m2.shop.public.t2 (id BIGINT);",
+                                  "ALTER TABLE m2.shop.public.t1 ADD COLUMN x BIGINT;",
+                                  "ALTER TABLE m2.shop.public.t1 DROP COLUMN note;",
+                                  "DROP TABLE m2.shop.public.t1;"}) {
+        INFO(sql);
+        CHECK(host.db.refused(any(), sql).type == code::protocol_violation);
+        CHECK(relations_named(host, "t2") == 0);
+        CHECK(relations_named(host, "t1") == 1);
+        CHECK(columns_of(host, "t1") == strings{"id", "note"});
+        CHECK(host.backend().open_transactions() == 0);
+    }
+    host.backend().set_awaits_publish(false);
+    host.db.ok(any(), "DROP TABLE m2.shop.public.t1;");
+    CHECK(relations_named(host, "t1") == 0);
+}
+
 // A column the view does not read comes and goes without making the view stale.
 TEST_CASE("integration::cpp::remote_ddl::a_column_the_view_does_not_read_keeps_it_fresh") {
     host_t host("test_remote_ddl/view_fresh");

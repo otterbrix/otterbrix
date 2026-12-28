@@ -1007,6 +1007,43 @@ TEST_CASE("integration::cpp::host_names::a_simple_update_or_delete_is_one_remote
     CHECK(host.backend().rows(orders).empty());
 }
 
+// Only otterbrix's disk leaves rows to the publication at COMMIT: a backend that says so of its own is refused, and its
+// write is rolled back.
+TEST_CASE("integration::cpp::host_names::a_write_awaiting_publication_is_refused") {
+    HOST_TEST_BOILERPLATE("test_host_names/awaits_publish")
+    declare_orders(host);
+    const auto kept = host.backend().rows(orders);
+    host.backend().set_awaits_publish(true);
+    const auto check_refused = [&](const std::string& sql) {
+        INFO(sql);
+        auto refused = run(dispatcher, sql);
+        REQUIRE(refused->is_error());
+        CHECK(refused->get_error().type == core::error_code_t::protocol_violation);
+        CHECK(host.backend().rows(orders) == kept);
+        CHECK(host.backend().open_transactions() == 0);
+    };
+    check_refused("INSERT INTO m2.shop.public.orders (id, amount) VALUES (4, 400);");
+    check_refused("UPDATE m2.shop.public.orders SET amount = amount + 1;");
+    check_refused("DELETE FROM m2.shop.public.orders WHERE id >= 2;");
+    // Taken whole by the backend.
+    host.backend().set_take_policy({false, true});
+    check_refused("DELETE FROM m2.shop.public.orders WHERE id = 1;");
+    CHECK(host.backend().journal("run").size() == 1);
+}
+
+// Only otterbrix's disk answers an UPDATE with the row versions to journal.
+TEST_CASE("integration::cpp::host_names::row_versions_to_journal_are_refused") {
+    HOST_TEST_BOILERPLATE("test_host_names/journaled_versions")
+    declare_orders(host);
+    const auto kept = host.backend().rows(orders);
+    host.backend().set_journaled_versions(true);
+    auto refused = run(dispatcher, "UPDATE m2.shop.public.orders SET amount = amount + 1;");
+    REQUIRE(refused->is_error());
+    CHECK(refused->get_error().type == core::error_code_t::protocol_violation);
+    CHECK(host.backend().rows(orders) == kept);
+    CHECK(host.backend().open_transactions() == 0);
+}
+
 // PostgreSQL 18 postgres_fdw: "Foreign Scan on ..." for a scan otterbrix runs itself; what the backend did not take
 // has no remote statement to print.
 TEST_CASE("integration::cpp::host_names::explain_prints_the_storage_scan_label") {

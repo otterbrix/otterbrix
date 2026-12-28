@@ -46,8 +46,9 @@ namespace services::disk {
     };
 
     // What one write did. `awaits_publish`: the rows wait for otterbrix's MVCC publication at COMMIT (the disk);
-    // a storage that commits them itself answers false. `returned`: when the write asked for them, the values of every
-    // column of each written row (or of each deleted row, as it was), in the order the rows were sent.
+    // a host's backend commits them itself and always answers false, true is refused with protocol_violation.
+    // `returned`: when the write asked for them, the values of every column of each written row (or of each deleted
+    // row, as it was), in the order the rows were sent.
     // `generated_id`: of an append, the first value the storage generated for an auto-increment column of the rows
     // (MySQL's LAST_INSERT_ID), 0 when it generated none.
     struct write_receipt_t {
@@ -58,8 +59,8 @@ namespace services::disk {
         uint64_t generated_id{0};
     };
 
-    // UPDATE's receipt; `written` / `attoids` are the new versions as the disk journals them (empty for a storage
-    // that keeps no otterbrix journal).
+    // UPDATE's receipt; `written` / `attoids` are the new versions as the disk journals them. A host's backend leaves
+    // them empty: `written` with chunks is refused with protocol_violation.
     struct update_receipt_t {
         write_receipt_t receipt;
         std::pmr::vector<components::vector::data_chunk_t> written;
@@ -68,8 +69,8 @@ namespace services::disk {
 
     using host_rows_t = components::host_rows_t;
 
-    // `awaits_publish`: the change waits for otterbrix's COMMIT (the disk); a storage that commits it itself answers
-    // false and is a participant of the transaction.
+    // `awaits_publish`: the change waits for otterbrix's COMMIT (the disk); a host's backend commits it itself, as a
+    // participant of the transaction, and always answers false: true is refused with protocol_violation.
     struct ddl_reply_t {
         bool awaits_publish{false};
         host_rows_t rows;

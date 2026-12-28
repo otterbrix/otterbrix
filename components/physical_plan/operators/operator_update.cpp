@@ -668,6 +668,16 @@ namespace components::operators {
                     outcome.error = update_result.error();
                     // The disk stamps the old versions before its append can refuse.
                     stamped_deletes = ctx->is_disk(address_);
+                } else if (auto foreign = check_awaits_publish(resource_,
+                                                               *ctx,
+                                                               address_,
+                                                               update_result.value().receipt.awaits_publish);
+                           foreign.contains_error()) {
+                    outcome.error = std::move(foreign);
+                } else if (auto versions =
+                               check_journaled_versions(resource_, *ctx, address_, update_result.value().written);
+                           versions.contains_error()) {
+                    outcome.error = std::move(versions);
                 } else {
                     auto& reply = update_result.value();
                     auto& receipt = reply.receipt;

@@ -3,6 +3,7 @@
 #include <components/sql/transformer/transformer.hpp>
 #include <components/sql/transformer/utils.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <map>
@@ -20,9 +21,16 @@
 namespace components::sql::transform {
     namespace {
         // Every container of the pass lives on the parse arena of the statement.
-        using qualifier_set = std::pmr::unordered_set<std::pmr::string>;
+        // What a column of one scope can be qualified by.
+        using qualifier_set = std::pmr::vector<from_element_t>;
 
         std::pmr::memory_resource* arena_of(const qualifier_set& set) { return set.get_allocator().resource(); }
+
+        bool may_hold(const qualifier_set& set, const qualified_name_t& table) {
+            return std::any_of(set.begin(), set.end(), [&table](const from_element_t& element) {
+                return element.may_be(table);
+            });
+        }
 
         // The names a FROM item lets a column be qualified by.
         void qualifiers_of(Node* item, qualifier_set& out) {
@@ -32,20 +40,20 @@ namespace components::sql::transform {
             switch (nodeTag(item)) {
                 case T_RangeVar: {
                     auto* table = pg_ptr_cast<RangeVar>(item);
-                    out.emplace(table->alias ? table->alias->aliasname : table->relname);
+                    out.push_back({rangevar_to_qualified_name(table), construct_alias(table->alias)});
                     return;
                 }
                 case T_RangeSubselect: {
                     auto* sub = pg_ptr_cast<RangeSubselect>(item);
                     if (sub->alias) {
-                        out.emplace(sub->alias->aliasname);
+                        out.push_back({{}, sub->alias->aliasname});
                     }
                     return;
                 }
                 case T_RangeFunction: {
                     auto* function = pg_ptr_cast<RangeFunction>(item);
                     if (function->alias) {
-                        out.emplace(function->alias->aliasname);
+                        out.push_back({{}, function->alias->aliasname});
                     }
                     return;
                 }
@@ -248,13 +256,12 @@ namespace components::sql::transform {
                     if (!fields.empty() && nodeTag(fields.back().data) == T_A_Star) {
                         reads.star = true;
                     }
-                    if (fields.size() >= 2 && nodeTag(fields.front().data) == T_String) {
-                        const std::pmr::string qualifier{strVal(fields.front().data), arena_of(outer)};
+                    if (const auto table = qualification_of(ref); !table.collection.t.empty()) {
                         bool shadowed = false;
                         for (const auto& scope : shadows) {
-                            shadowed = shadowed || scope.count(qualifier) != 0;
+                            shadowed = shadowed || may_hold(scope, table);
                         }
-                        if (!shadowed && outer.count(qualifier) != 0) {
+                        if (!shadowed && may_hold(outer, table)) {
                             reads.outer.push_back(ref);
                             return;
                         }

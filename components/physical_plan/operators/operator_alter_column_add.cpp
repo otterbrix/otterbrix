@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "alter_validators.hpp"
+#include "scan/guard_chunk.hpp"
 
 #include <components/catalog/alter_column_validators.hpp>
 #include <components/catalog/ddl_metadata_builder.hpp>
@@ -216,19 +217,21 @@ namespace components::operators {
                                                       std::move(stored_default)};
         stored.set_attoid(attoid);
         stored.set_atttypid(atttypid);
-        components::execution_context_t add_ctx{ctx->session,
-                                                ctx->txn,
-                                                ctx->execution_context.timezone_offset,
-                                                table_oid_};
         ctx->join_transaction(address_, table_oid_, true);
-        auto [_a, af] =
-            actor_zeta::otterbrix::send<&services::disk::storage_contract::add_storage_column>(address_,
-                                                                                               add_ctx,
-                                                                                               table_oid_,
-                                                                                               std::move(stored));
+        auto [_a, af] = actor_zeta::otterbrix::send<&services::disk::storage_contract::add_storage_column>(
+            address_,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+            table_oid_,
+            std::move(stored));
         auto added = co_await std::move(af);
         if (added.has_error()) {
             set_error(added.error());
+            mark_failed();
+            co_return;
+        }
+        if (auto foreign = check_awaits_publish(resource_, *ctx, address_, added.value().awaits_publish);
+            foreign.contains_error()) {
+            set_error(std::move(foreign));
             mark_failed();
             co_return;
         }

@@ -1315,7 +1315,7 @@ namespace services::collection::executor {
         if (candidates.empty()) {
             co_return core::error_t::no_error();
         }
-        const components::execution_context_t ctx{session, txn, settings.timezone_offset};
+        const auto ctx = components::make_execution_context(session, txn, settings);
         std::pmr::vector<unique_future<core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>>> offers{
             resource()};
         offers.reserve(candidates.size());
@@ -2292,8 +2292,8 @@ namespace services::collection::executor {
 
     // ALTER TABLE's subcommands against what resolve found, before any operator runs. A DROP CONSTRAINT gets its
     // constraint's oid here; a missing one is refused. A subcommand written with IF EXISTS whose column / constraint is
-    // missing is skipped alone (PostgreSQL: a notice); the others still apply, and the operators keep refusing a
-    // missing column.
+    // missing is skipped alone (PostgreSQL: a notice), as is an ADD COLUMN IF NOT EXISTS of a column that is there; the
+    // others still apply, and the operators keep refusing a missing or duplicate column.
     core::result_wrapper_t<executor_t::alter_subcommands_t>
     executor_t::check_alter_subcommands_(const components::logical_plan::catalog_resolves_t& resolves,
                                          const components::logical_plan::resolved_table_metadata_t& table,
@@ -2324,6 +2324,14 @@ namespace services::collection::executor {
                     msg.append("\" does not exist; use DROP COLUMN IF EXISTS to ignore it");
                     return core::error_t{core::error_code_t::undefined_column, std::move(msg)};
                 }
+            } else if (sub.kind == alter_table_kind::add_column && sub.if_not_exists &&
+                       std::find(names.begin(), names.end(), sub.column.name()) != names.end()) {
+                info(log_,
+                     "notice: column \"{}\" of relation \"{}\" already exists, skipping",
+                     sub.column.name(),
+                     table.name.t);
+                subcommands.erase(subcommands.begin() + static_cast<std::ptrdiff_t>(index));
+                continue;
             } else if (sub.kind == alter_table_kind::add_column && ordinary) {
                 if (auto duplicate =
                         components::catalog::alter_column_validators::validate_column_not_duplicate(resource(),
@@ -3542,6 +3550,8 @@ namespace services::collection::executor {
         struct set_place_t {
             bool sets{false};
             components::catalog::place_t place;
+            // The name the place is looked up by.
+            qualified_name_t name{};
         };
 
         core::result_wrapper_t<set_place_t> place_set_by(std::pmr::memory_resource* resource,
@@ -3563,12 +3573,19 @@ namespace services::collection::executor {
                     return set_place_t{true, components::catalog::place_t{}};
                 }
                 // A schema alone is completed with the session's database: a session without a place has none.
-                if (canonical.find('.') == std::pmr::string::npos && current.database.t.empty()) {
+                const bool schema_alone = components::catalog::names_schema_alone(canonical, resource);
+                if (schema_alone && current.database.t.empty()) {
                     return core::error_t{
                         core::error_code_t::invalid_parameter,
                         std::pmr::string{"search_path takes one place: [[connection.]database.]schema", resource}};
                 }
-                return set_place_t{true, components::catalog::complete_place(canonical, current)};
+                auto place = components::catalog::complete_place(canonical, current, resource);
+                qualified_name_t name{place.connection, place.database, place.schema, core::relname_t{}};
+                // A schema alone that holds dots stays as written: the resolve may read it as the place they spell.
+                if (schema_alone && place.schema.t.find('.') != std::string::npos) {
+                    name = qualified_name_t{place.schema, core::relname_t{}};
+                }
+                return set_place_t{true, std::move(place), std::move(name)};
             }
             return set_place_t{};
         }
@@ -3584,7 +3601,7 @@ namespace services::collection::executor {
                     assignments.push_back(
                         components::catalog::setting_assignment_t::to_default(assignment.id, resource));
                 } else if (assignment.id == components::catalog::setting_id::search_path) {
-                    assignments.emplace_back(assignment.id, place.to_string(), resource);
+                    assignments.emplace_back(assignment.id, place.to_string(resource), resource);
                 } else {
                     assignments.emplace_back(assignment.id, assignment.value, resource);
                 }
@@ -3873,6 +3890,16 @@ namespace services::collection::executor {
             }
             components::logical_plan::execution_plan_t sub_plan{resource(), plan.sub_queries[i], plan.parameters};
             sub_plan.external_parameters = plan.external_parameters;
+            if (plan.catalog_resolves.types) {
+                // The types of the whole statement's casts; the sub-query's own are among them.
+                std::vector<qualified_name_t> type_names;
+                for (const auto& entry : plan.catalog_resolves.types->entries()) {
+                    type_names.push_back(entry.written);
+                }
+                components::sql::transform::register_catalog_resolve_types(resource(),
+                                                                           &sub_plan.catalog_resolves,
+                                                                           type_names);
+            }
             if (describe) {
                 sub_plan.explain = components::logical_plan::explain_type::describe;
             } else if (plan_only) {
@@ -4071,7 +4098,7 @@ namespace services::collection::executor {
                                                resource()}})};
         }
 
-        const auto place = components::catalog::place_of(session_ctx.settings.search_path);
+        const auto place = components::catalog::place_of(session_ctx.settings.search_path, resource());
         plan.catalog_resolves.place = place;
         if (auto* root = plan.sub_queries.back().get()) {
             complete_create_target(*root, place);
@@ -4080,10 +4107,7 @@ namespace services::collection::executor {
         if (set_place.has_error()) {
             co_return execute_result_t{make_cursor(resource(), set_place.error())};
         }
-        const qualified_name_t set_place_name{set_place.value().place.connection,
-                                              set_place.value().place.database,
-                                              set_place.value().place.schema,
-                                              core::relname_t{}};
+        const auto& set_place_name = set_place.value().name;
         if (set_place.value().sets) {
             components::sql::transform::register_catalog_resolve_namespace(resource(),
                                                                            &plan.catalog_resolves,
@@ -4168,6 +4192,11 @@ namespace services::collection::executor {
                     co_return execute_result_t{std::move(pass1_result.cursor)};
                 }
             }
+        }
+        if (auto misqualified =
+                services::catalog_resolve::refuse_misqualified_columns(resource(), plan.catalog_resolves);
+            misqualified.contains_error()) {
+            co_return execute_result_t{make_cursor(resource(), std::move(misqualified))};
         }
         // PostgreSQL 18 checks a search_path's schemas on use; a place is checked when it is set and
         // kept by name.
@@ -5095,9 +5124,8 @@ namespace services::collection::executor {
                                                                     context_storage.execution_context,
                                                                     context_storage.indexes);
         }
-        const components::execution_context_t statement_ctx{session,
-                                                            resolve_txn,
-                                                            context_storage.execution_context.timezone_offset};
+        const auto statement_ctx =
+            components::make_execution_context(session, resolve_txn, context_storage.execution_context);
         std::pmr::vector<held_take_t> held{resource()};
         if (auto offered = co_await offer_blocks_(session, plan, resolve_txn, context_storage.execution_context, held);
             offered.contains_error()) {
@@ -5115,7 +5143,7 @@ namespace services::collection::executor {
             }
             auto [_tr, trf] =
                 actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_total_rows>(address.value(),
-                                                                                                   session,
+                                                                                                   statement_ctx,
                                                                                                    oid);
             auto rows_r = co_await std::move(trf);
             if (!rows_r.has_error()) {
@@ -5303,8 +5331,7 @@ namespace services::collection::executor {
         const auto& settings = portal.tail.settings;
         auto& statement_changes = portal.tail.registry_changes;
         const auto registries = portal.registries;
-        release_takes_(components::execution_context_t{session, resolve_txn, settings.timezone_offset},
-                       portal.held_takes);
+        release_takes_(components::make_execution_context(session, resolve_txn, settings), portal.held_takes);
 
         auto revert_failed_txn = [this, session, resolve_txn, &session_ctx](
                                      [[maybe_unused]] executor_t* self,
@@ -5392,7 +5419,8 @@ namespace services::collection::executor {
                     undone_tables.insert(table_oid);
                 }
             }
-            components::execution_context_t abort_ctx{session, resolve_txn, session_ctx.settings.timezone_offset};
+            const auto abort_ctx =
+                components::make_execution_context(session, resolve_txn, session_ctx.execution_context());
             if (resolve_txn.transaction_id != 0 && !undone_tables.empty()) {
                 auto [_rd, rdf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::abort_transaction>(
                     components::table::storage_address_t{disk_address_, {}},

@@ -20,6 +20,8 @@ namespace components::logical_plan {
         uint64_t column{0};
         vector::vector_t value; // one row
         casts::cast_t cast;     // stamped by validate: value's type to the column's, empty when they are equal
+        types::complex_logical_type written_type{};
+        casts::cast_kind written_kind{casts::cast_kind::cast};
     };
 
     using deferred_cells_t = std::pmr::vector<deferred_cell_t>;

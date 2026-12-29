@@ -36,9 +36,7 @@ namespace components::operators {
         //assert(ctx->disk_address != actor_zeta::address_t::empty_address() && "revert_transaction: no disk");
         //assert(ctx->index_address != actor_zeta::address_t::empty_address() && "revert_transaction: no index");
         // Every backend that kept state of the transaction rolls its part back (from the savepoint on, for ROLLBACK TO).
-        const components::execution_context_t abort_ctx{ctx->session,
-                                                        drain.txn,
-                                                        ctx->execution_context.timezone_offset};
+        const auto abort_ctx = make_execution_context(ctx->session, drain.txn, ctx->execution_context);
         const components::table::revert_from_t from{drain.from_sub_id, 0};
         for (const auto& participant : drain.participants) {
             if (participant.address.empty()) {

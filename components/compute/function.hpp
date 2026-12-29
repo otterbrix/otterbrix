@@ -411,7 +411,7 @@ namespace components::compute {
     // WARNING: array size, names order, uid and signatures has to be the same as in register_default_functions()
     // TODO: could be constexpr after C++20
     // TODO: initialize DEFAULT_FUNCTIONS with register_default_functions() call
-    static const std::array<std::pair<std::string, function_uid>, 247> DEFAULT_FUNCTIONS{
+    static const std::array<std::pair<std::string, function_uid>, 252> DEFAULT_FUNCTIONS{
         std::pair<std::string, function_uid>{"sum", 0},
         std::pair<std::string, function_uid>{"min", 1},
         std::pair<std::string, function_uid>{"max", 2},
@@ -658,7 +658,12 @@ namespace components::compute {
         std::pair<std::string, function_uid>{"pg_total_relation_size", 243},
         std::pair<std::string, function_uid>{"pg_size_pretty", 244},
         std::pair<std::string, function_uid>{"pg_stat_get_live_tuples", 245},
-        std::pair<std::string, function_uid>{"pg_stat_get_dead_tuples", 246}};
+        std::pair<std::string, function_uid>{"pg_stat_get_dead_tuples", 246},
+        std::pair<std::string, function_uid>{"gen_random_uuid", 247},
+        std::pair<std::string, function_uid>{"uuidv4", 248},
+        std::pair<std::string, function_uid>{"uuidv7", 249},
+        std::pair<std::string, function_uid>{"uuid_extract_version", 250},
+        std::pair<std::string, function_uid>{"uuid_extract_timestamp", 251}};
 
     inline bool is_builtin(function_uid uid) noexcept { return uid < DEFAULT_FUNCTIONS.size(); }
 
@@ -717,6 +722,7 @@ namespace components::compute {
     void register_enum_functions(function_registry_t& registry);
     void register_array_construct(function_registry_t& registry);
     void register_pg_compat_functions(function_registry_t& registry);
+    void register_uuid_functions(function_registry_t& registry);
 
     // current_database() / current_schema() / current_connection(): the executor reads the session's place from
     // the catalog and binds its name (NULL when it is gone; current_connection: '' for a local place) as the one

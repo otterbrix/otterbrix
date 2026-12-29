@@ -3042,10 +3042,10 @@ TEST_CASE("default casts: a STRUCT becomes its record text") {
         CHECK_FALSE(registry.resolve(row_type, text, cast_type::implicit).has_value());
     }
     SECTION("a field without text of its own leaves the STRUCT without it") {
-        std::pmr::vector<complex_logical_type> uuid_fields(&arena);
-        uuid_fields.emplace_back(logical_type::UUID);
-        const auto with_uuid = complex_logical_type::create_struct("id_t", uuid_fields);
-        CHECK_FALSE(registry.resolve(with_uuid, text, cast_type::explicit_only).has_value());
+        std::pmr::vector<complex_logical_type> bit_fields(&arena);
+        bit_fields.emplace_back(logical_type::BIT);
+        const auto with_bit = complex_logical_type::create_struct("flags_t", bit_fields);
+        CHECK_FALSE(registry.resolve(with_bit, text, cast_type::explicit_only).has_value());
     }
 }
 

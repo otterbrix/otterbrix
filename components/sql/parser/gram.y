@@ -2236,7 +2236,16 @@ var_list:	var_value								{ $$ = list_make1(resource, $1); }
 			| var_list ',' var_value				{ $$ = lappend(resource, $1, $3); }
 		;
 
-var_value:	opt_boolean_or_string
+/* A word is a column reference, not a string: search_path takes it as one name, dots and case included. */
+var_value:	TRUE_P
+				{ $$ = makeStringConst(resource, pstrdup(resource, "true"), @1); }
+			| FALSE_P
+				{ $$ = makeStringConst(resource, pstrdup(resource, "false"), @1); }
+			| ON
+				{ $$ = makeStringConst(resource, pstrdup(resource, "on"), @1); }
+			| NonReservedWord
+				{ $$ = makeColumnRef(resource, $1, NIL, @1, yyscanner); }
+			| Sconst
 				{ $$ = makeStringConst(resource, $1, @1); }
 			| NumericOnly
 				{ $$ = makeAConst(resource, $1, @1); }
@@ -2684,6 +2693,16 @@ alter_table_cmd:
 					AlterTableCmd *n = makeNode(resource, AlterTableCmd);
 					n->subtype = AT_AddColumn;
 					n->def = $2;
+					n->missing_ok = FALSE;
+					$$ = (Node *)n;
+				}
+			/* ALTER TABLE <name> ADD IF NOT EXISTS <coldef> */
+			| ADD_P IF_P NOT EXISTS columnDef
+				{
+					AlterTableCmd *n = makeNode(resource, AlterTableCmd);
+					n->subtype = AT_AddColumn;
+					n->def = $5;
+					n->missing_ok = TRUE;
 					$$ = (Node *)n;
 				}
 			/* ALTER TABLE <name> ADD COLUMN <coldef> */
@@ -2692,6 +2711,16 @@ alter_table_cmd:
 					AlterTableCmd *n = makeNode(resource, AlterTableCmd);
 					n->subtype = AT_AddColumn;
 					n->def = $3;
+					n->missing_ok = FALSE;
+					$$ = (Node *)n;
+				}
+			/* ALTER TABLE <name> ADD COLUMN IF NOT EXISTS <coldef> */
+			| ADD_P COLUMN IF_P NOT EXISTS columnDef
+				{
+					AlterTableCmd *n = makeNode(resource, AlterTableCmd);
+					n->subtype = AT_AddColumn;
+					n->def = $6;
+					n->missing_ok = TRUE;
 					$$ = (Node *)n;
 				}
 			/* ALTER TABLE <name> ALTER [COLUMN] <colname> {SET DEFAULT <expr>|DROP DEFAULT} */

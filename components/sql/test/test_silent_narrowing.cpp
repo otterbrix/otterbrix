@@ -198,8 +198,6 @@ TEST_CASE("components::sql::narrowing::cast_targets_honoured") {
                            R"_(invalid input for a cast to BOOLEAN: 'nope')_");
     TEST_TRANSFORMER_ERROR("SELECT * FROM db.tbl WHERE x = CAST(1.5 AS BOOLEAN);",
                            R"_(invalid input for a cast to BOOLEAN: 1.5)_");
-    TEST_TRANSFORMER_ERROR("SELECT * FROM db.tbl WHERE x = CAST('x' AS UUID);",
-                           R"_(a literal cast to UUID is not supported yet)_");
     TEST_TRANSFORMER_ERROR("SELECT * FROM db.tbl WHERE x = CAST(1.5 AS NUMERIC);",
                            R"_(Incorrect modifiers for DECIMAL, width and scale required)_");
 }
@@ -494,6 +492,33 @@ TEST_CASE("components::sql::narrowing::subscript_read_by_tag") {
                            R"_(an array subscript must be an integer literal, got: 1.5)_");
     TEST_TRANSFORMER_ERROR("INSERT INTO db.tbl (arr[1.5]) VALUES (5);",
                            R"_(an array subscript must be an integer literal, got: 1.5)_");
+}
+
+TEST_CASE("components::sql::narrowing::try_cast_in_values") {
+    auto resource = core::pmr::otterbrix_resource();
+    std::pmr::monotonic_buffer_resource arena_resource(&resource);
+    transform::transformer transformer(&resource);
+
+    auto select = linitial(parse_ok(&arena_resource,
+                                    "VALUES (TRY_CAST('abc' AS INTEGER), TRY_CAST(' 42 ' AS INTEGER), "
+                                    "TRY_CAST(70000 AS SMALLINT), TRY_CAST('abc' AS mood));"));
+    auto wrap = transformer.transform(transform::pg_cell_to_node_cast(select)).finalize();
+    REQUIRE(!wrap.has_error());
+    auto node = wrap.value().sub_queries.back();
+    REQUIRE(node->type() == components::logical_plan::node_type::data_t);
+    const auto& data = static_cast<const components::logical_plan::node_data_t&>(*node);
+    const auto& columns = data.data_chunk().data;
+    REQUIRE(columns.size() == 4);
+    CHECK(columns[0].type().type() == components::types::logical_type::INTEGER);
+    CHECK(columns[0].is_null(0));
+    REQUIRE(columns[1].type().type() == components::types::logical_type::INTEGER);
+    REQUIRE_FALSE(columns[1].is_null(0));
+    CHECK(columns[1].get_value<int32_t>(0) == 42);
+    CHECK(columns[2].type().type() == components::types::logical_type::SMALLINT);
+    CHECK(columns[2].is_null(0));
+    // Only the catalog knows the last type.
+    REQUIRE(data.deferred_cells().size() == 1);
+    CHECK(data.deferred_cells().front().column == 3);
 }
 
 TEST_CASE("components::sql::narrowing::get_type_refuses_an_absent_typename") {

@@ -21,7 +21,13 @@ namespace components::catalog {
         default_transaction_isolation,
         transaction_isolation,
         default_transaction_deferrable,
-        transaction_deferrable
+        transaction_deferrable,
+        sql_mode,
+        sql_select_limit,
+        sql_auto_is_null,
+        wait_timeout,
+        net_read_timeout,
+        net_write_timeout
     };
 
     // Where a value goes: SET to its session, SET LOCAL to its session until the transaction ends, ALTER SYSTEM to

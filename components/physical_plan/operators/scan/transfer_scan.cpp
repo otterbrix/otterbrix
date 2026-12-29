@@ -35,14 +35,13 @@ namespace components::operators {
         // The read-cap (offset+limit) is pushed down as the scan's row-count cap; SELECT OFFSET is applied by
         // operator_limit above.
         ctx->join_transaction(address_, table_oid_, false);
-        auto [_s, sf] =
-            actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_fetch_next_batch>(address_,
-                                                                                                     ctx->session,
-                                                                                                     table_oid_,
-                                                                                                     uint64_t{0},
-                                                                                                     cap_.to_disk(),
-                                                                                                     projected_cols_,
-                                                                                                     ctx->txn);
+        auto [_s, sf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_fetch_next_batch>(
+            address_,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+            table_oid_,
+            uint64_t{0},
+            cap_.to_disk(),
+            projected_cols_);
         auto reply = co_await std::move(sf);
         if (reply.has_error()) {
             set_error(reply.error());
@@ -74,11 +73,11 @@ namespace components::operators {
         const uint64_t id = cursor_id_;
         cursor_id_ = 0;
         drained_ = true;
-        auto [_s, cf] =
-            actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_close_cursor>(address_,
-                                                                                                 ctx->session,
-                                                                                                 table_oid_,
-                                                                                                 id);
+        auto [_s, cf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_close_cursor>(
+            address_,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+            table_oid_,
+            id);
         co_await std::move(cf);
         co_return;
     }
@@ -114,10 +113,10 @@ namespace components::operators {
             if (gate == nullptr || !gate->hold(table_oid_, cursor_id_)) {
                 break;
             }
-            auto [_g, gf] =
-                actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_total_rows>(address_,
-                                                                                                   ctx->session,
-                                                                                                   table_oid_);
+            auto [_g, gf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_total_rows>(
+                address_,
+                make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+                table_oid_);
             auto ping = co_await std::move(gf);
             if (ping.has_error()) {
                 // The poll target is gone — the world is tearing down; holding forever
@@ -127,14 +126,13 @@ namespace components::operators {
         }
 #endif
         // ADVANCE.
-        auto [_s, sf] =
-            actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_fetch_next_batch>(address_,
-                                                                                                     ctx->session,
-                                                                                                     table_oid_,
-                                                                                                     cursor_id_,
-                                                                                                     int64_t{-1},
-                                                                                                     projected_cols_,
-                                                                                                     ctx->txn);
+        auto [_s, sf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_fetch_next_batch>(
+            address_,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+            table_oid_,
+            cursor_id_,
+            int64_t{-1},
+            projected_cols_);
         auto fetch_result = co_await std::move(sf);
         if (fetch_result.has_error()) {
             set_error(fetch_result.error());

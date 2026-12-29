@@ -82,7 +82,8 @@ so the array need not outlive the call. The backend actors belong to the host an
   as a write into the system catalog.
 - **The place** is the session's `search_path`, one value: `SET search_path = 's' | 'd.s' | 'c.s' | 'c.d.s'`, `d.s`
   and `c.s` read as the first two parts of `x.s.t`. SET checks its shape (a list, an empty part or more than three
-  parts is `invalid_parameter`), folds it to lower case, completes it with the current place, checks that it exists
+  parts is `invalid_parameter`), folds its unquoted parts to lower case (`'"A.b"'` and the identifier `"A.b"` are one
+  schema, dots and case as written), completes it with the current place, checks that it exists
   (`schema_not_exists`, `database_not_exists`) and keeps it by name, in its database's own names: `'c.s'` is kept as
   `c.d.s`. It
   rolls back with the transaction like any setting. `ALTER SYSTEM SET search_path` stores the text as written,
@@ -155,9 +156,9 @@ publication at COMMIT). Every table's operator reaches its storage only by
 
 | Message | Reply | What |
 |---|---|---|
-| `storage_fetch_next_batch(session, oid, cursor, limit, projected, txn)` | `fetch_batch_t{batch, cursor_id}` | cursor 0 opens a scan; an EMPTY batch ends it |
-| `storage_close_cursor(session, oid, cursor)` | — | a scan left before its end |
-| `storage_total_rows(session, oid)` | rows | an estimate is an answer: it only orders the sides of a hash join |
+| `storage_fetch_next_batch(ctx, oid, cursor, limit, projected)` | `fetch_batch_t{batch, cursor_id}` | cursor 0 opens a scan; an EMPTY batch ends it |
+| `storage_close_cursor(ctx, oid, cursor)` | — | a scan left before its end |
+| `storage_total_rows(ctx, oid)` | rows | an estimate is an answer: it only orders the sides of a hash join |
 | `storage_append(ctx, oid, attoids, chunks, defaults, returning)` | `write_receipt_t` | INSERT; `attoids` name every column of the table, in its declared order; `defaults` names what the statement did not write |
 | `storage_update(ctx, oid, row_ids, chunks, returning)` | `update_receipt_t` | UPDATE of the rows the backend's scan numbered |
 | `storage_delete_rows(ctx, oid, row_ids, returning)` | `write_receipt_t` | DELETE by the same numbers |
@@ -174,10 +175,17 @@ publication at COMMIT). Every table's operator reaches its storage only by
 | `storage_release_block(ctx, request)` | — | the portal that took `request` finished: the storage forgets the take |
 | `storage_run_write(ctx, request, parameters, returning)` | `write_receipt_t` | a taken UPDATE / DELETE |
 
+- `ctx` is an `execution_context_t`, and every message carries it whole: the `session`, its transaction `txn`, its time
+  zone `session_tz`, and `transaction_time` / `statement_time`, when the two began. `storage_total_rows` alone does not
+  make the backend a participant of the transaction: a backend that keeps state for it gets no release.
 - `write_receipt_t{start_row, count, awaits_publish, returned, generated_id}`: `count` is what the backend applied (a
   short write is a smaller count, `the_count_is_what_the_sink_reports_written`); `awaits_publish` is the disk's: its
-  rows wait for otterbrix's MVCC publication at COMMIT. A backend that commits its writes itself answers `false`, and
-  the transaction has it as a participant. `returned`, when asked for, holds every column of each written row (of each
+  rows wait for otterbrix's MVCC publication at COMMIT. A backend commits its writes itself, as a participant of the
+  transaction, and always answers `false`, in a `ddl_reply_t` too: `true` is refused with `protocol_violation` and the
+  statement is rolled back (`a_write_awaiting_publication_is_refused`, `ddl_awaiting_publication_is_refused`).
+  `update_receipt_t`'s `written` and `attoids` are the disk's as well, the row versions it journals: a backend leaves
+  them empty, and a `written` with chunks is refused the same way
+  (`row_versions_to_journal_are_refused`). `returned`, when asked for, holds every column of each written row (of each
   deleted row, as it was), in the order the rows were sent. `generated_id`, of an append, is the first value the
   backend generated for an auto-increment column of its rows (MySQL's `LAST_INSERT_ID`), 0 when it generated none:
   the statement's is its first message's that is not 0, and the cursor reports it as `generated_id()`, what a MySQL
@@ -283,7 +291,10 @@ plan: otterbrix's checks first (the name, its levels, RESTRICT), then the backen
   per backend with all its tables, and `stamp_column_dropped` per column, before any catalog row goes. A refusal is
   the statement's, and the catalog is not written (`a_backend_refusal_of_drop_keeps_the_table`).
 - Whether CREATE makes the object on the backend or takes one already there is the host's to decide; otterbrix has
-  no registration of its own. A table gone from the backend is taken away by an ordinary `DROP TABLE`.
+  no registration of its own. A table gone from the backend is taken away by an ordinary `DROP TABLE`: the backend
+  answers `table_not_exists` when it has none of the tables the message names, and their catalog rows go
+  (`a_drop_of_a_table_gone_from_the_backend`). Of a message that names several it drops those it has. An error carries
+  no `rows`: a host with rows of its own to delete answers success with them.
 - Only in autocommit: inside BEGIN or with `autocommit` off it is refused with `unimplemented_yet`, `connection "c"
   only supports DDL in autocommit`, and the backend is not asked (#663).
 - One ALTER TABLE with several subcommands is checked whole before its first message, each subcommand against the
@@ -302,12 +313,17 @@ published and reverted by the transaction's own steps. An autocommit statement i
 - **COMMIT** runs in this order: otterbrix's checks; the disk's prepare; the index's commit of inserts; the
   pg_attribute backfill; `storage_prepare` of every backend that wrote — the last step that may refuse; the WAL commit
   marker; the MVCC publication of the disk's rows; the publish barrier; `storage_release_prepared` to every
-  participant. A refusal before the marker rolls the transaction back: the disk's rows go, `abort_transaction` reaches
-  every participant that was not prepared, and a prepared one gets only its release
-  (`a_backend_refusing_its_commit_refuses_the_transaction`). A transaction that only read a backend sends it its
-  release, and no prepare (`a_reading_transaction_is_released`).
-- **The window of #663.** A backend that prepared has committed its part; when the WAL marker then fails, otterbrix
-  rolls back its own part only, and the backend's outcome is in doubt until #663.
+  participant. A refusal before the marker, or of the marker, rolls the transaction back: the disk's rows go and
+  `abort_transaction` reaches every participant, a prepared one included
+  (`a_backend_refusing_its_commit_refuses_the_transaction`, `a_refused_marker_undoes_the_backends_ddl`). A
+  transaction that only read a backend sends it its release, and no prepare (`a_reading_transaction_is_released`).
+- **`storage_prepare` is a promise, not the commit.** A backend that answers no error can commit its part and can
+  still undo it: `storage_release_prepared` is its commit, `abort_transaction` its rollback (PostgreSQL's PREPARE
+  TRANSACTION, COMMIT PREPARED and ROLLBACK PREPARED). A backend that cannot undo what it prepared (DDL of MySQL)
+  answers the abort with an error, which is logged, and keeps its part: after a CREATE it has a table the catalog does
+  not, after a DROP the catalog has a table it does not, and the same DROP again takes the entry away.
+- **A crash between the prepare and the end** sends the backend neither message: what it prepared stays in doubt until
+  #663.
 - **ROLLBACK** sends `abort_transaction(ctx, 0, tables)` to every participant; **ROLLBACK TO** a savepoint sends
   `abort_transaction(ctx, sub_id, tables)`: the backend undoes the writes of that level and above, and the savepoint
   stays (`a_storage_write_after_a_savepoint_is_rolled_back_to_it`). A statement that fails inside BEGIN leaves its
@@ -610,6 +626,14 @@ session runs in one executor, so `CLOSE ALL` reaches them there.
 - A session's own values stay in the dispatcher until the session is closed (Sessions); the executor of a statement
   gets a copy of the values in effect (`context_storage_t::execution_context`), with the time its transaction and the
   statement began.
+
+The settings MySQL's clients send (`test_set_config.cpp`):
+
+- `sql_mode` takes the modes that name what the engine always does, and refuses the others. A list without
+  `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES` (also `''`) is refused: a value that does not fit its column always is.
+- `sql_auto_is_null` takes 0, `sql_select_limit` takes `DEFAULT` or 18446744073709551615 (no limit).
+- `wait_timeout`, `net_read_timeout` and `net_write_timeout` take 1 to 31536000 seconds. The engine only keeps them:
+  the host that holds the client's connection reads them (`SHOW wait_timeout`) and applies them.
 
 ## Error position
 

@@ -181,14 +181,15 @@ namespace components::sql::transform {
             return {get_compare_type(op_str), 0};
         }
 
-        // The forms get_value takes as one constant: a literal, a cast of one, and an ARRAY or ROW of those.
+        // The forms get_value takes as one constant: a literal, a CAST of one, and an ARRAY or ROW of those. A TRY_CAST
+        // is computed as an element is.
         bool holds_only_literals(Node* node) {
             switch (nodeTag(node)) {
                 case T_A_Const:
                     return true;
                 case T_TypeCast: {
-                    auto* arg = pg_ptr_cast<TypeCast>(node)->arg;
-                    return arg != nullptr && nodeTag(arg) == T_A_Const;
+                    auto* cast = pg_ptr_cast<TypeCast>(node);
+                    return !cast->try_cast && cast->arg != nullptr && nodeTag(cast->arg) == T_A_Const;
                 }
                 case T_A_ArrayExpr: {
                     auto* elements = pg_ptr_cast<A_ArrayExpr>(node)->elements;
@@ -376,7 +377,7 @@ namespace components::sql::transform {
                                                                                    scalar_type::star_expand,
                                                                                    expressions::key_t{resource_})}};
                     }
-                    VALUE_OR_RETURN(auto star_col, columnref_to_field(resource_, col_ref, names));
+                    VALUE_OR_RETURN(auto star_col, columnref_to_field(resource_, col_ref, names, &catalog_resolves_));
                     if (star_col.is_qualified()) {
                         std::pmr::vector<std::pmr::string> star_path{resource_};
                         star_path.emplace_back(std::pmr::string{star_col.table.collection.t, resource_});
@@ -398,7 +399,7 @@ namespace components::sql::transform {
                     correlated->append_param(*corr);
                     return param_storage{expression_ptr{correlated}};
                 }
-                VALUE_OR_RETURN(auto key, columnref_to_field(resource_, col_ref, names));
+                VALUE_OR_RETURN(auto key, columnref_to_field(resource_, col_ref, names, &catalog_resolves_));
                 return key.field;
             }
             case T_A_Indirection: {
@@ -407,7 +408,7 @@ namespace components::sql::transform {
                 if (lowered) {
                     return param_storage{std::move(lowered)};
                 }
-                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
+                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names, &catalog_resolves_));
                 return key.field;
             }
             case T_A_ArrayExpr: {
@@ -444,21 +445,17 @@ namespace components::sql::transform {
                 }
                 if (nodeTag(cast->arg) == T_ColumnRef) {
                     VALUE_OR_RETURN(auto target_type, get_type(resource_, cast->typeName));
-                    VALUE_OR_RETURN(auto col, columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(cast->arg), names));
+                    VALUE_OR_RETURN(
+                        auto col,
+                        columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(cast->arg), names, &catalog_resolves_));
                     if (context.cast_annotates_key && cast->variant_select) {
                         auto variant = std::move(col.field);
                         variant.set_cast_type(target_type);
                         variant.set_variant_select(true);
                         return variant;
                     }
-                    if (context.cast_annotates_key) {
-                        note_cast_type(target_type);
-                    }
-                    return param_storage{expression_ptr{make_cast_expression(resource_,
-                                                                             param_storage{std::move(col.field)},
-                                                                             target_type,
-                                                                             casts::cast_t{},
-                                                                             kind)}};
+                    return param_storage{
+                        expression_ptr{make_written_cast(param_storage{std::move(col.field)}, target_type, kind)}};
                 }
                 if (nodeTag(cast->arg) == T_A_Expr) {
                     auto* sub = pg_ptr_cast<A_Expr>(cast->arg);
@@ -473,28 +470,26 @@ namespace components::sql::transform {
                             }
                             return navigated;
                         }
-                        return param_storage{expression_ptr{make_cast_expression(resource_,
-                                                                                 param_storage{std::move(navigated)},
-                                                                                 target_type,
-                                                                                 casts::cast_t{},
-                                                                                 kind)}};
+                        return param_storage{
+                            expression_ptr{make_written_cast(param_storage{std::move(navigated)}, target_type, kind)}};
                     }
                 }
                 VALUE_OR_RETURN(auto target_type, get_type(resource_, cast->typeName));
                 if (nodeTag(cast->arg) == T_A_Const) {
                     VALUE_OR_RETURN(auto value, get_value(resource_, node));
+                    if (value.is_null(0)) {
+                        // The cast gives the NULL its type; the optimizer does not fold it, as a constant NULL it would.
+                        value = vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA});
+                    }
                     const bool converts = value.type() != target_type;
                     param_storage bound{params->add_parameter(std::move(value), vector::parameter_kind::literal)};
                     if (!converts) {
                         return bound;
                     }
-                    note_cast_type(target_type);
-                    return param_storage{
-                        expression_ptr{make_cast_expression(resource_, bound, target_type, casts::cast_t{}, kind)}};
+                    return param_storage{expression_ptr{make_written_cast(bound, target_type, kind)}};
                 }
                 VALUE_OR_RETURN(auto operand, recurse(cast->arg));
-                return param_storage{
-                    expression_ptr{make_cast_expression(resource_, operand, target_type, casts::cast_t{}, kind)}};
+                return param_storage{expression_ptr{make_written_cast(operand, target_type, kind)}};
             }
             case T_A_Expr: {
                 auto* sub = pg_ptr_cast<A_Expr>(node);
@@ -823,16 +818,9 @@ namespace components::sql::transform {
         if (!lateral_join_ || !lateral_outer_names_ || !lateral_plan_) {
             return false;
         }
-        auto& lst = ref->fields->lst;
-        if (lst.size() < 2 || nodeTag(lst.front().data) != T_String) {
-            return false;
-        }
-        const std::string qualifier = strVal(lst.front().data);
+        const auto table = qualification_of(ref);
         // A qualifier the inner scope owns is an in-scope column, not a correlation (SQL scoping).
-        if (inner_names.is_left_table(qualifier) || inner_names.is_right_table(qualifier)) {
-            return false;
-        }
-        return lateral_outer_names_->is_left_table(qualifier) || lateral_outer_names_->is_right_table(qualifier);
+        return !table.collection.t.empty() && !inner_names.may_hold(table) && lateral_outer_names_->may_hold(table);
     }
 
     std::optional<core::parameter_id_t> transformer::try_lateral_correlate(ColumnRef* ref,
@@ -840,13 +828,12 @@ namespace components::sql::transform {
         if (!references_lateral_outer(ref, inner_names)) {
             return std::nullopt;
         }
-        auto outer_col_res = columnref_to_field(resource_, ref, *lateral_outer_names_);
+        auto outer_col_res = columnref_to_field(resource_, ref, *lateral_outer_names_, &catalog_resolves_);
         if (outer_col_res.has_error()) {
             return std::nullopt;
         }
         auto outer_col = std::move(outer_col_res.value());
-        const std::string dedup_key =
-            std::string(strVal(ref->fields->lst.front().data)) + "." + std::string(outer_col.field.as_string());
+        const std::string dedup_key = outer_col.table.to_string() + "." + std::string(outer_col.field.as_string());
         if (auto it = lateral_correlation_map_.find(dedup_key); it != lateral_correlation_map_.end()) {
             return it->second;
         }
@@ -866,6 +853,38 @@ namespace components::sql::transform {
         if (std::find(cast_type_names_.begin(), cast_type_names_.end(), name) == cast_type_names_.end()) {
             cast_type_names_.push_back(std::move(name));
         }
+    }
+
+    cast_expression_ptr transformer::make_written_cast(const param_storage& operand,
+                                                       const types::complex_logical_type& target,
+                                                       casts::cast_kind kind) {
+        note_cast_type(target);
+        return make_cast_expression(resource_, operand, target, casts::cast_t{}, kind);
+    }
+
+    core::result_wrapper_t<bool> transformer::defer_written_cast(Node* cell,
+                                                                 vector::vector_t& value,
+                                                                 uint64_t row,
+                                                                 uint64_t column,
+                                                                 logical_plan::deferred_cells_t& deferred_cells) {
+        if (nodeTag(cell) != T_TypeCast || value.type().type() == types::logical_type::NA) {
+            return false;
+        }
+        const auto* cast = pg_ptr_cast<TypeCast>(cell);
+        VALUE_OR_RETURN(auto target_type, get_type(resource_, cast->typeName));
+        // A reg* value is read by its input function, not by a cast.
+        if (value.type() == target_type || types::is_reg_type(target_type.type())) {
+            return false;
+        }
+        note_cast_type(target_type);
+        deferred_cells.push_back(
+            logical_plan::deferred_cell_t{row,
+                                          column,
+                                          std::move(value),
+                                          {},
+                                          std::move(target_type),
+                                          cast->try_cast ? casts::cast_kind::try_cast : casts::cast_kind::cast});
+        return true;
     }
 
     core::result_wrapper_t<core::parameter_id_t> transformer::add_param_value(Node* node,
@@ -1272,7 +1291,9 @@ namespace components::sql::transform {
                     args.emplace_back(*corr);
                     continue;
                 }
-                VALUE_OR_RETURN(auto key, columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names));
+                VALUE_OR_RETURN(
+                    auto key,
+                    columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names, &catalog_resolves_));
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_A_Indirection) {
                 auto* indirection = pg_ptr_cast<A_Indirection>(arg.data);
@@ -1281,7 +1302,7 @@ namespace components::sql::transform {
                     args.emplace_back(std::move(lowered));
                     continue;
                 }
-                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names));
+                VALUE_OR_RETURN(auto key, indirection_to_field(resource_, indirection, names, &catalog_resolves_));
                 args.emplace_back(std::move(key.field));
             } else if (nodeTag(arg.data) == T_FuncCall) {
                 VALUE_OR_RETURN(auto call, transform_a_expr_func(pg_ptr_cast<FuncCall>(arg.data), names, plan));
@@ -1399,7 +1420,7 @@ namespace components::sql::transform {
                     segments.emplace_back(std::pmr::string{base_name.c_str(), resource_});
                 }
             } else {
-                VALUE_OR_RETURN(auto cr, columnref_to_field(resource_, ref, names));
+                VALUE_OR_RETURN(auto cr, columnref_to_field(resource_, ref, names, &catalog_resolves_));
                 source_element = cr.field.source_element();
                 for (const auto& s : cr.field.storage()) {
                     segments.emplace_back(s);
@@ -1408,7 +1429,9 @@ namespace components::sql::transform {
             return core::error_t::no_error();
         }
         if (nodeTag(lexpr) == T_A_Indirection) {
-            VALUE_OR_RETURN(auto cr, indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(lexpr), names));
+            VALUE_OR_RETURN(
+                auto cr,
+                indirection_to_field(resource_, pg_ptr_cast<A_Indirection>(lexpr), names, &catalog_resolves_));
             source_element = cr.field.source_element();
             for (const auto& s : cr.field.storage()) {
                 segments.emplace_back(s);
@@ -1605,7 +1628,9 @@ namespace components::sql::transform {
             args.reserve(func_call->args->lst.size());
             for (const auto& arg : func_call->args->lst) {
                 if (nodeTag(arg.data) == T_ColumnRef) {
-                    VALUE_OR_RETURN(auto key, columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names));
+                    VALUE_OR_RETURN(
+                        auto key,
+                        columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names, &catalog_resolves_));
                     auto param_id = plan->parameters->add_parameter(
                         vector::make_null(resource_, types::complex_logical_type{types::logical_type::NA}),
                         vector::parameter_kind::execution);
@@ -1630,7 +1655,9 @@ namespace components::sql::transform {
         args.reserve(node.args->lst.size());
         for (const auto& arg : node.args->lst) {
             if (nodeTag(arg.data) == T_ColumnRef) {
-                VALUE_OR_RETURN(auto key, columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names));
+                VALUE_OR_RETURN(
+                    auto key,
+                    columnref_to_field(resource_, pg_ptr_cast<ColumnRef>(arg.data), names, &catalog_resolves_));
                 args.emplace_back(std::move(key.field));
             } else {
                 VALUE_OR_RETURN(auto param, add_param_value(pg_ptr_cast<Node>(arg.data), params));
@@ -1777,7 +1804,8 @@ namespace components::sql::transform {
                                   vector::parameter_kind::literal);
 
         if (nodeTag(node->arg) == T_ColumnRef || nodeTag(node->arg) == T_A_Indirection) {
-            VALUE_OR_RETURN(auto key, node_to_field(resource_, pg_ptr_cast<Node>(node->arg), context.names));
+            VALUE_OR_RETURN(auto key,
+                            node_to_field(resource_, pg_ptr_cast<Node>(node->arg), context.names, &catalog_resolves_));
             return make_compare_expression(resource_, cmp, key.field, param_id);
         }
 

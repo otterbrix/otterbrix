@@ -46,8 +46,9 @@ namespace services::disk {
     };
 
     // What one write did. `awaits_publish`: the rows wait for otterbrix's MVCC publication at COMMIT (the disk);
-    // a storage that commits them itself answers false. `returned`: when the write asked for them, the values of every
-    // column of each written row (or of each deleted row, as it was), in the order the rows were sent.
+    // a host's backend commits them itself and always answers false, true is refused with protocol_violation.
+    // `returned`: when the write asked for them, the values of every column of each written row (or of each deleted
+    // row, as it was), in the order the rows were sent.
     // `generated_id`: of an append, the first value the storage generated for an auto-increment column of the rows
     // (MySQL's LAST_INSERT_ID), 0 when it generated none.
     struct write_receipt_t {
@@ -58,8 +59,8 @@ namespace services::disk {
         uint64_t generated_id{0};
     };
 
-    // UPDATE's receipt; `written` / `attoids` are the new versions as the disk journals them (empty for a storage
-    // that keeps no otterbrix journal).
+    // UPDATE's receipt; `written` / `attoids` are the new versions as the disk journals them. A host's backend leaves
+    // them empty: `written` with chunks is refused with protocol_violation.
     struct update_receipt_t {
         write_receipt_t receipt;
         std::pmr::vector<components::vector::data_chunk_t> written;
@@ -68,8 +69,8 @@ namespace services::disk {
 
     using host_rows_t = components::host_rows_t;
 
-    // `awaits_publish`: the change waits for otterbrix's COMMIT (the disk); a storage that commits it itself answers
-    // false and is a participant of the transaction.
+    // `awaits_publish`: the change waits for otterbrix's COMMIT (the disk); a host's backend commits it itself, as a
+    // participant of the transaction, and always answers false: true is refused with protocol_violation.
     struct ddl_reply_t {
         bool awaits_publish{false};
         host_rows_t rows;
@@ -100,22 +101,23 @@ namespace services::disk {
     // A write message (storage_append, storage_update, storage_delete_rows) to a connection's table carries at most
     // the connection's max_rows_per_write rows (backend_address_t); the backend may run it as several remote
     // statements of the same transaction.
+    // Every message carries `ctx` whole: the session, its transaction, its time zone and when the two began.
     struct storage_contract {
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
 
         // `cursor_id` 0 opens. `projected_cols` empty: every column; a column outside the set is a buffer-less stub.
         unique_future<core::result_wrapper_t<fetch_batch_t>>
-        storage_fetch_next_batch(session_id_t session,
+        storage_fetch_next_batch(execution_context_t ctx,
                                  components::catalog::oid_t table_oid,
                                  uint64_t cursor_id,
                                  int64_t limit,
-                                 std::vector<size_t> projected_cols,
-                                 components::table::transaction_data txn);
+                                 std::vector<size_t> projected_cols);
         unique_future<void>
-        storage_close_cursor(session_id_t session, components::catalog::oid_t table_oid, uint64_t cursor_id);
-        // An estimate is an answer too: it only orders the sides of a hash join.
-        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(session_id_t session,
+        storage_close_cursor(execution_context_t ctx, components::catalog::oid_t table_oid, uint64_t cursor_id);
+        // An estimate is an answer too: it only orders the sides of a hash join. It does not make the storage a
+        // participant of ctx.txn.
+        unique_future<core::result_wrapper_t<uint64_t>> storage_total_rows(execution_context_t ctx,
                                                                            components::catalog::oid_t table_oid);
         // `attoids` name every column of the table, in its order. `defaults`: what the statement did not write, the
         // columns it did not name and its DEFAULT cells, by attoid; a row is numbered from 0 at the statement's first,
@@ -146,7 +148,8 @@ namespace services::disk {
                             qualified_name_t name,
                             std::vector<components::table::column_definition_t> columns,
                             bool is_computed);
-        // DROP of tables, in the statement; ctx.txn's id stands for the commit until COMMIT.
+        // DROP of tables, in the statement; ctx.txn's id stands for the commit until COMMIT. A backend that has some of
+        // them drops those; table_not_exists says it has none, and their catalog rows go all the same.
         unique_future<core::result_wrapper_t<ddl_reply_t>>
         mark_storage_dropped_many(execution_context_t ctx,
                                   std::pmr::vector<components::catalog::oid_t> table_oids,
@@ -158,14 +161,16 @@ namespace services::disk {
         unique_future<core::result_wrapper_t<ddl_reply_t>> stamp_column_dropped(execution_context_t ctx,
                                                                                 components::catalog::oid_t table_oid,
                                                                                 components::catalog::oid_t attoid);
-        // ctx.txn's COMMIT of `tables`: the last step that may refuse.
+        // ctx.txn is about to commit: the last step that may refuse. A storage that answers no error can commit its part
+        // and can still undo it; the storage_release_prepared or the abort_transaction that follows says which.
         unique_future<core::error_t> storage_prepare(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t> tables);
-        // ctx.txn ended: what it kept for `tables` goes.
+        // ctx.txn ended: a backend commits what it prepared, and what the storage kept for `tables` goes. The disk also
+        // gets it when the COMMIT was refused, before its abort_transaction.
         unique_future<void> storage_release_prepared(execution_context_t ctx,
                                                      std::pmr::set<components::catalog::oid_t> tables);
         // ROLLBACK of ctx.txn, ROLLBACK TO one of its savepoints, or the undo of one of its statements: the writes to
-        // `tables` that `from` covers are undone.
+        // `tables` that `from` covers are undone, prepared ones included.
         unique_future<core::error_t> abort_transaction(execution_context_t ctx,
                                                        components::table::revert_from_t from,
                                                        std::pmr::set<components::catalog::oid_t> tables);

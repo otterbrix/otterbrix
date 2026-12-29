@@ -3,6 +3,7 @@
 #include "util.hpp"
 
 #include <common/typedefs.hpp>
+#include <components/types/uuid.hpp>
 #include <connection_environment/connection_environment.hpp>
 #include <native/python_objects.hpp>
 
@@ -131,7 +132,11 @@ namespace otterbrix { namespace util {
                 case logical_type::TEXT:
                     return python_string(leaf.data<std::string_view>()[index]);
                 case logical_type::UUID:
-                case logical_type::BLOB:
+                    return uuid_to_python(leaf.data<components::types::uint128_t>()[index]);
+                case logical_type::BLOB: {
+                    const auto blob = leaf.data<std::string_view>()[index];
+                    return py::object(py::bytes(blob.data(), blob.size()));
+                }
                 case logical_type::BIT:
                     return make_error(core::error_code_t::unimplemented_yet, r, "Unimplemented type for value access");
                 case logical_type::TIMESTAMP: {
@@ -223,6 +228,12 @@ namespace otterbrix { namespace util {
         }
 
     } // namespace
+
+    py::object uuid_to_python(components::types::uint128_t value) {
+        char text[components::types::UUID_TEXT_SIZE];
+        components::types::write_uuid(value, text);
+        return connection_environment_t::import_cache().uuid.UUID()(python_string({text, sizeof(text)}));
+    }
 
     py::object cell_to_python(const vector_t& column, uint64_t row, const complex_logical_type& declared) {
         const auto element = column.resolve_nested_element(row, std::span<const size_t>{}, 0);

@@ -218,6 +218,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_array_functions.cpp
         test_comparison_functions.cpp
         test_enum_functions.cpp
+        test_uuid.cpp
         test_null_case_3vl.cpp
         test_null_semantics_matrix.cpp
         test_production_scenarios.cpp

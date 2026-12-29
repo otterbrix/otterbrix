@@ -157,6 +157,32 @@ TEST_CASE("integration::cpp::remote_ddl::a_backend_refusal_of_drop_keeps_the_tab
     CHECK(relations_named(host, "nodrop1") == 1);
 }
 
+// The backend has none of the tables a DROP names (dropped there by someone else, or by a DROP whose reply was lost):
+// their catalog rows go. One table of a schema missing does not keep the others.
+TEST_CASE("integration::cpp::remote_ddl::a_drop_of_a_table_gone_from_the_backend") {
+    host_t host("test_remote_ddl/drop_gone");
+    registered(host);
+    const auto columns_before = host.db.ints(any(), "SELECT count(*) FROM pg_catalog.pg_attribute;");
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.t2 (id BIGINT);");
+    host.backend().lose_table("m2.shop.public.t2");
+    host.db.ok(any(), "DROP TABLE m2.shop.public.t2;");
+    CHECK(relations_named(host, "t2") == 0);
+    CHECK(host.db.ints(any(), "SELECT count(*) FROM pg_catalog.pg_attribute;") == columns_before);
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.t2 (id BIGINT);");
+    CHECK(host.backend().has_table("m2.shop.public.t2"));
+
+    const auto session = otterbrix::session_id_t();
+    host.db.ok(session, "SET search_path = 'm2.shop.public';");
+    host.db.ok(session, "CREATE SCHEMA s;");
+    host.db.ok(any(), "CREATE TABLE m2.shop.s.here (id BIGINT);");
+    host.db.ok(any(), "CREATE TABLE m2.shop.s.gone (id BIGINT);");
+    host.backend().lose_table("m2.shop.s.gone");
+    host.db.ok(session, "DROP SCHEMA s CASCADE;");
+    CHECK_FALSE(host.backend().has_table("m2.shop.s.here"));
+    CHECK(relations_named(host, "here") == 0);
+    CHECK(relations_named(host, "gone") == 0);
+}
+
 TEST_CASE("integration::cpp::remote_ddl::through_the_place") {
     host_t host("test_remote_ddl/place");
     registered(host);
@@ -286,6 +312,29 @@ TEST_CASE("integration::cpp::remote_ddl::host_rows_wider_than_a_chunk_are_refuse
     CHECK(host.db.strings(any(), "SELECT name FROM otterstax.params;") == strings{});
 }
 #endif
+
+// Only otterbrix's disk leaves DDL to its COMMIT: a backend that says so of its own is refused, and the catalog keeps
+// what it had.
+TEST_CASE("integration::cpp::remote_ddl::ddl_awaiting_publication_is_refused") {
+    host_t host("test_remote_ddl/awaits_publish");
+    registered(host);
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.t1 (id BIGINT, note TEXT);");
+    host.backend().set_awaits_publish(true);
+    for (const std::string sql : {"CREATE TABLE m2.shop.public.t2 (id BIGINT);",
+                                  "ALTER TABLE m2.shop.public.t1 ADD COLUMN x BIGINT;",
+                                  "ALTER TABLE m2.shop.public.t1 DROP COLUMN note;",
+                                  "DROP TABLE m2.shop.public.t1;"}) {
+        INFO(sql);
+        CHECK(host.db.refused(any(), sql).type == code::protocol_violation);
+        CHECK(relations_named(host, "t2") == 0);
+        CHECK(relations_named(host, "t1") == 1);
+        CHECK(columns_of(host, "t1") == strings{"id", "note"});
+        CHECK(host.backend().open_transactions() == 0);
+    }
+    host.backend().set_awaits_publish(false);
+    host.db.ok(any(), "DROP TABLE m2.shop.public.t1;");
+    CHECK(relations_named(host, "t1") == 0);
+}
 
 // A column the view does not read comes and goes without making the view stale.
 TEST_CASE("integration::cpp::remote_ddl::a_column_the_view_does_not_read_keeps_it_fresh") {

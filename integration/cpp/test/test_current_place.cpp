@@ -156,6 +156,30 @@ TEST_CASE("integration::cpp::current_place::a_list_or_too_many_parts_is_refused"
     CHECK(db.ints(session, "SELECT a FROM t;") == std::vector<std::int64_t>{1});
 }
 
+TEST_CASE("integration::cpp::current_place::a_quoted_schema_is_one_part") {
+    fixture_t db("test_current_place/quoted");
+    const auto session = otterbrix::session_id_t();
+    seed(db, session);
+    db.ok(session, "CREATE SCHEMA \"Sc.H\";");
+    db.ok(session, "CREATE TABLE \"Sc.H\".\"T.t\" (a BIGINT);");
+    db.ok(session, "INSERT INTO \"Sc.H\".\"T.t\" (a) VALUES (7);");
+    for (const std::string written : {"\"Sc.H\"", "'\"Sc.H\"'", "'MAIN.\"Sc.H\"'"}) {
+        INFO(written);
+        db.ok(session, "SET search_path = 'public';");
+        db.ok(session, "SET search_path = " + written + ";");
+        CHECK(current_schema(db, session) == "Sc.H");
+        CHECK(db.strings(session, "SHOW search_path;") == std::vector<std::string>{"main.\"Sc.H\""});
+        CHECK(db.ints(session, "SELECT a FROM \"T.t\";") == std::vector<std::int64_t>{7});
+    }
+    db.ok(session, "SET search_path = 'public';");
+    CHECK(db.refused(session, "SET search_path = 'Sc.H';").type == code::database_not_exists);
+    CHECK(db.refused(session, "SET search_path = \"sc.h\";").type == code::schema_not_exists);
+
+    db.ok(session, "ALTER SYSTEM SET search_path = \"Sc.H\";");
+    db.restart();
+    CHECK(current_schema(db, otterbrix::session_id_t()) == "Sc.H");
+}
+
 // SET search_path = '' (PostgreSQL's empty search_path): the session has no place. A name of one or two parts is no
 // table and a CREATE without a schema has none to be created in; a full name and pg_catalog's bare names stay.
 TEST_CASE("integration::cpp::current_place::an_empty_place_names_no_schema") {

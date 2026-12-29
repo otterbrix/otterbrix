@@ -89,11 +89,12 @@ namespace services::index {
                     continue;
                 }
             }
+            const auto scan_ctx = components::make_execution_context(session, snapshot.txn(), context, table_oid);
             std::uint64_t total = 0;
             {
                 auto [_tr, trf] = actor_zeta::otterbrix::send(disk_address,
                                                               &services::disk::manager_disk_t::storage_total_rows,
-                                                              session,
+                                                              scan_ctx,
                                                               table_oid);
                 auto total_r = co_await std::move(trf);
                 if (total_r.has_error()) {
@@ -119,12 +120,11 @@ namespace services::index {
                     auto [_ss, ssf] =
                         actor_zeta::otterbrix::send(disk_address,
                                                     &services::disk::manager_disk_t::storage_fetch_next_batch,
-                                                    session,
+                                                    scan_ctx,
                                                     table_oid,
                                                     cursor_id,
                                                     /*limit=*/int64_t{-1},
-                                                    std::vector<size_t>{},
-                                                    snapshot.txn());
+                                                    std::vector<size_t>{});
                     auto scan_r = co_await std::move(ssf);
                     if (scan_r.has_error()) {
                         scan_error = scan_r.error();
@@ -142,7 +142,7 @@ namespace services::index {
                         auto [_cc, ccf] =
                             actor_zeta::otterbrix::send(disk_address,
                                                         &services::disk::manager_disk_t::storage_close_cursor,
-                                                        session,
+                                                        scan_ctx,
                                                         table_oid,
                                                         cursor_id);
                         co_await std::move(ccf);

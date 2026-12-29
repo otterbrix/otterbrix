@@ -3,6 +3,7 @@
 #include <components/cursor/cursor.hpp>
 #include <components/sql/transformer/utils.hpp>
 #include <components/types/types.hpp>
+#include <components/types/uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 #include <core/result_wrapper.hpp>
 #include <integration/cpp/otterbrix.hpp>
@@ -358,6 +359,20 @@ extern "C" value_ptr cursor_get_value(cursor_ptr ptr, int32_t row_index, int32_t
                 }
                 value->kind = value_kind_t::string;
                 value->text.assign(cell.value());
+                break;
+            }
+            case physical_type::UINT128: {
+                if (vec.type().type() != components::types::logical_type::UUID) {
+                    value->kind = value_kind_t::other;
+                    break;
+                }
+                const auto cell = cursor.get<components::types::uint128_t>(col, row);
+                if (cell.has_error()) {
+                    return nullptr;
+                }
+                value->kind = value_kind_t::string;
+                value->text.resize(components::types::UUID_TEXT_SIZE);
+                components::types::write_uuid(cell.value(), value->text.data());
                 break;
             }
             default:

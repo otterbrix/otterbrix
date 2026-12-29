@@ -112,16 +112,16 @@ namespace components::operators {
         if (ctx->disk_address != actor_zeta::address_t::empty_address()) {
             // Compact gate: a live cursor defers the owning agent's compact for this table (compact
             // renumbers ids stamped below); held, never advanced, across the whole read.
+            const auto scan_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_);
             uint64_t gate_cursor_id = 0;
             {
                 auto [_g, gf] = actor_zeta::otterbrix::send(ctx->disk_address,
                                                             &services::disk::manager_disk_t::storage_fetch_next_batch,
-                                                            ctx->session,
+                                                            scan_ctx,
                                                             table_oid_,
                                                             uint64_t{0},
                                                             int64_t{-1},
-                                                            std::vector<size_t>{0},
-                                                            ctx->txn);
+                                                            std::vector<size_t>{0});
                 auto gate_r = co_await std::move(gf);
                 if (gate_r.has_error()) {
                     set_error(gate_r.error());
@@ -132,11 +132,11 @@ namespace components::operators {
                 gate_cursor_id = gate_r.value().cursor_id;
             }
             auto close_gate =
-                [this, ctx, gate_cursor_id](
+                [this, ctx, scan_ctx, gate_cursor_id](
                     [[maybe_unused]] std::pmr::memory_resource* frame_resource) -> actor_zeta::unique_future<void> {
                 auto [_c, cf] = actor_zeta::otterbrix::send(ctx->disk_address,
                                                             &services::disk::manager_disk_t::storage_close_cursor,
-                                                            ctx->session,
+                                                            scan_ctx,
                                                             table_oid_,
                                                             gate_cursor_id);
                 co_await std::move(cf);
@@ -147,7 +147,7 @@ namespace components::operators {
             {
                 auto [_t, tf] = actor_zeta::otterbrix::send(ctx->disk_address,
                                                             &services::disk::manager_disk_t::storage_total_rows,
-                                                            ctx->session,
+                                                            scan_ctx,
                                                             table_oid_);
                 auto total_r = co_await std::move(tf);
                 if (total_r.has_error()) {

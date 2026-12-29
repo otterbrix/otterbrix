@@ -8,11 +8,13 @@ namespace components::expressions {
                                          const param_storage& child,
                                          const types::complex_logical_type& target,
                                          casts::cast_t cast,
-                                         casts::cast_kind kind)
+                                         casts::cast_kind kind,
+                                         bool inserted)
         : expression_i(expression_group::cast, key_t{resource})
         , child_(child)
         , cast_(std::move(cast))
-        , kind_(kind) {
+        , kind_(kind)
+        , inserted_(inserted) {
         set_result_type(target);
     }
 
@@ -51,8 +53,9 @@ namespace components::expressions {
                                              const param_storage& child,
                                              const types::complex_logical_type& target,
                                              casts::cast_t cast,
-                                             casts::cast_kind kind) {
-        return new cast_expression_t(resource, child, target, std::move(cast), kind);
+                                             casts::cast_kind kind,
+                                             bool inserted) {
+        return new cast_expression_t(resource, child, target, std::move(cast), kind, inserted);
     }
 
 } // namespace components::expressions

@@ -171,11 +171,12 @@ namespace components::operators {
         const uint64_t id = hold_id_;
         // Clear first so a re-entry cannot double-send (same discipline as transfer_scan).
         hold_id_ = 0;
-        auto [_c, cf] = actor_zeta::otterbrix::send(ctx->disk_address,
-                                                    &services::disk::manager_disk_t::storage_close_cursor,
-                                                    ctx->session,
-                                                    table_oid_,
-                                                    id);
+        auto [_c, cf] = actor_zeta::otterbrix::send(
+            ctx->disk_address,
+            &services::disk::manager_disk_t::storage_close_cursor,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+            table_oid_,
+            id);
         co_await std::move(cf);
         co_return;
     }
@@ -249,10 +250,11 @@ namespace components::operators {
                 if (!gate->hold(table_oid_)) {
                     break;
                 }
-                auto [_g, gf] = actor_zeta::otterbrix::send(ctx->disk_address,
-                                                            &services::disk::manager_disk_t::storage_total_rows,
-                                                            ctx->session,
-                                                            table_oid_);
+                auto [_g, gf] = actor_zeta::otterbrix::send(
+                    ctx->disk_address,
+                    &services::disk::manager_disk_t::storage_total_rows,
+                    make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_),
+                    table_oid_);
                 auto ping = co_await std::move(gf);
                 if (ping.has_error()) {
                     break;

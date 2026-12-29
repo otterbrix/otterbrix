@@ -591,10 +591,7 @@ namespace components::operators {
         const bool is_final = ctx->dml_flush_is_final;
 
         if (output_ && output_->size() > 0) {
-            components::execution_context_t exec_ctx{ctx->session,
-                                                     ctx->txn,
-                                                     ctx->execution_context.timezone_offset,
-                                                     table_oid_};
+            const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_);
             constexpr auto db_oid = components::catalog::well_known_oid::main_database;
             const bool mirror_index =
                 table_has_indexes_ && ctx->index_address != actor_zeta::address_t::empty_address();
@@ -671,6 +668,16 @@ namespace components::operators {
                     outcome.error = update_result.error();
                     // The disk stamps the old versions before its append can refuse.
                     stamped_deletes = ctx->is_disk(address_);
+                } else if (auto foreign = check_awaits_publish(resource_,
+                                                               *ctx,
+                                                               address_,
+                                                               update_result.value().receipt.awaits_publish);
+                           foreign.contains_error()) {
+                    outcome.error = std::move(foreign);
+                } else if (auto versions =
+                               check_journaled_versions(resource_, *ctx, address_, update_result.value().written);
+                           versions.contains_error()) {
+                    outcome.error = std::move(versions);
                 } else {
                     auto& reply = update_result.value();
                     auto& receipt = reply.receipt;

@@ -236,6 +236,15 @@ namespace components::logical_plan {
         qualified_name_t target;
     };
 
+    // A column qualified by more than its FROM element is written with (`public.t.a FROM t`): the relation the column
+    // names and the element's name, both as written.
+    struct qualified_reference_t {
+        qualified_name_t reference;
+        qualified_name_t element;
+
+        bool operator==(const qualified_reference_t&) const = default;
+    };
+
     struct catalog_resolves_t {
         node_catalog_resolve_ptr database;
         node_catalog_resolve_ptr namespaces;
@@ -245,6 +254,8 @@ namespace components::logical_plan {
         node_catalog_resolve_ptr type_names;
         // Every REFERENCES target with its owner: one in another database is refused.
         std::vector<referenced_table_t> referenced_tables;
+        // Column qualifications only the resolved table can confirm: one that names another table is refused.
+        std::vector<qualified_reference_t> qualified_references;
         // The session's place the statement completes short names with; set by the executor before resolve.
         components::catalog::place_t place;
 

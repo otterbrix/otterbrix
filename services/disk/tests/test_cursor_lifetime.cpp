@@ -140,12 +140,11 @@ namespace {
 
     uint64_t open_undrained_cursor(fixture& fx, catalog::oid_t table_oid) {
         auto reply = fx.invoke(&manager_disk_t::storage_fetch_next_batch,
-                               session_id_t{},
+                               auto_ctx(),
                                table_oid,
                                uint64_t{0}, // 0 == OPEN
                                int64_t{-1},
-                               std::vector<size_t>{},
-                               with_open_snapshot(0, 0));
+                               std::vector<size_t>{});
         REQUIRE_FALSE(reply.has_error());
         auto batch = std::move(reply.value());
         REQUIRE(batch.batch != nullptr);
@@ -174,7 +173,7 @@ TEST_CASE("services::disk::cursor_lifetime::closing_an_abandoned_cursor_lifts_th
 
     REQUIRE(fx.boot.has_active_scan_for_oid_sync(table_oid));
 
-    fx.invoke(&manager_disk_t::storage_close_cursor, session_id_t{}, table_oid, cursor_id);
+    fx.invoke(&manager_disk_t::storage_close_cursor, auto_ctx(), table_oid, cursor_id);
 
     INFO("releasing an abandoned cursor must lift the compact gate");
     CHECK_FALSE(fx.boot.has_active_scan_for_oid_sync(table_oid));
@@ -186,11 +185,11 @@ TEST_CASE("services::disk::cursor_lifetime::closing_a_cursor_is_idempotent") {
 
     // Idempotence matters because the drain paths erase the entry themselves too, so a source
     // that drains then releases must not error; a never-minted id (424242) is the same shape.
-    fx.invoke(&manager_disk_t::storage_close_cursor, session_id_t{}, table_oid, uint64_t{424242});
+    fx.invoke(&manager_disk_t::storage_close_cursor, auto_ctx(), table_oid, uint64_t{424242});
     CHECK_FALSE(fx.boot.has_active_scan_for_oid_sync(table_oid));
 
     auto cursor_id = open_undrained_cursor(fx, table_oid);
-    fx.invoke(&manager_disk_t::storage_close_cursor, session_id_t{}, table_oid, cursor_id);
-    fx.invoke(&manager_disk_t::storage_close_cursor, session_id_t{}, table_oid, cursor_id);
+    fx.invoke(&manager_disk_t::storage_close_cursor, auto_ctx(), table_oid, cursor_id);
+    fx.invoke(&manager_disk_t::storage_close_cursor, auto_ctx(), table_oid, cursor_id);
     CHECK_FALSE(fx.boot.has_active_scan_for_oid_sync(table_oid));
 }

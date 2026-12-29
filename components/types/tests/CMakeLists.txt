@@ -8,6 +8,7 @@ set( ${PROJECT_NAME}_SOURCES
         test_type_spec_codec.cpp
         test_tri_bool.cpp
         test_name_accessors_totality.cpp
+        test_uuid.cpp
 )
 
 add_executable(${PROJECT_NAME} ${${PROJECT_NAME}_SOURCES})

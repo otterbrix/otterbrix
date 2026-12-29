@@ -52,13 +52,13 @@ namespace {
         size_t total = 0;
         uint64_t cursor_id = 0; // 0 == OPEN
         while (true) {
-            auto reply = fx.invoke(&manager_disk_t::storage_fetch_next_batch,
-                                   session_id_t{},
-                                   table_oid,
-                                   cursor_id,
-                                   int64_t{-1},
-                                   std::vector<size_t>{},
-                                   components::table::transaction_data::committed());
+            auto reply = fx.invoke(
+                &manager_disk_t::storage_fetch_next_batch,
+                components::execution_context_t{session_id_t{}, components::table::transaction_data::committed(), {}},
+                table_oid,
+                cursor_id,
+                int64_t{-1},
+                std::vector<size_t>{});
             REQUIRE_FALSE(reply.has_error());
             auto batch = std::move(reply.value());
             cursor_id = batch.cursor_id;
@@ -813,12 +813,11 @@ TEST_CASE("services::disk::ddl::drop_storage_many_erases_n") {
 
     for (std::size_t i = 0; i < N; ++i) {
         REQUIRE(fx.boot.has_storage(targets[i]));
-        auto rows =
-            disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, targets[i]));
+        auto rows = disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), targets[i]));
         REQUIRE(rows == 1);
     }
     REQUIRE(fx.boot.has_storage(survivor));
-    REQUIRE(disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, survivor)) == 1);
+    REQUIRE(disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), survivor)) == 1);
 
     {
         std::pmr::vector<catalog::oid_t> drop_oids{&fx.resource};
@@ -831,7 +830,7 @@ TEST_CASE("services::disk::ddl::drop_storage_many_erases_n") {
         // A dropped storage's row count is a refusal, not 0 -- the "dropped" vs "still there and
         // emptied" distinction this case is named after.
         {
-            auto rows = fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, targets[i]);
+            auto rows = fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), targets[i]);
             REQUIRE(rows.has_error());
             REQUIRE(rows.error().type == core::error_code_t::internal_error);
         }
@@ -849,7 +848,7 @@ TEST_CASE("services::disk::ddl::drop_storage_many_erases_n") {
     }
 
     REQUIRE(fx.boot.has_storage(survivor));
-    REQUIRE(disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, survivor)) == 1);
+    REQUIRE(disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), survivor)) == 1);
     {
         std::pmr::vector<std::uint64_t> key_cols{&fx.resource};
         key_cols.emplace_back(0);

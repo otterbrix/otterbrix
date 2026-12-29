@@ -601,12 +601,11 @@ TEST_CASE("services::disk::offer::a_scan_cursor_and_a_block_cursor_come_from_one
                            params.clone(&fx.resource));
     REQUIRE_FALSE(block.has_error());
     auto scan = fx.invoke(&manager_disk_t::storage_fetch_next_batch,
-                          ctx_of(open_txn(88)).session,
+                          ctx_of(open_txn(88)),
                           t_oid,
                           uint64_t{0},
                           int64_t{-1},
-                          std::vector<size_t>{},
-                          open_txn(88));
+                          std::vector<size_t>{});
     REQUIRE_FALSE(scan.has_error());
     const auto block_cursor = block.value().cursor_id;
     const auto scan_cursor = scan.value().cursor_id;

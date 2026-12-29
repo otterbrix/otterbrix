@@ -61,6 +61,13 @@ namespace services::dispatcher::validation {
                                                    const expression_context_t& context,
                                                    bool* saw_reduction = nullptr);
 
+    // The cast a CAST or TRY_CAST the query spells applies; refuses a target the engine does not store.
+    [[nodiscard]] core::result_wrapper_t<components::casts::cast_t>
+    resolve_written_cast(std::pmr::memory_resource* resource,
+                         const components::casts::cast_registry_t& registry,
+                         const components::types::complex_logical_type& source,
+                         const components::types::complex_logical_type& target);
+
     // `expression`, a resolved value of a reg* type, becomes the call of its type's output function: its text.
     [[nodiscard]] core::error_t reg_value_as_text(components::expressions::expression_ptr& expression,
                                                   const expression_context_t& context);

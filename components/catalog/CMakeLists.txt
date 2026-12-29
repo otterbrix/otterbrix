@@ -12,6 +12,7 @@ set(SOURCE_${PROJECT_NAME}
         proc_arguments.cpp
         session_settings.cpp
         settings.cpp
+        sql_mode.cpp
         system_table_schemas.cpp
         type_display.cpp
         unique_key.cpp

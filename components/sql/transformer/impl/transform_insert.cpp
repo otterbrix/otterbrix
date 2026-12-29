@@ -440,6 +440,20 @@ namespace components::sql::transform {
                                         nodeTag(it_value->data) == T_A_Expr
                                             ? evaluate_const_a_expr(resource_, pg_ptr_cast<A_Expr>(it_value->data))
                                             : get_value(resource_, pg_ptr_cast<Node>(it_value->data)));
+                        const auto cell_column = static_cast<uint64_t>(it - chunk.data.begin());
+                        VALUE_OR_RETURN(
+                            const bool waits,
+                            defer_written_cast(written_node, value, global_row, cell_column, deferred_cells));
+                        if (waits) {
+                            if (it == chunk.data.end()) {
+                                chunk.data.emplace_back(
+                                    resource_,
+                                    types::complex_logical_type{types::logical_type::NA, field_name},
+                                    chunk.capacity());
+                            }
+                            chunk.data[cell_column].set_null(chunk_row, true);
+                            continue;
+                        }
                         if (it == chunk.data.end()) {
                             auto column_type = value.type();
                             column_type.set_alias(field_name);
@@ -451,7 +465,7 @@ namespace components::sql::transform {
                         const auto col_type = column.type().type();
                         const auto val_type = value.type().type();
 
-                        if (value.is_null(0)) {
+                        if (val_type == types::logical_type::NA) {
                             column.set_null(chunk_row, true);
                             continue;
                         }
@@ -542,8 +556,9 @@ namespace components::sql::transform {
                             }
                         } else if (val_type == types::logical_type::STRING_LITERAL ||
                                    col_type == types::logical_type::DECIMAL ||
-                                   val_type == types::logical_type::DECIMAL) {
-                            // DECIMAL has no promotion path: the cell waits for the table column's type.
+                                   val_type == types::logical_type::DECIMAL ||
+                                   types::promotion_narrows_unsigned(col_type, val_type)) {
+                            // No promotion holds both types: the cell waits for the table column's type.
                             defer(std::move(value), global_row);
                             continue;
                         } else if (types::is_arithmetic_numeric(col_type) && types::is_arithmetic_numeric(val_type)) {
@@ -569,7 +584,8 @@ namespace components::sql::transform {
                             auto element = value_element;
                             if (column_element != value_element) {
                                 if (!types::is_arithmetic_numeric(column_element.type()) ||
-                                    !types::is_arithmetic_numeric(value_element.type())) {
+                                    !types::is_arithmetic_numeric(value_element.type()) ||
+                                    types::promotion_narrows_unsigned(column_element.type(), value_element.type())) {
                                     defer(std::move(value), global_row);
                                     continue;
                                 }

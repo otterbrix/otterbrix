@@ -131,13 +131,19 @@ TEST_CASE("integration::cpp::set_config::show") {
                                                           "default_transaction_deferrable",
                                                           "default_transaction_isolation",
                                                           "default_transaction_read_only",
+                                                          "net_read_timeout",
+                                                          "net_write_timeout",
                                                           "search_path",
+                                                          "sql_auto_is_null",
+                                                          "sql_mode",
+                                                          "sql_select_limit",
                                                           "TimeZone",
                                                           "transaction_deferrable",
                                                           "transaction_isolation",
-                                                          "transaction_read_only"});
+                                                          "transaction_read_only",
+                                                          "wait_timeout"});
         auto all = db.ok(session, "SHOW ALL;");
-        REQUIRE(all->size() == 9);
+        REQUIRE(all->size() == 15);
         std::vector<std::string> settings;
         for (const auto& chunk : all->chunks()) {
             for (std::uint64_t row = 0; row < chunk.size(); ++row) {
@@ -145,6 +151,49 @@ TEST_CASE("integration::cpp::set_config::show") {
                 CHECK_FALSE(chunk.get_value<std::string_view>(2, row).empty());
             }
         }
-        CHECK(settings[4] == "main.s");
+        CHECK(settings[6] == "main.s");
+    }
+}
+
+TEST_CASE("integration::cpp::set_config::mysql_settings") {
+    session_sql::fixture_t db("test_set_config/mysql_settings");
+    const otterbrix::session_id_t session;
+    db.ok(session, "CREATE SCHEMA s;");
+    db.ok(session, "CREATE TABLE s.t (id INTEGER, v INTEGER);");
+
+    SECTION("for the session") {
+        db.ok(session, "SET sql_mode = 'STRICT_ALL_TABLES';");
+        db.ok(session, "SET sql_auto_is_null = 0;");
+        db.ok(session, "SET wait_timeout = 100;");
+        CHECK(db.strings(session, "SHOW sql_mode;") == strings{"STRICT_ALL_TABLES"});
+        CHECK(db.strings(session, "SHOW wait_timeout;") == strings{"100"});
+        const otterbrix::session_id_t other;
+        CHECK(db.strings(other, "SHOW wait_timeout;") == strings{"28800"});
+    }
+
+    SECTION("a value the engine does not follow") {
+        CHECK(db.refused(session, "SET sql_select_limit = 10;").type == code::unimplemented_yet);
+    }
+
+    // Each statement means what a mode sql_mode takes says it does.
+    SECTION("the modes are what the engine does") {
+        db.ok(session, "INSERT INTO s.t VALUES (0, 1), (0, 2);");
+        CHECK(db.ok(session, "SELECT id FROM s.t WHERE id = 0;")->size() == 2);
+        for (const std::string refused : {"INSERT INTO s.t VALUES (3000000000, 1);",
+                                          "SELECT id, v FROM s.t GROUP BY id;",
+                                          "SELECT '0000-00-00'::date;",
+                                          "SELECT '2024-00-10'::date;",
+                                          "CREATE TABLE s.e (id INTEGER) ENGINE = InnoDB;"}) {
+            INFO(refused);
+            CHECK(db.run(session, refused)->is_error());
+        }
+        CHECK(db.refused(session, "SELECT 1 / 0;").type == code::division_by_zero);
+        CHECK(db.refused(session, "SELECT 1.5 / 0.0;").type == code::division_by_zero);
+        CHECK(db.refused(session, "SELECT 1 % 0;").type == code::division_by_zero);
+        CHECK(db.strings(session, "SELECT 'a' || 'b';") == strings{"ab"});
+        CHECK(db.strings(session, R"(SELECT 'a\nb';)") == strings{R"(a\nb)"});
+        CHECK(db.ok(session, R"(SELECT count (*) FROM s.t WHERE "id" = 0;)")->size() == 1);
+        CHECK(db.ok(session, "SELECT 1::real;")->chunks().front().data[0].type().type() ==
+              components::types::logical_type::FLOAT);
     }
 }

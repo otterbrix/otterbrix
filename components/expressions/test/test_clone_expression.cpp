@@ -34,6 +34,31 @@ TEST_CASE("components::expression::clone::a_cast_keeps_its_key") {
     CHECK(static_cast<const cast_expression_t&>(*copy).kind() == components::casts::cast_kind::cast);
 }
 
+TEST_CASE("components::expression::clone::a_cast_keeps_its_origin") {
+    auto resource = core::pmr::otterbrix_resource();
+    const auto make = [&](auto... inserted) {
+        return expression_ptr{make_cast_expression(&resource,
+                                                   param_storage{core::parameter_id_t{0}},
+                                                   complex_logical_type{logical_type::INTEGER},
+                                                   components::casts::cast_t{},
+                                                   components::casts::cast_kind::cast,
+                                                   inserted...)};
+    };
+    const auto is_inserted = [](const expression_ptr& cast) {
+        return static_cast<const cast_expression_t&>(*cast).is_inserted();
+    };
+
+    const auto from_query = make();
+    const auto placed = make(true);
+    CHECK_FALSE(is_inserted(from_query));
+    CHECK(is_inserted(placed));
+    CHECK_FALSE(is_inserted(clone_expression(&resource, from_query)));
+    CHECK(is_inserted(clone_expression(&resource, placed)));
+    // Both compute the same value.
+    CHECK(*from_query == *placed);
+    CHECK(from_query->hash() == placed->hash());
+}
+
 // `count(*)` and `count(DISTINCT x)` outside an aggregate node are calls: a copy (the transformer copies an operand a
 // row comparison reads twice) keeps both flags.
 TEST_CASE("components::expression::clone::a_call_keeps_distinct_and_star") {

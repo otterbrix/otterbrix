@@ -73,7 +73,7 @@ namespace components::logical_plan {
         explicit execution_plan_t(std::pmr::memory_resource* resource);
         explicit execution_plan_t(std::pmr::memory_resource* resource, node_ptr node, parameter_node_ptr params);
         // ordered collection of subqueries that can not be directly chained into one logical_plan
-        // always has at least one entry
+        // empty only for a query of no statement (';'), which the dispatcher answers itself
         // last one -> main query
         // executed front to back
         std::pmr::vector<node_ptr> sub_queries;

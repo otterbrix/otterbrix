@@ -33,6 +33,8 @@ namespace components::logical_plan {
         // constraint skips this subcommand alone and the others still apply; the operators always refuse a missing
         // target.
         bool if_exists{false};
+        // add_column only: ADD COLUMN IF NOT EXISTS. A column that is there skips this subcommand alone.
+        bool if_not_exists{false};
         components::table::column_definition_t column;
         alter_table_subcommand_t()
             : column("", components::types::complex_logical_type{components::types::logical_type::UNKNOWN}) {}

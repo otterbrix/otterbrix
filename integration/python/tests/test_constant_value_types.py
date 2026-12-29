@@ -21,6 +21,7 @@ import pytest
 
 _BODY = """
 import sys
+import uuid
 from decimal import Decimal
 
 import pyarrow as pa
@@ -78,12 +79,29 @@ def _case(column_type, column_values, constant):
             "IDS:[1]",
             id="null-takes-the-common-type",
         ),
+        pytest.param(
+            _case("pa.uuid()", "[uuid.UUID(int=2**127 + 1).bytes, None]", "uuid.UUID(int=2**127 + 1)"),
+            "IDS:[1]",
+            id="uuid",
+        ),
     ],
 )
 def test_a_constant_has_the_type_of_the_column_it_matches(tmp_path, setup, wanted):
     proc = _run(setup, tmp_path / "db")
     assert proc.returncode == 0, "child failed with %s\n%s" % (proc.returncode, proc.stderr[-600:])
     assert wanted in proc.stdout, proc.stdout[-600:]
+
+
+def test_an_arrow_uuid_column_is_fetched_as_uuids(tmp_path):
+    body = (
+        "ids = [uuid.UUID(int=2**127 + n) for n in range(3)] + [None]\n"
+        "column = pa.array([i and i.bytes for i in ids], type=pa.uuid())\n"
+        "relation = conn.from_object(pa.table({'v': column}))\n"
+        "assert relation.fetchall() == [(i,) for i in ids]\n"
+        "constant = ConstantExpression(ids[1], conn)\n"
+    )
+    proc = _run(body, tmp_path / "db")
+    assert proc.returncode == 0, "child failed with %s\n%s" % (proc.returncode, proc.stderr[-600:])
 
 
 def test_elements_with_no_common_type_are_refused_when_the_constant_is_built(tmp_path):

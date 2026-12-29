@@ -3,6 +3,8 @@
 #include <components/execution_context/graph_execution_context.hpp>
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
+#include <core/date/date_types.hpp>
+#include <core/date/time_zone.hpp>
 #include <core/result_wrapper.hpp>
 #include <memory_resource>
 #include <random>
@@ -26,8 +28,19 @@ namespace components::compute {
     // keyword that is reserved to some extent.
     void append_identifier(std::string_view name, std::pmr::string* text);
 
+    // PostgreSQL's SplitIdentifierString on '.': an unquoted part is trimmed and folded to lower case, a quoted one
+    // keeps its case, "" standing for a quote. False on a malformed name.
+    [[nodiscard]] bool split_qualified_name(std::string_view text, std::pmr::vector<std::pmr::string>* parts);
+
     // The engine of the volatile functions that draw at random, one per thread.
     std::mt19937_64& random_engine();
+
+    // timestamptz + interval: the months and days move the wall time of `zone`, the time the instant. False when the
+    // sum is out of range.
+    [[nodiscard]] bool shift_instant(core::date::timestamptz_t instant,
+                                     const core::date::interval_t& interval,
+                                     const core::date::time_zone_t& zone,
+                                     core::date::timestamptz_t* shifted);
 
     // Calls `apply` for every row of no NULL argument; the other rows answer NULL.
     template<typename Apply>

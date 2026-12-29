@@ -173,10 +173,7 @@ namespace components::operators {
         using components::vector::data_chunk_t;
 
         const bool is_final = ctx->dml_flush_is_final;
-        components::execution_context_t exec_ctx{ctx->session,
-                                                 ctx->txn,
-                                                 ctx->execution_context.timezone_offset,
-                                                 table_oid_};
+        const auto exec_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid_);
 
         // WAL-first append_pg_catalog_row; must land in ctx->pg_catalog_appends for commit to publish.
         if (components::catalog::is_catalog_table(table_oid_)) {
@@ -245,6 +242,10 @@ namespace components::operators {
                 dml_detail::flush_outcome_t outcome{};
                 if (append_result.has_error()) {
                     outcome.error = append_result.error();
+                } else if (auto foreign =
+                               check_awaits_publish(resource_, *ctx, address_, append_result.value().awaits_publish);
+                           foreign.contains_error()) {
+                    outcome.error = std::move(foreign);
                 } else {
                     auto& receipt = append_result.value();
                     if (receipt.awaits_publish) {

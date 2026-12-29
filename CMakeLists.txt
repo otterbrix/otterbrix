@@ -136,7 +136,7 @@ find_package(fmt 11.1.3 REQUIRED)
 find_package(spdlog 1.15.1 REQUIRED)
 find_package(Catch2 3 REQUIRED)
 find_package(benchmark 1.6.1 REQUIRED)
-find_package(actor-zeta 2.0.1 REQUIRED)
+find_package(actor-zeta 2.0.2 REQUIRED)
 
 if(ENABLE_TRACY)
     # Zones live in headers and in every component, so the client is linked into each target defined below.

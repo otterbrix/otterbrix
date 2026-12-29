@@ -1,5 +1,7 @@
 #pragma once
 
+#include <components/context/context.hpp>
+#include <components/table/storage_address.hpp>
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
 #include <core/result_wrapper.hpp>
@@ -25,5 +27,18 @@ namespace components::operators {
     // A chunk a storage answers (a page, a receipt's rows, a host's rows) holds at most DEFAULT_VECTOR_CAPACITY rows, as
     // every chunk does: slicing is the storage's job. Checked before the chunk is read or copied.
     core::error_t check_chunk_width(std::pmr::memory_resource* resource, const vector::data_chunk_t& chunk);
+
+    // Only otterbrix's disk leaves a change to the publication at COMMIT: a backend commits its own. Checked before the
+    // reply reaches the journal, the indexes or the transaction's lists.
+    core::error_t check_awaits_publish(std::pmr::memory_resource* resource,
+                                       const pipeline::context_t& ctx,
+                                       const table::storage_address_t& address,
+                                       bool awaits_publish);
+
+    // Only otterbrix's disk answers an UPDATE with the row versions to journal.
+    core::error_t check_journaled_versions(std::pmr::memory_resource* resource,
+                                           const pipeline::context_t& ctx,
+                                           const table::storage_address_t& address,
+                                           const std::pmr::vector<vector::data_chunk_t>& written);
 
 } // namespace components::operators

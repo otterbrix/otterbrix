@@ -428,6 +428,17 @@ namespace components::types {
         }
     }
 
+    // promote_type turns the unsigned side of a mixed pair into its signed sibling of the same width, which loses
+    // the upper half of its range unless the other side is wider.
+    constexpr bool promotion_narrows_unsigned(logical_type type1, logical_type type2) {
+        if (!is_arithmetic_numeric(type1) || !is_arithmetic_numeric(type2) ||
+            is_unsigned(type1) == is_unsigned(type2)) {
+            return false;
+        }
+        const auto unsigned_type = is_unsigned(type1) ? type1 : type2;
+        return promote_type(type1, type2) == promote_type(unsigned_type, logical_type::TINYINT);
+    }
+
     // Returns logical_type::NA for unsupported combinations.
     constexpr logical_type arithmetic_result_type(logical_type lhs, logical_type rhs, vector::arithmetic_op op) {
         if (is_arithmetic_numeric(lhs) && is_arithmetic_numeric(rhs)) {

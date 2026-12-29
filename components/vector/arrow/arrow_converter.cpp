@@ -1,6 +1,8 @@
 #include "arrow_converter.hpp"
 
 #include "arrow_appender.hpp"
+#include "arrow_int128.hpp"
+#include "arrow_uuid.hpp"
 #include "scaner/arrow_conversion.hpp"
 #include "scaner/arrow_type_extension.hpp"
 
@@ -229,14 +231,33 @@ namespace components::vector::arrow {
                 child.children = &root_holder.nested_children_ptr.back()[0];
                 return set_arrow_format(resource, root_holder, **child.children, child_type);
             }
+            case logical_type::UUID: {
+                arrow_schema_metadata_t metadata;
+                metadata.add_option(arrow_schema_metadata_t::ARROW_EXTENSION_NAME, ARROW_UUID_EXTENSION);
+                metadata.add_option(arrow_schema_metadata_t::ARROW_METADATA_KEY, "");
+                root_holder.metadata_info.push_back(metadata.serialize_metadata());
+                child.metadata = root_holder.metadata_info.back().get();
+                child.format = ARROW_UUID_FORMAT;
+                return core::error_t::no_error();
+            }
+            case logical_type::HUGEINT:
+            case logical_type::UHUGEINT: {
+                arrow_schema_metadata_t metadata;
+                metadata.add_option(ARROW_INT128_TYPE_KEY,
+                                    type.type() == logical_type::HUGEINT ? ARROW_HUGEINT_NAME : ARROW_UHUGEINT_NAME);
+                root_holder.metadata_info.push_back(metadata.serialize_metadata());
+                child.metadata = root_holder.metadata_info.back().get();
+                child.format = ARROW_INT128_FORMAT;
+                return core::error_t::no_error();
+            }
+            case logical_type::BLOB:
+                child.format = "Z";
+                return core::error_t::no_error();
             case logical_type::MAP:
                 return set_arrow_map_format(resource, root_holder, child, type);
             case logical_type::ANY:
             case logical_type::USER:
-            case logical_type::HUGEINT:
             case logical_type::TIME_TZ:
-            case logical_type::BLOB:
-            case logical_type::UHUGEINT:
             case logical_type::BIT:
             case logical_type::STRING_LITERAL:
             case logical_type::REGCLASS:
@@ -248,7 +269,6 @@ namespace components::vector::arrow {
             case logical_type::INTEGER_LITERAL:
             case logical_type::POINTER:
             case logical_type::VALIDITY:
-            case logical_type::UUID:
             case logical_type::TABLE:
             case logical_type::ENUM:
             case logical_type::FUNCTION:

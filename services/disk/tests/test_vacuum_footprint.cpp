@@ -231,7 +231,7 @@ TEST_CASE("services::disk::vacuum::repeated_vacuum_does_not_grow_the_file", "[it
     }
 
     // A vacuum that reclaims nothing must still leave the data intact.
-    auto total = disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
+    auto total = disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid));
     CHECK(total == VACUUM_ROWS);
 }
 
@@ -291,14 +291,14 @@ TEST_CASE("services::disk::vacuum_footprint::a_failed_checkpoint_stops_compactio
          << " B -- the rebuilt tree is live, the outgoing one is quarantined until a header commits");
 
     // Rollback must not touch anything the live tree depends on: all rows must still be readable.
-    auto total = disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
+    auto total = disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid));
     CHECK(total == VACUUM_ROWS + 2);
 
     // A transient failure recovers: the next round commits by spending the blocks failed rounds gave back.
     fx.checkpoint(services::wal::id_t{100});
     CHECK(file_size_of(path) <= after_more_failures);
     auto total_after_recovery =
-        disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid));
+        disk_test_helpers::read_ok(fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid));
     CHECK(total_after_recovery == VACUUM_ROWS + 2);
 
     // No dead rows here, so compact() rebuilds nothing; see components/table/test/test_failed_round_rollback.cpp.

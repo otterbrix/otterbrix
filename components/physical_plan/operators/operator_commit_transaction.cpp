@@ -117,7 +117,7 @@ namespace components::operators {
         if (prepares && !prepared_tables.empty()) {
             auto [_pr, prf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_prepare>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, txn_data, ctx->execution_context),
                 prepared_tables);
             if (auto refused = co_await std::move(prf); refused.contains_error()) {
                 co_await refuse_(ctx, std::move(undo), std::move(refused));
@@ -225,8 +225,8 @@ namespace components::operators {
                   backfill_appends.size());
         }
 
-        // A backend that wrote commits its part now: the last step that may refuse before the WAL marker. Once it
-        // has, it gets nothing more but its release (an outcome the marker then loses is in doubt, #663).
+        // A backend that wrote prepares its part now: the last step that may refuse before the WAL marker. The marker
+        // decides for it too: its release commits what it prepared, its abort undoes it.
         if (commit_id_ > 0) {
             for (auto& participant : undo.participants) {
                 if (!participant.wrote || participant.address.empty()) {
@@ -234,7 +234,7 @@ namespace components::operators {
                 }
                 auto [_hp, hpf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_prepare>(
                     participant.address,
-                    components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                    make_execution_context(ctx->session, txn_data, ctx->execution_context),
                     std::pmr::set<components::catalog::oid_t>{participant.tables.begin(),
                                                               participant.tables.end(),
                                                               resource_});
@@ -242,7 +242,6 @@ namespace components::operators {
                     co_await refuse_(ctx, std::move(undo), std::move(refused));
                     co_return;
                 }
-                prepared_participants_.push_back(participant.address);
             }
         }
 
@@ -428,7 +427,7 @@ namespace components::operators {
         if (prepares && !prepared_tables.empty()) {
             auto [_rl, rlf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_release_prepared>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, txn_data, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, txn_data, ctx->execution_context),
                 std::move(prepared_tables));
             co_await std::move(rlf);
         }
@@ -521,27 +520,11 @@ namespace components::operators {
         if (undo.txn.transaction_id != 0 && ctx->disk_address != actor_zeta::address_t::empty_address()) {
             auto [_rl, rlf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_release_prepared>(
                 ctx->disk_storage(),
-                components::execution_context_t{ctx->session, undo.txn, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, undo.txn, ctx->execution_context),
                 tables_to_prepare(undo, resource_));
             co_await std::move(rlf);
         }
-        // A backend that already committed its part gets nothing but its release; every other one rolls back.
-        std::vector<components::table::participant_t> committed;
-        std::erase_if(undo.participants, [this, &committed](const components::table::participant_t& participant) {
-            const auto prepared = std::find_if(prepared_participants_.begin(),
-                                               prepared_participants_.end(),
-                                               [&participant](const table::storage_address_t& address) {
-                                                   return address.same_storage(participant.address);
-                                               });
-            if (prepared != prepared_participants_.end()) {
-                committed.push_back(participant);
-                return true;
-            }
-            return false;
-        });
-        const auto undo_txn = undo.txn;
         co_await revert_transaction(resource_, ctx, log(), std::move(undo));
-        co_await release_participants_(ctx, undo_txn, committed);
         set_error(std::move(refusal));
         co_return;
     }
@@ -556,7 +539,7 @@ namespace components::operators {
             }
             auto [_rl, rlf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::storage_release_prepared>(
                 participant.address,
-                components::execution_context_t{ctx->session, txn, ctx->execution_context.timezone_offset},
+                make_execution_context(ctx->session, txn, ctx->execution_context),
                 std::pmr::set<components::catalog::oid_t>{participant.tables.begin(),
                                                           participant.tables.end(),
                                                           resource_});

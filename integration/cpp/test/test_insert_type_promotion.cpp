@@ -486,6 +486,81 @@ TEST_CASE("integration::cpp::test_insert_type_promotion::values_across_chunks") 
     }
 }
 
+// No signed type of the same width holds an unsigned value past its half: each cell takes the table column's type.
+TEST_CASE("integration::cpp::test_insert_type_promotion::unsigned_next_to_signed") {
+    auto config = test_create_config(integration_fixture_path("test_insert_type_promotion/unsigned_next_to_signed"));
+    test_clear_directory(config);
+    config.log.level = log_t::level::off;
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    auto exec = [&](const std::string& sql) { return dispatcher->execute_sql(otterbrix::session_id_t(), sql); };
+    auto ok = [&](const std::string& sql) {
+        auto cursor = exec(sql);
+        INFO("statement: " << sql);
+        INFO("error: " << (cursor->is_error() ? cursor->get_error().what.c_str() : "none"));
+        REQUIRE(cursor->is_success());
+        return cursor;
+    };
+    auto rows_reading = [&](const std::string& table, const std::string& digits) {
+        return ok("SELECT v FROM " + table + " WHERE CAST(v AS VARCHAR) = '" + digits + "';")->size();
+    };
+    const std::string ubigint_max = "18446744073709551615";
+    const std::string uhugeint_max = "340282366920938463463374607431768211455";
+    ok("CREATE SCHEMA u;");
+
+    SECTION("literals") {
+        struct wide_t {
+            std::string declared;
+            std::string literal;
+            std::string digits;
+        };
+        const std::vector<wide_t> wides = {{"ubigint", ubigint_max + "::UBIGINT", ubigint_max},
+                                           {"uhugeint", uhugeint_max, uhugeint_max}};
+        for (const auto& wide : wides) {
+            const std::string table = "u." + wide.declared + "_t";
+            ok("CREATE TABLE " + table + " (v " + wide.declared + ");");
+            ok("INSERT INTO " + table + " VALUES (" + wide.literal + "), (4);");
+            ok("INSERT INTO " + table + " VALUES (4), (NULL), (" + wide.literal + ");");
+            CHECK(rows_reading(table, wide.digits) == 2);
+            CHECK(rows_reading(table, "4") == 2);
+
+            CHECK(exec("INSERT INTO " + table + " VALUES (" + wide.literal + "), (-1);")->is_error());
+            CHECK(ok("SELECT v FROM " + table + ";")->size() == 5);
+        }
+        ok("CREATE TABLE u.narrow (v hugeint);");
+        CHECK(exec("INSERT INTO u.narrow VALUES (4), (" + uhugeint_max + ");")->is_error());
+    }
+
+    SECTION("literals cast to uhugeint") {
+        ok("CREATE TABLE u.c (v uhugeint);");
+        ok("INSERT INTO u.c VALUES (CAST('5' AS uhugeint)), (5::uhugeint), (UHUGEINT '5');");
+        CHECK(rows_reading("u.c", "5") == 3);
+        ok("INSERT INTO u.c VALUES (CAST('" + uhugeint_max + "' AS uhugeint)), (" + uhugeint_max + "::uhugeint), (4);");
+        CHECK(rows_reading("u.c", uhugeint_max) == 2);
+        ok("INSERT INTO u.c VALUES (CAST(1.5 AS uhugeint));");
+        CHECK(rows_reading("u.c", "2") == 1);
+        for (const std::string refused : {"'-1'", "'x'", "'1.5'", "'340282366920938463463374607431768211456'"}) {
+            INFO("literal: " << refused);
+            CHECK(exec("SELECT CAST(" + refused + " AS uhugeint);")->is_error());
+        }
+    }
+
+    SECTION("a parameter") {
+        ok("CREATE TABLE u.p (v ubigint);");
+        std::vector<std::pair<size_t, components::vector::vector_t>> params;
+        params.emplace_back(
+            1,
+            components::vector::make_scalar(dispatcher->resource(), std::numeric_limits<uint64_t>::max()));
+        auto insert = dispatcher->execute_sql_with_params(otterbrix::session_id_t(),
+                                                          "INSERT INTO u.p (v) VALUES (4), ($1);",
+                                                          params);
+        INFO("error: " << (insert->is_error() ? insert->get_error().what.c_str() : "none"));
+        REQUIRE(insert->is_success());
+        CHECK(rows_reading("u.p", ubigint_max) == 1);
+        CHECK(rows_reading("u.p", "4") == 1);
+    }
+}
+
 // The binding's cast reads the type it was resolved from: a column of another type is refused before any row is
 // read, never reinterpreted. push() reaches no pipeline context for a local table, so none is given.
 TEST_CASE("integration::cpp::test_insert_type_promotion::insert_binding") {

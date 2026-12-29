@@ -100,8 +100,12 @@ namespace services::dispatcher::validation {
             if (!cast) {
                 return;
             }
-            slot = param_storage{
-                expression_ptr{make_cast_expression(resource, slot, target, cast, components::casts::cast_kind::cast)}};
+            slot = param_storage{expression_ptr{make_cast_expression(resource,
+                                                                     slot,
+                                                                     target,
+                                                                     cast,
+                                                                     components::casts::cast_kind::cast,
+                                                                     /*inserted=*/true)}};
         }
 
         class resolver_t {
@@ -801,29 +805,13 @@ namespace services::dispatcher::validation {
                                       inside_aggregate);
                     return;
                 }
-                if (complex_logical_type::contains(conversion->result_type(), [](const complex_logical_type& part) {
-                        return part.to_physical_type() == components::types::physical_type::INVALID;
-                    })) {
-                    fail(core::error_code_t::unimplemented_yet,
-                         message(context_.resource,
-                                 "type ",
-                                 components::catalog::describe_type(conversion->result_type()),
-                                 " is not supported"));
+                auto resolved =
+                    resolve_written_cast(context_.resource, context_.cast_registry, source, conversion->result_type());
+                if (resolved.has_error()) {
+                    error_ = resolved.error();
                     return;
                 }
-                auto resolved = context_.cast_registry.resolve(source,
-                                                               conversion->result_type(),
-                                                               components::casts::cast_type::explicit_only);
-                if (!resolved.has_value()) {
-                    fail(core::error_code_t::cannot_coerce,
-                         message(context_.resource,
-                                 "no cast from ",
-                                 components::catalog::describe_type(source),
-                                 " to ",
-                                 components::catalog::describe_type(conversion->result_type())));
-                    return;
-                }
-                conversion->set_cast(std::move(*resolved));
+                conversion->set_cast(std::move(resolved.value()));
                 // `$1::int` types $1 too; the NULL-cast resolved above serves whatever type the slot then holds.
                 if (const auto parameter = untyped_parameter(conversion->child()); parameter) {
                     if (auto refused = context_.parameter_types->give(*parameter, conversion->result_type());
@@ -1390,6 +1378,31 @@ namespace services::dispatcher::validation {
         }
         expression = components::expressions::as_expr(required);
         return core::error_t::no_error();
+    }
+
+    core::result_wrapper_t<components::casts::cast_t>
+    resolve_written_cast(std::pmr::memory_resource* resource,
+                         const components::casts::cast_registry_t& registry,
+                         const complex_logical_type& source,
+                         const complex_logical_type& target) {
+        if (complex_logical_type::contains(target, [](const complex_logical_type& part) {
+                return part.type() == logical_type::BLOB ||
+                       part.to_physical_type() == components::types::physical_type::INVALID;
+            })) {
+            return core::error_t(
+                core::error_code_t::unimplemented_yet,
+                message(resource, "type ", components::catalog::describe_type(target), " is not supported"));
+        }
+        auto resolved = registry.resolve(source, target, components::casts::cast_type::explicit_only);
+        if (!resolved.has_value()) {
+            return core::error_t(core::error_code_t::cannot_coerce,
+                                 message(resource,
+                                         "no cast from ",
+                                         components::catalog::describe_type(source),
+                                         " to ",
+                                         components::catalog::describe_type(target)));
+        }
+        return std::move(*resolved);
     }
 
     core::error_t reg_value_as_text(expression_ptr& expression, const expression_context_t& context) {

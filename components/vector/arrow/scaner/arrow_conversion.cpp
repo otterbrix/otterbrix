@@ -1,6 +1,7 @@
 #include "arrow_conversion.hpp"
 
 #include <components/vector/arrow/arrow_string_view.hpp>
+#include <components/vector/arrow/arrow_uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 #include <components/vector/vector_operations.hpp>
 #include <cstring>
@@ -819,6 +820,19 @@ namespace components::vector::arrow::scaner {
                 direct_conversion(vector, array, chunk_offset, nested_offset, parent_offset);
                 break;
             }
+            case types::logical_type::UUID: {
+                const auto offset =
+                    get_effective_offset(array, static_cast<int64_t>(parent_offset), chunk_offset, nested_offset);
+                // The buffer promises no 16-byte alignment.
+                const auto* source = arrow_buffer_data<std::byte>(array, 1) + offset * sizeof(types::uint128_t);
+                auto* target = vector.data<types::uint128_t>();
+                for (size_t row = 0; row < size; row++) {
+                    types::uint128_t value;
+                    std::memcpy(&value, source + row * sizeof(value), sizeof(value));
+                    target[row] = swap_uuid_bytes(value);
+                }
+                break;
+            }
             case types::logical_type::DATE: {
                 static constexpr int32_t EPOCH_DAYS = 10957;
                 auto& info = arrow_type.get_type_info<arrow_date_time_info>();
@@ -1077,7 +1091,8 @@ namespace components::vector::arrow::scaner {
                             }
                             auto auxiliary = static_cast<string_vector_buffer_t*>(vector.auxiliary().get());
                             result[row_idx] =
-                                std::string_view(static_cast<char*>(auxiliary->insert(cdata + offset, blob_len)));
+                                std::string_view(static_cast<char*>(auxiliary->insert(cdata + offset, blob_len)),
+                                                 blob_len);
                             offset += blob_len;
                         }
                     }

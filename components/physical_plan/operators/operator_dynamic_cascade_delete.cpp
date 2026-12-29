@@ -1,5 +1,7 @@
 #include "operator_dynamic_cascade_delete.hpp"
 
+#include "scan/guard_chunk.hpp"
+
 #include <components/catalog/cascade_planner.hpp>
 #include <components/catalog/catalog_codes.hpp>
 #include <components/catalog/catalog_oids.hpp>
@@ -776,13 +778,23 @@ namespace components::operators {
                 ctx->join_transaction(group.address, oid, true);
             }
             auto [_msd, msdf] =
-                actor_zeta::otterbrix::send<&services::disk::storage_contract::mark_storage_dropped_many>(group.address,
-                                                                                                          exec_ctx,
-                                                                                                          group.oids,
-                                                                                                          group.names);
+                actor_zeta::otterbrix::send<&services::disk::storage_contract::mark_storage_dropped_many>(
+                    group.address,
+                    make_execution_context(ctx->session, ctx->txn, ctx->execution_context),
+                    group.oids,
+                    group.names);
             auto marked = co_await std::move(msdf);
             if (marked.has_error()) {
+                // A backend whose tables are already gone has nothing to drop: only their catalog rows are left.
+                if (marked.error().type == core::error_code_t::table_not_exists &&
+                    !group.address.same_storage(ctx->disk_storage())) {
+                    continue;
+                }
                 co_return marked.error();
+            }
+            if (auto foreign = check_awaits_publish(resource, *ctx, group.address, marked.value().awaits_publish);
+                foreign.contains_error()) {
+                co_return foreign;
             }
             if (!marked.value().awaits_publish) {
                 if (!marked.value().rows.empty()) {
@@ -912,18 +924,19 @@ namespace components::operators {
         if (address.empty()) {
             co_return core::error_t::no_error();
         }
-        components::execution_context_t stamp_ctx{ctx->session,
-                                                  ctx->txn,
-                                                  ctx->execution_context.timezone_offset,
-                                                  table_oid};
         ctx->join_transaction(address, table_oid, true);
-        auto [_s, sf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::stamp_column_dropped>(address,
-                                                                                                             stamp_ctx,
-                                                                                                             table_oid,
-                                                                                                             attoid);
+        auto [_s, sf] = actor_zeta::otterbrix::send<&services::disk::storage_contract::stamp_column_dropped>(
+            address,
+            make_execution_context(ctx->session, ctx->txn, ctx->execution_context, table_oid),
+            table_oid,
+            attoid);
         auto stamped = co_await std::move(sf);
         if (stamped.has_error()) {
             co_return stamped.error();
+        }
+        if (auto foreign = check_awaits_publish(resource, *ctx, address, stamped.value().awaits_publish);
+            foreign.contains_error()) {
+            co_return foreign;
         }
         if (!stamped.value().awaits_publish) {
             if (!stamped.value().rows.empty()) {

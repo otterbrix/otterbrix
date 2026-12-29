@@ -41,11 +41,12 @@ namespace components::types {
             t[uint8_t(logical_type::UBIGINT)] = physical_type::UINT64;
             t[uint8_t(logical_type::UHUGEINT)] = physical_type::UINT128;
             t[uint8_t(logical_type::HUGEINT)] = physical_type::INT128;
-            t[uint8_t(logical_type::UUID)] = physical_type::INT128;
+            t[uint8_t(logical_type::UUID)] = physical_type::UINT128;
             t[uint8_t(logical_type::FLOAT)] = physical_type::FLOAT;
             t[uint8_t(logical_type::DOUBLE)] = physical_type::DOUBLE;
             t[uint8_t(logical_type::TEXT)] = physical_type::TEXT;
             t[uint8_t(logical_type::STRING_LITERAL)] = physical_type::TEXT;
+            t[uint8_t(logical_type::BLOB)] = physical_type::TEXT;
             t[uint8_t(logical_type::VALIDITY)] = physical_type::BIT;
             t[uint8_t(logical_type::ARRAY)] = physical_type::ARRAY;
             t[uint8_t(logical_type::STRUCT)] = physical_type::STRUCT;

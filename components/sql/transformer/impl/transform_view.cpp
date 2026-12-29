@@ -68,17 +68,14 @@ namespace components::sql::transform {
             return core::error_t(core::error_code_t::sql_parse_error,
                                  std::pmr::string{"CREATE VIEW requires a SELECT body", resource_});
         }
-        VALUE_OR_RETURN(auto v,
-                        create_view_node(pg_cast<SelectStmt>(*node.query),
-                                         node.query_location,
-                                         node.query_end_location,
-                                         node.view,
-                                         false,
-                                         node.replace,
-                                         plan,
-                                         std::move(column_names)));
-        register_types(cast_type_names_);
-        return v;
+        return create_view_node(pg_cast<SelectStmt>(*node.query),
+                                node.query_location,
+                                node.query_end_location,
+                                node.view,
+                                false,
+                                node.replace,
+                                plan,
+                                std::move(column_names));
     }
 
     core::result_wrapper_t<logical_plan::node_ptr>

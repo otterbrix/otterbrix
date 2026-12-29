@@ -6195,6 +6195,118 @@ TEST_CASE("integration::cpp::test_sql_features::interval_literal") {
     }
 }
 
+TEST_CASE("integration::cpp::test_sql_features::interval_signs_and_fractions") {
+    auto config =
+        test_helpers::make_test_config(integration_fixture_path("test_sql_features/interval_signs_and_fractions"));
+    test_spaces space(config);
+    auto* dispatcher = space.dispatcher();
+    using core::date::days;
+    using core::date::interval_t;
+    using core::date::months;
+    using std::chrono::microseconds;
+    constexpr int64_t hour = 3'600'000'000;
+
+    struct case_t {
+        std::string text;
+        interval_t expect;
+    };
+    const case_t cases[] = {
+        {"-1 hour", {microseconds{-hour}, days{0}, months{0}}},
+        {"+1 hour", {microseconds{hour}, days{0}, months{0}}},
+        {"- 3 months", {microseconds{0}, days{0}, months{-3}}},
+        {"-2 years 3 mons", {microseconds{0}, days{0}, months{-21}}},
+        {"-2 weeks", {microseconds{0}, days{-14}, months{0}}},
+        {"1 day -2 hours", {microseconds{-2 * hour}, days{1}, months{0}}},
+        {"-1 day 2 hours", {microseconds{2 * hour}, days{-1}, months{0}}},
+        {"1 mon-2 days", {microseconds{0}, days{-2}, months{1}}},
+        {"-01:30", {microseconds{-hour * 3 / 2}, days{0}, months{0}}},
+        {"-1 day -00:00:01.5", {microseconds{-1'500'000}, days{-1}, months{0}}},
+        {"1 day 02:00:00 -3 days", {microseconds{2 * hour}, days{-2}, months{0}}},
+        {"1 mon 2 days 03:00 ago", {microseconds{-3 * hour}, days{-2}, months{-1}}},
+        {"-1 day 2 hours ago ", {microseconds{-2 * hour}, days{1}, months{0}}},
+        {"-2147483647 days", {microseconds{0}, days{-2147483647}, months{0}}},
+        {"1.5 hours", {microseconds{hour * 3 / 2}, days{0}, months{0}}},
+        {"-1.5 hours", {microseconds{-hour * 3 / 2}, days{0}, months{0}}},
+        {"0.25 minutes", {microseconds{15'000'000}, days{0}, months{0}}},
+        {"1.000001 seconds", {microseconds{1'000'001}, days{0}, months{0}}},
+        {"0.0000016 seconds", {microseconds{2}, days{0}, months{0}}},
+        {"0.0000015 seconds", {microseconds{1}, days{0}, months{0}}},
+        {"0.99999999999999999999 seconds", {microseconds{1'000'000}, days{0}, months{0}}},
+        {"1.5 days", {microseconds{12 * hour}, days{1}, months{0}}},
+        {"1.5 weeks", {microseconds{12 * hour}, days{10}, months{0}}},
+        {"1.5 months", {microseconds{0}, days{15}, months{1}}},
+        {"-0.55 months", {microseconds{-12 * hour}, days{-16}, months{0}}},
+        {"1.5 years", {microseconds{0}, days{0}, months{18}}},
+        {"0.99 years", {microseconds{0}, days{0}, months{12}}},
+        {"0.375 years", {microseconds{0}, days{0}, months{4}}},
+        {"1.5 days -0.5 hours ago", {microseconds{-hour * 23 / 2}, days{-1}, months{0}}},
+    };
+    for (const auto& item : cases) {
+        for (const std::string& value :
+             {"INTERVAL '" + item.text + "'", "CAST(CAST('" + item.text + "' AS text) AS interval)"}) {
+            INFO(value);
+            // The second column reads back what the engine writes for the value.
+            auto cur =
+                test_helpers::exec(dispatcher, "SELECT " + value + ", CAST(CAST(" + value + " AS text) AS interval);");
+            REQUIRE(cur->is_success());
+            for (uint64_t column = 0; column < 2; column++) {
+                auto cell = cur->get<interval_t>(column, 0);
+                REQUIRE_FALSE(cell.has_error());
+                // operator== equates 1 month with 30 days.
+                CHECK(cell.value().time.count() == item.expect.time.count());
+                CHECK(cell.value().day.count() == item.expect.day.count());
+                CHECK(cell.value().month.count() == item.expect.month.count());
+            }
+        }
+    }
+
+    for (const std::string text : {"-",
+                                   "1 day -",
+                                   "1 day garbage",
+                                   "1 day 2",
+                                   "ago",
+                                   "1 day ago 2 days",
+                                   "1 day agog",
+                                   "-+1 day",
+                                   "-2147483647 days -1 day",
+                                   "-178956971 years",
+                                   "1 day 2147483648 hours",
+                                   "1.5",
+                                   "1.5.5 hours",
+                                   "1.5:30",
+                                   "1 second.5",
+                                   "178956970.99 years"}) {
+        INFO(text);
+        CHECK(test_helpers::exec(dispatcher, "SELECT INTERVAL '" + text + "';")->is_error());
+        CHECK(test_helpers::exec(dispatcher, "SELECT CAST(CAST('" + text + "' AS text) AS interval);")->is_error());
+    }
+
+    // A bare number takes the unit after the literal, then loses what is finer than the unit.
+    const case_t with_unit[] = {
+        {"'1.5' second", {microseconds{1'500'000}, days{0}, months{0}}},
+        {"'-1.5' second", {microseconds{-1'500'000}, days{0}, months{0}}},
+        {"'90.5' minute", {microseconds{hour * 3 / 2}, days{0}, months{0}}},
+        {"'1.5' hour", {microseconds{hour}, days{0}, months{0}}},
+        {"'1.5' day", {microseconds{0}, days{1}, months{0}}},
+        {"'1.5' month", {microseconds{0}, days{0}, months{1}}},
+        {"'2.5' year", {microseconds{0}, days{0}, months{24}}},
+    };
+    for (const auto& item : with_unit) {
+        INFO(item.text);
+        auto cur = test_helpers::exec(dispatcher, "SELECT INTERVAL " + item.text + ";");
+        REQUIRE(cur->is_success());
+        auto cell = cur->get<interval_t>(0, 0);
+        REQUIRE_FALSE(cell.has_error());
+        CHECK(cell.value().time.count() == item.expect.time.count());
+        CHECK(cell.value().day.count() == item.expect.day.count());
+        CHECK(cell.value().month.count() == item.expect.month.count());
+    }
+    for (const std::string text : {"'1.5.5' hour", "'+-1.5' hour", "'.' hour"}) {
+        INFO(text);
+        CHECK(test_helpers::exec(dispatcher, "SELECT INTERVAL " + text + ";")->is_error());
+    }
+}
+
 // Field bounds of standard INTERVAL literals: exact value or numeric_value_out_of_range.
 TEST_CASE("integration::cpp::test_sql_features::interval_literal_bounds") {
     auto config = test_helpers::make_test_config(integration_fixture_path("test_sql_features/interval_literal_bounds"));

@@ -1,6 +1,7 @@
 #include "wrapper_cursor.hpp"
 #include "wrapper_client.hpp"
 #include <components/vector/vector.hpp>
+#include <util/convert_value.hpp>
 #include <util/util.hpp>
 
 // The bug related to the use of RTTI by the pybind11 library has been fixed: a
@@ -22,7 +23,11 @@ namespace {
 
         switch (leaf.type().type()) {
             case logical_type::UUID:
-            case logical_type::BLOB:
+                return otterbrix::util::uuid_to_python(leaf.data<uint128_t>()[index]);
+            case logical_type::BLOB: {
+                const auto blob = leaf.data<std::string_view>()[index];
+                return py::object(py::bytes(blob.data(), blob.size()));
+            }
             case logical_type::BIT:
                 return core::error_t{core::error_code_t::unimplemented_yet,
                                      std::pmr::string{"Unimplemented type for value access", leaf.resource()}};
@@ -61,6 +66,15 @@ namespace {
                 for (uint64_t i = entry.offset; i < entry.offset + entry.length; ++i) {
                     VALUE_OR_RETURN(auto child, from_value(leaf.entry(), i));
                     result.append(child);
+                }
+                return py::object(std::move(result));
+            }
+            case physical_type::ARRAY: {
+                const auto size = leaf.type().extension_as<array_logical_type_extension>()->size();
+                py::tuple result(static_cast<py::ssize_t>(size));
+                for (uint64_t i = 0; i < size; ++i) {
+                    VALUE_OR_RETURN(auto child, from_value(leaf.entry(), index * size + i));
+                    result[i] = child;
                 }
                 return py::object(std::move(result));
             }

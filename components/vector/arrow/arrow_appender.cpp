@@ -9,6 +9,8 @@
 #include "appender/map_data.hpp"
 #include "appender/string_data.hpp"
 #include "appender/struct_data.hpp"
+#include "arrow_int128.hpp"
+#include "arrow_uuid.hpp"
 
 #include <absl/numeric/int128.h>
 
@@ -21,6 +23,36 @@ namespace components::vector::arrow {
     using types::complex_logical_type;
     using types::logical_type;
     using types::physical_type;
+
+    namespace {
+        struct uuid_converter_t : appender::arrow_scalar_converter_t {
+            template<class TGT, class SRC>
+            static TGT operation(SRC input) {
+                return swap_uuid_bytes(input);
+            }
+        };
+
+        template<class T>
+        struct arrow_int128_data_t : appender::arrow_scala_data<T> {
+            static core::error_t
+            append(arrow_append_data_t& append_data, vector_t& input, uint64_t from, uint64_t to, uint64_t input_size) {
+                unified_vector_format format(input.resource(), input_size);
+                input.to_unified_format(input_size, format);
+                const auto* data = format.get_data<T>();
+                for (uint64_t row = from; row < to; row++) {
+                    const auto source_index = format.referenced_indexing->get_index(row);
+                    if (format.validity.row_is_valid(source_index) && !fits_arrow_decimal(data[source_index])) {
+                        return core::error_t(
+                            core::error_code_t::program_limit_exceeded,
+                            std::pmr::string("Arrow Appender: a 128-bit integer has more than the 38 digits of an "
+                                             "Arrow decimal",
+                                             append_data.resource));
+                    }
+                }
+                return appender::arrow_scala_data<T>::append(append_data, input, from, to, input_size);
+            }
+        };
+    } // namespace
 
     arrow_appender_t::arrow_appender_t(std::pmr::memory_resource* resource,
                                        const std::pmr::vector<complex_logical_type>& types)
@@ -162,10 +194,14 @@ namespace components::vector::arrow {
                 initialize_appender_templated<appender::arrow_scala_data<int64_t>>(append_data);
                 return core::error_t::no_error();
             case logical_type::HUGEINT:
-                initialize_appender_templated<appender::arrow_scala_data<absl::int128>>(append_data);
+                initialize_appender_templated<arrow_int128_data_t<types::int128_t>>(append_data);
                 return core::error_t::no_error();
             case logical_type::UHUGEINT:
-                initialize_appender_templated<appender::arrow_scala_data<absl::uint128>>(append_data);
+                initialize_appender_templated<arrow_int128_data_t<types::uint128_t>>(append_data);
+                return core::error_t::no_error();
+            case logical_type::UUID:
+                initialize_appender_templated<
+                    appender::arrow_scala_data<absl::uint128, absl::uint128, uuid_converter_t>>(append_data);
                 return core::error_t::no_error();
             case logical_type::UTINYINT:
                 initialize_appender_templated<appender::arrow_scala_data<uint8_t>>(append_data);
@@ -281,7 +317,6 @@ namespace components::vector::arrow {
             case logical_type::INTEGER_LITERAL:
             case logical_type::POINTER:
             case logical_type::VALIDITY:
-            case logical_type::UUID:
             case logical_type::TABLE:
             case logical_type::ENUM:
             case logical_type::FUNCTION:

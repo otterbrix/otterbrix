@@ -33,6 +33,7 @@ namespace components::index::codec {
             case logical_type_t::TIME:
             case logical_type_t::TIMESTAMP:
             case logical_type_t::TIMESTAMP_TZ:
+            case logical_type_t::UUID:
                 return true;
             case logical_type_t::DECIMAL:
                 return !ordered;
@@ -143,6 +144,9 @@ namespace components::index::codec {
                 return scalar.template operator()<int64_t>();
             case physical_type_t::UINT64:
                 return scalar.template operator()<uint64_t>();
+            case physical_type_t::UINT128:
+                return logical == logical_type_t::UUID ? scalar.template operator()<components::types::uint128_t>()
+                                                       : refuse();
             case physical_type_t::FLOAT:
                 return scalar.template operator()<float>();
             case physical_type_t::DOUBLE:
@@ -230,6 +234,9 @@ namespace components::index::codec {
             case physical_type_t::INT64:
             case physical_type_t::UINT64:
                 advance(sizeof(uint64_t));
+                return;
+            case physical_type_t::UINT128:
+                advance(sizeof(components::types::uint128_t));
                 return;
             case physical_type_t::FLOAT:
                 advance(sizeof(float));

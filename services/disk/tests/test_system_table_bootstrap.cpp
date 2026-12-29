@@ -384,7 +384,7 @@ TEST_CASE("services::disk::sysboot::unopenable_system_table_refuses_the_start") 
         auto ns = test_probe::probe_namespace(fd3, fd3.ctx(), std::string("ns_one"));
         CHECK(ns.found);
         auto rows = disk_test_helpers::read_ok(
-            fd3.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, user_table));
+            fd3.invoke(&manager_disk_t::storage_total_rows, disk_test_helpers::auto_ctx(), user_table));
         CHECK(rows == kRows);
     }
 
@@ -615,9 +615,9 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
         CHECK(self.columns.size() == cls_def->columns.size());
 
         caught_up_cls_rows = disk_test_helpers::read_ok(
-            fd2.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, pg_class));
+            fd2.invoke(&manager_disk_t::storage_total_rows, disk_test_helpers::auto_ctx(), pg_class));
         caught_up_att_rows = disk_test_helpers::read_ok(
-            fd2.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, pg_attribute));
+            fd2.invoke(&manager_disk_t::storage_total_rows, disk_test_helpers::auto_ctx(), pg_attribute));
         CHECK(caught_up_cls_rows == 1 + n_sys_tables);
         CHECK(caught_up_att_rows == 1 + n_sys_columns);
     }
@@ -631,9 +631,9 @@ TEST_CASE("services::disk::sysboot::an_old_database_without_self_rows_is_caught_
                           .contains_error());
 
         auto cls_rows = disk_test_helpers::read_ok(
-            fd3.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, pg_class));
+            fd3.invoke(&manager_disk_t::storage_total_rows, disk_test_helpers::auto_ctx(), pg_class));
         auto att_rows = disk_test_helpers::read_ok(
-            fd3.invoke(&manager_disk_t::storage_total_rows, components::session::session_id_t{}, pg_attribute));
+            fd3.invoke(&manager_disk_t::storage_total_rows, disk_test_helpers::auto_ctx(), pg_attribute));
         INFO("a second open of a caught-up database must not seed the self-rows again");
         CHECK(cls_rows == caught_up_cls_rows);
         CHECK(att_rows == caught_up_att_rows);
@@ -764,7 +764,7 @@ TEST_CASE("services::disk::sysboot::an older catalog gets the pg_catalog views i
         }
         fd.checkpoint(services::wal::id_t{1});
         pg_class_before = disk_test_helpers::read_ok(fd.invoke(&manager_disk_t::storage_total_rows,
-                                                               components::session::session_id_t{},
+                                                               disk_test_helpers::auto_ctx(),
                                                                well_known_oid::pg_class_table));
     }
 
@@ -783,7 +783,7 @@ TEST_CASE("services::disk::sysboot::an older catalog gets the pg_catalog views i
             CHECK_FALSE(probed.columns.empty());
         }
         pg_class_caught_up = disk_test_helpers::read_ok(fd2.invoke(&manager_disk_t::storage_total_rows,
-                                                                   components::session::session_id_t{},
+                                                                   disk_test_helpers::auto_ctx(),
                                                                    well_known_oid::pg_class_table));
         CHECK(pg_class_caught_up > pg_class_before);
     }
@@ -792,7 +792,7 @@ TEST_CASE("services::disk::sysboot::an older catalog gets the pg_catalog views i
         disk_only_fixture fd3(base);
         REQUIRE_FALSE(fd3.boot.bootstrap_system_tables_sync().contains_error());
         CHECK(disk_test_helpers::read_ok(fd3.invoke(&manager_disk_t::storage_total_rows,
-                                                    components::session::session_id_t{},
+                                                    disk_test_helpers::auto_ctx(),
                                                     well_known_oid::pg_class_table)) == pg_class_caught_up);
     }
     cleanup_boot_dir();

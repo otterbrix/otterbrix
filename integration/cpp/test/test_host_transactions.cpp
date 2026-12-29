@@ -5,8 +5,11 @@
 #include "host_fixture.hpp"
 
 #include <components/table/test/fault_injection_file.hpp>
+#include <core/tests/wait_ready.hpp>
 #include <services/wal/wal_page.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <memory>
 
 #include <string>
@@ -291,6 +294,78 @@ TEST_CASE("integration::cpp::host_transactions::a_refused_first_write_still_ends
     CHECK(host.backend().open_transactions() == 0);
 }
 
+// Every message of the contract carries the statement's session, transaction, time zone and times.
+TEST_CASE("integration::cpp::host_transactions::every_message_carries_the_whole_context") {
+    host_t host("test_host_transactions/message_context");
+    shop(host);
+    // `statements` are one transaction.
+    const auto run = [&host](const strings& statements, const strings& messages) {
+        const auto session = otterbrix::session_id_t();
+        host.db.ok(session, "SET TIME ZONE '+03:00';");
+        host.backend().clear_journal();
+        for (const auto& sql : statements) {
+            host.db.ok(session, sql);
+        }
+        INFO(statements.back());
+        const auto has = [&host](const std::string& name) {
+            const auto received = host.backend().received();
+            return std::any_of(received.begin(), received.end(), [&name](const host_actor::message_t& message) {
+                return message.name == name;
+            });
+        };
+        for (const auto& name : messages) {
+            INFO(name);
+            CHECK(test_helpers::wait_until([&] { return has(name); }));
+        }
+        const auto received = host.backend().received();
+        REQUIRE_FALSE(received.empty());
+        const auto& first = received.front().ctx;
+        CHECK(first.txn.transaction_id != 0);
+        CHECK(first.transaction_time.value.count() != 0);
+        for (const auto& message : received) {
+            INFO(message.name);
+            CHECK(message.ctx.session == session);
+            CHECK(message.ctx.txn.transaction_id == first.txn.transaction_id);
+            CHECK(message.ctx.session_tz.offset_at({}) == std::chrono::hours{3});
+            CHECK(message.ctx.transaction_time.value == first.transaction_time.value);
+            CHECK(message.ctx.statement_time.value >= first.transaction_time.value);
+        }
+    };
+
+    run({"CREATE TABLE m2.shop.public.items (id BIGINT, qty BIGINT);"}, {"create_storage_disk"});
+    run({"ALTER TABLE m2.shop.public.items ADD COLUMN note BIGINT;"}, {"add_storage_column"});
+    run({"ALTER TABLE m2.shop.public.items DROP COLUMN note;"}, {"stamp_column_dropped"});
+
+    run({"BEGIN;",
+         "INSERT INTO m2.shop.public.items (id, qty) VALUES (1, 5), (2, 6), (3, 7);",
+         "UPDATE m2.shop.public.items SET qty = qty + 1 WHERE id = 1;",
+         "DELETE FROM m2.shop.public.items WHERE id = 2;",
+         "SELECT o.amount, i.qty FROM m2.shop.public.orders AS o JOIN m2.shop.public.items AS i ON o.id = i.id;",
+         "DECLARE c CURSOR FOR SELECT id FROM m2.shop.public.orders;",
+         "FETCH 1 FROM c;",
+         "CLOSE c;",
+         "COMMIT;"},
+        {"append",
+         "update",
+         "delete_rows",
+         "offer",
+         "total_rows",
+         "fetch_next_batch",
+         "close_cursor",
+         "prepare",
+         "release_prepared"});
+    run({"DROP TABLE m2.shop.public.items;"}, {"mark_storage_dropped_many"});
+
+    host.backend().set_take_policy({.simple_modify = true, .whole_select = true});
+    run({"BEGIN;",
+         "UPDATE m2.shop.public.orders SET amount = 101 WHERE id = 1;",
+         "DECLARE c CURSOR FOR SELECT * FROM m2.shop.public.orders;",
+         "FETCH 1 FROM c;",
+         "CLOSE c;",
+         "ROLLBACK;"},
+        {"offer", "run_write", "run_block", "close_block", "release_block", "abort_transaction"});
+}
+
 namespace {
 
     // The WAL's segment files fail their writes once armed: the COMMIT's marker is refused.
@@ -314,8 +389,45 @@ namespace {
 
 } // namespace
 
-// The WAL refuses the COMMIT's marker after the writing connection prepared: that connection only gets its release,
-// and a connection of the same actor that only read rolls back.
+// The WAL refuses the marker of a DDL the backend already prepared: the backend and the catalog keep what they had,
+// and the same DDL runs afterwards.
+TEST_CASE("integration::cpp::host_transactions::a_refused_marker_undoes_the_backends_ddl") {
+    wal_fault_scope_t fault;
+    host_t host("test_host_transactions/refused_marker_ddl");
+    shop(host);
+    const auto relations = [&host](const std::string& name) {
+        return host.db.ints(any(), "SELECT count(*) FROM pg_catalog.pg_class WHERE relname = '" + name + "';").front();
+    };
+    const auto run_refused = [&](const std::string& sql) {
+        host.backend().clear_journal();
+        fault.plan.fail_writes_from = fault.plan.writes_seen + 1;
+        auto refused = host.db.dispatcher()->execute_sql(any(), sql);
+        fault.plan.fail_writes_from = 0;
+        INFO(sql);
+        REQUIRE(refused->is_error());
+        CHECK(host.backend().journal("prepare") == strings{"prepare 1"});
+        CHECK(host.backend().journal("abort") == strings{"abort 0"});
+        CHECK(host.backend().journal("release").empty());
+        CHECK(host.backend().open_transactions() == 0);
+    };
+
+    run_refused("DROP TABLE m2.shop.public.orders;");
+    CHECK(relations("orders") == 1);
+    CHECK(host.db.ints(any(), "SELECT id FROM m2.shop.public.orders ORDER BY id;") ==
+          std::vector<std::int64_t>{1, 2, 3});
+    host.db.ok(any(), "DROP TABLE m2.shop.public.orders;");
+    CHECK(relations("orders") == 0);
+
+    run_refused("CREATE TABLE m2.shop.public.items (id BIGINT);");
+    CHECK(relations("items") == 0);
+    CHECK_FALSE(host.backend().has_table("m2.shop.public.items"));
+    host.db.ok(any(), "CREATE TABLE m2.shop.public.items (id BIGINT);");
+    CHECK(relations("items") == 1);
+    CHECK(host.backend().has_table("m2.shop.public.items"));
+}
+
+// The WAL refuses the COMMIT's marker after the writing connection prepared: that connection rolls back what it
+// prepared, and so does a connection of the same actor that only read.
 TEST_CASE("integration::cpp::host_transactions::a_refused_marker_rolls_back_a_reader_of_the_writers_actor") {
     wal_fault_scope_t fault;
     host_t host("test_host_transactions/refused_marker", nullptr, {"pg", "pg2=pg"});
@@ -333,6 +445,8 @@ TEST_CASE("integration::cpp::host_transactions::a_refused_marker_rolls_back_a_re
     fault.plan.fail_writes_from = 0;
     REQUIRE(refused->is_error());
     CHECK(host.backend("pg").journal("prepare") == strings{"prepare 1"});
-    CHECK(host.backend("pg").journal("release") == strings{"release"});
-    CHECK(host.backend("pg").journal("abort") == strings{"abort 0"});
+    CHECK(host.backend("pg").journal("release").empty());
+    CHECK(host.backend("pg").journal("abort") == strings{"abort 0", "abort 0"});
+    CHECK(host.backend("pg").rows("pg.db.public.t").empty());
+    CHECK(local_rows(host) == 0);
 }

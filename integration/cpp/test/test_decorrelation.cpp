@@ -270,6 +270,55 @@ TEST_CASE("integration::cpp::decorrelation::a_sub_query_of_an_unknown_function_k
           rows_t{{"1"}, {"2"}, {"3"}, {"null"}});
 }
 
+// The outer column qualified by its table's schema and database, whether FROM spells them or leaves them out.
+TEST_CASE("integration::cpp::decorrelation::outer_column_qualified_by_more_than_its_table") {
+    session_sql::fixture_t db("test_decorrelation/qualified_outer_column");
+    staff(db);
+    db.ok(any(), "CREATE SCHEMA s;");
+    db.ok(any(), "CREATE TABLE s.d (id BIGINT, name TEXT);");
+    db.ok(any(), "INSERT INTO s.d (id, name) VALUES (2, 'b'), (7, 'q');");
+
+    for (const std::string from : {"d", "public.d", "main.public.d"}) {
+        for (const std::string outer : {"public.d.id", "main.public.d.id"}) {
+            INFO(from << " / " << outer);
+            const std::string exists =
+                "SELECT d.id FROM " + from + " WHERE EXISTS (SELECT 1 FROM e WHERE e.dept = " + outer + ");";
+            CHECK(rows_of(db, exists) == rows_t{{"1"}, {"2"}});
+            CHECK(has_line(plan_of(db, exists), "Hash Semi Join"));
+            CHECK(rows_of(db,
+                          "SELECT d.id, (SELECT max(e.sal) FROM e WHERE e.dept = " + outer + ") FROM " + from + ";") ==
+                  rows_t{{"1", "20"}, {"2", "30"}, {"3", "null"}, {"null", "null"}});
+            // Read per outer row, and joined by its keys.
+            CHECK(rows_of(db,
+                          "SELECT d.id, l.n FROM " + from + ", LATERAL (SELECT count(*) AS n FROM e WHERE e.dept = " +
+                              outer + ") l WHERE d.id = 1;") == rows_t{{"1", "2"}});
+            CHECK(rows_of(db,
+                          "SELECT d.id, l.m FROM " + from + ", LATERAL (SELECT max(e.sal) AS m FROM e WHERE e.dept = " +
+                              outer + ") l WHERE d.id = 1;") == rows_t{{"1", "20"}});
+        }
+    }
+
+    // The inner table has the outer one's name, in another schema.
+    CHECK(rows_of(db, "SELECT id FROM d WHERE EXISTS (SELECT 1 FROM s.d WHERE s.d.id = public.d.id);") ==
+          rows_t{{"2"}});
+    CHECK(rows_of(db,
+                  "SELECT public.d.id, l.n FROM d, LATERAL (SELECT s.d.name AS n FROM s.d WHERE s.d.id = "
+                  "public.d.id) l;") == rows_t{{"2", "b"}});
+    // The inner scope wins a name both have.
+    CHECK(rows_of(db, "SELECT id FROM d WHERE NOT EXISTS (SELECT 1 FROM d WHERE public.d.id = 1);").empty());
+
+    for (const std::string sql : {
+             "SELECT d.id FROM d WHERE EXISTS (SELECT 1 FROM e WHERE e.dept = s.d.id);",
+             "SELECT d.id FROM d, LATERAL (SELECT e.id FROM e WHERE e.dept = s.d.id) l;",
+             "WITH w AS (SELECT id FROM d) SELECT w.id FROM w "
+             "WHERE EXISTS (SELECT 1 FROM e WHERE e.dept = public.w.id);",
+             "SELECT x.id FROM d x WHERE EXISTS (SELECT 1 FROM e WHERE e.dept = public.x.id);",
+         }) {
+        INFO(sql);
+        CHECK(db.refused(any(), sql).type == code::table_not_exists);
+    }
+}
+
 TEST_CASE("integration::cpp::decorrelation::bare_outer_column_in_exists_and_scalar") {
     session_sql::fixture_t db("test_decorrelation/bare_outer_column");
     db.ok(any(), "CREATE TABLE orders (o_orderkey BIGINT, o_priority TEXT);");

@@ -422,6 +422,10 @@ namespace components::table {
                                                       std::pmr::memory_resource* resource) {
         // Checked before any node exists (a constructor can't refuse); STRUCT must be named, UNION is exempt
         // because create_union deliberately leaves the alias empty.
+        if (type.type() == types::logical_type::BLOB) {
+            return core::error_t(core::error_code_t::unimplemented_yet,
+                                 std::pmr::string("a table column cannot store binary data yet", resource));
+        }
         const auto physical = type.to_physical_type();
         switch (physical) {
             case types::physical_type::NA:

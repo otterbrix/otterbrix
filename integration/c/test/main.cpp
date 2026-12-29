@@ -864,17 +864,22 @@ TEST_CASE("c-api: value kinds of every scalar column type", "[c-api][value]") {
     });
 }
 
-TEST_CASE("c-api: a 128-bit and a NULL UUID cell", "[c-api][value]") {
+TEST_CASE("c-api: 128-bit cells", "[c-api][value]") {
     test_db_t t("value_wide");
     REQUIRE(t.ptr != nullptr);
 
     run_ok(t.ptr, "CREATE SCHEMA db;");
-    run_ok(t.ptr, "CREATE TABLE db.t (h hugeint, u uuid);");
-    run_ok(t.ptr, "INSERT INTO db.t (h, u) VALUES (5, NULL);");
+    run_ok(t.ptr, "CREATE TABLE db.t (h hugeint, u uuid, n uuid, w uhugeint);");
+    run_ok(t.ptr, "INSERT INTO db.t (h, u, n, w) VALUES (5, 'F0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', NULL, 6);");
 
-    // No SQL reaches a non-NULL UUID, so the C API has no way to read one.
-    with_value(t.ptr, "SELECT h, u FROM db.t;", 0, [](value_ptr v) { CHECK(no_kind(v)); });
-    with_value(t.ptr, "SELECT h, u FROM db.t;", 1, [](value_ptr v) { CHECK(value_is_null(v)); });
+    const std::string q = "SELECT h, u, n, w FROM db.t;";
+    with_value(t.ptr, q, 0, [](value_ptr v) { CHECK(no_kind(v)); });
+    with_value(t.ptr, q, 1, [](value_ptr v) {
+        REQUIRE(value_is_string(v));
+        CHECK(std::string(value_get_string(v)) == "f0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
+    });
+    with_value(t.ptr, q, 2, [](value_ptr v) { CHECK(value_is_null(v)); });
+    with_value(t.ptr, q, 3, [](value_ptr v) { CHECK(no_kind(v)); });
 }
 
 TEST_CASE("c-api: SELECT NULL answers a null value", "[c-api][value]") {

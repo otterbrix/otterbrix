@@ -183,11 +183,13 @@ To use another preset, replace `release` in all three places; the build goes to 
 | `debug` | Debug, with tests |
 | `release` | Release, with tests |
 | `asan` | AddressSanitizer, with tests |
-| `tsan` | ThreadSanitizer, with tests. Linux only: `profiles/tsan` builds actor-zeta with gcc-12, so run the second command as `CC=gcc-12 CXX=g++-12 cmake --workflow --preset tsan` |
+| `tsan` | ThreadSanitizer, with tests. Linux only: `profiles/tsan` builds actor-zeta with gcc-13, so run the second command as `CC=gcc-13 CXX=g++-13 cmake --workflow --preset tsan` |
 | `ubsan` | UndefinedBehaviorSanitizer, with tests |
 | `bench` | RelWithDebInfo with the benchmarks, no tests |
 
 To build the Python module, add `-o build_python=True` to `conan install`.
+
+To build the Conan package with a sanitizer, pass `-o sanitizer=address` or `-o sanitizer=thread` (default `none`) to `conan create`; a project that requires otterbrix sets `-o "otterbrix/*:sanitizer=..."` and gets the matching compile and link flags. For `thread`, also use `-pr:h profiles/tsan`: it builds actor-zeta instrumented, without which ThreadSanitizer reports false races.
 
 To profile with [Tracy](https://github.com/wolfpld/tracy), add `-o with_tracy=True` to `conan install` (use a separate `-of`, e.g. `build/tracy`; plain CMake users pass `-DENABLE_TRACY=ON`). Zones then cover the SQL pipeline, the dispatcher/executor/disk/WAL/index actors, the physical operators and table storage, and are compiled out entirely otherwise. How to instrument code, capture a trace and read it: [docs/tracy.md](docs/tracy.md).
 

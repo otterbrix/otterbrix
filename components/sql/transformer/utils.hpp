@@ -194,6 +194,8 @@ namespace components::sql::transform {
         expressions::source_element_id_t source_element = expressions::NO_SOURCE_ELEMENT;
 
         const std::string& visible_name() const noexcept { return transform::visible_name(name, alias); }
+        // Whether `table`, the qualification of a column, can name this element.
+        bool may_be(const qualified_name_t& table) const;
     };
 
     struct column_ref_t;
@@ -216,12 +218,20 @@ namespace components::sql::transform {
         };
         std::vector<using_column_t> using_columns;
         const using_column_t* using_column(std::string_view name) const;
+        // The CTEs among the elements: they are in no schema.
+        std::vector<std::string> cte_names;
 
         bool is_left_table(const std::string& name) const;
         bool is_right_table(const std::string& name) const;
+        // Whether `table`, the qualification of a column, can name one of the elements.
+        bool may_hold(const qualified_name_t& table) const;
 
-        core::result_wrapper_t<expressions::source_element_id_t> resolve(std::pmr::memory_resource* resource,
-                                                                         const column_ref_t& ref) const;
+        // The element `ref` names. One written with fewer parts than `ref` may be it: that is left to `resolves`, to be
+        // confirmed once the table is found.
+        core::result_wrapper_t<expressions::source_element_id_t>
+        resolve(std::pmr::memory_resource* resource,
+                const column_ref_t& ref,
+                logical_plan::catalog_resolves_t* resolves) const;
         // The id of the FROM element visible as `name`; NO_SOURCE_ELEMENT when none is.
         expressions::source_element_id_t element_named(const std::string& name) const;
 
@@ -241,13 +251,20 @@ namespace components::sql::transform {
         bool is_qualified() const noexcept { return !table.collection.t.empty(); }
     };
 
-    core::result_wrapper_t<column_ref_t>
-    columnref_to_field(std::pmr::memory_resource* resource, ColumnRef* ref, const name_collection_t& names);
+    // The relation a column is qualified with, as written; empty for a bare column or one of too many parts.
+    qualified_name_t qualification_of(const ColumnRef* ref);
+    core::result_wrapper_t<column_ref_t> columnref_to_field(std::pmr::memory_resource* resource,
+                                                            ColumnRef* ref,
+                                                            const name_collection_t& names,
+                                                            logical_plan::catalog_resolves_t* resolves);
     core::result_wrapper_t<column_ref_t> indirection_to_field(std::pmr::memory_resource* resource,
                                                               A_Indirection* indirection,
-                                                              const name_collection_t& names);
-    core::result_wrapper_t<column_ref_t>
-    node_to_field(std::pmr::memory_resource* resource, Node* node, const name_collection_t& names);
+                                                              const name_collection_t& names,
+                                                              logical_plan::catalog_resolves_t* resolves);
+    core::result_wrapper_t<column_ref_t> node_to_field(std::pmr::memory_resource* resource,
+                                                       Node* node,
+                                                       const name_collection_t& names,
+                                                       logical_plan::catalog_resolves_t* resolves);
 
     inline logical_plan::join_type jointype_to_ql(JoinExpr* join) {
         switch (join->jointype) {
@@ -455,7 +472,8 @@ namespace components::sql::transform {
     // The digits of a fractional numeric literal; a DECIMAL-typed caller re-reads them with parse_exact_decimal.
     std::string_view fractional_literal_text(Node* node);
 
-    // A one-row CONSTANT vector.
+    // A one-row CONSTANT vector. A cast that needs the catalog or the session's zone leaves its literal as written, of
+    // another type than the cast names; a TRY_CAST that fails gives a NULL of its type.
     core::result_wrapper_t<vector::vector_t> get_value(std::pmr::memory_resource* resource, Node* node);
     core::result_wrapper_t<vector::vector_t> get_array(std::pmr::memory_resource* resource, PGList* list);
 

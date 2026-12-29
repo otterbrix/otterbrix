@@ -5,6 +5,7 @@ set(SOURCE_${PROJECT_NAME}
         type_spec_codec.cpp
         physical_value.cpp
         operations_helper.cpp
+        uuid.cpp
 )
 
 add_library(otterbrix_${PROJECT_NAME}

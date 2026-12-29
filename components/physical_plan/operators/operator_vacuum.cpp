@@ -75,17 +75,17 @@ namespace components::operators {
         // abandoned one would wedge the very table VACUUM is here to reclaim — hence the explicit release below.
         std::pmr::vector<components::vector::data_chunk_t> pg_class_batches(resource_);
         {
+            const auto scan_ctx = make_execution_context(ctx->session, ctx->txn, ctx->execution_context, kPgClass);
             uint64_t cursor_id = 0; // 0 == OPEN on the first fetch
             bool scan_failed = false;
             while (true) {
                 auto [_sc, scf] = actor_zeta::otterbrix::send(ctx->disk_address,
                                                               &services::disk::manager_disk_t::storage_fetch_next_batch,
-                                                              ctx->session,
+                                                              scan_ctx,
                                                               kPgClass,
                                                               cursor_id,
                                                               /*limit=*/int64_t{-1},
-                                                              std::vector<size_t>{},
-                                                              ctx->txn);
+                                                              std::vector<size_t>{});
                 auto scan_r = co_await std::move(scf);
                 if (scan_r.has_error()) {
                     set_error(scan_r.error());
@@ -103,7 +103,7 @@ namespace components::operators {
                 if (cursor_id != 0) {
                     auto [_cc, ccf] = actor_zeta::otterbrix::send(ctx->disk_address,
                                                                   &services::disk::manager_disk_t::storage_close_cursor,
-                                                                  ctx->session,
+                                                                  scan_ctx,
                                                                   kPgClass,
                                                                   cursor_id);
                     co_await std::move(ccf);

@@ -547,6 +547,12 @@ namespace services::dispatcher {
     manager_dispatcher_t::unique_future<components::cursor::cursor_t_ptr>
     manager_dispatcher_t::execute_plan(components::session::session_id_t session,
                                        components::logical_plan::execution_plan_t plan) {
+        // A query of no statement succeeds with no result and leaves the transaction, a failed one too, as it is.
+        if (plan.sub_queries.empty()) {
+            co_return is_closed_(session)
+                ? refuse_closed_(session)
+                : stamp_transaction_status_(session, components::cursor::make_cursor(resource()));
+        }
         if (log_.should_log(log_t::level::trace)) {
             trace(log_,
                   "manager_dispatcher_t::execute_plan session: {}, {}",
@@ -1188,7 +1194,7 @@ namespace services::dispatcher {
     }
 
     components::catalog::place_t manager_dispatcher_t::place_of(components::session::session_id_t session) const {
-        return components::catalog::place_of(session_settings(session).search_path);
+        return components::catalog::place_of(session_settings(session).search_path, resource());
     }
 
     manager_dispatcher_t::settings_statement_t

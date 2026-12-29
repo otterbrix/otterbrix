@@ -2,6 +2,7 @@
 #include "function.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iterator>
 #include <string_view>
 
@@ -63,6 +64,57 @@ namespace components::compute {
             text->push_back(symbol);
         }
         text->push_back('"');
+    }
+
+    bool split_qualified_name(std::string_view text, std::pmr::vector<std::pmr::string>* parts) {
+        auto* resource = parts->get_allocator().resource();
+        const auto is_space = [](char symbol) { return std::isspace(static_cast<unsigned char>(symbol)) != 0; };
+        uint64_t at = 0;
+        const auto skip_spaces = [&]() {
+            while (at < text.size() && is_space(text[at])) {
+                ++at;
+            }
+        };
+        skip_spaces();
+        while (true) {
+            std::pmr::string part{resource};
+            if (at < text.size() && text[at] == '"') {
+                ++at;
+                while (true) {
+                    if (at >= text.size()) {
+                        return false;
+                    }
+                    if (text[at] == '"') {
+                        if (at + 1 < text.size() && text[at + 1] == '"') {
+                            part.push_back('"');
+                            at += 2;
+                            continue;
+                        }
+                        ++at;
+                        break;
+                    }
+                    part.push_back(text[at++]);
+                }
+            } else {
+                while (at < text.size() && text[at] != '.' && text[at] != '"' && !is_space(text[at])) {
+                    const char symbol = text[at++];
+                    part.push_back(symbol >= 'A' && symbol <= 'Z' ? static_cast<char>(symbol - 'A' + 'a') : symbol);
+                }
+            }
+            if (part.empty()) {
+                return false;
+            }
+            parts->push_back(std::move(part));
+            skip_spaces();
+            if (at == text.size()) {
+                return true;
+            }
+            if (text[at] != '.') {
+                return false;
+            }
+            ++at;
+            skip_spaces();
+        }
     }
 
     std::mt19937_64& random_engine() {

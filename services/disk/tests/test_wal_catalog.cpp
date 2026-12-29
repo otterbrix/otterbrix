@@ -794,7 +794,7 @@ TEST_CASE("services::disk::wal_catalog::a_growth_append_journals_the_add_column_
             REQUIRE_FALSE(std::move(cf).take_ready().has_error());
         }
 
-        auto total = fx.invoke(&manager_disk_t::storage_total_rows, session_id_t{}, table_oid);
+        auto total = fx.invoke(&manager_disk_t::storage_total_rows, auto_ctx(), table_oid);
         REQUIRE_FALSE(total.has_error());
         REQUIRE(total.value() == 2);
     }

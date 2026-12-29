@@ -66,6 +66,8 @@ namespace services::index {
                 return scalar.template operator()<int64_t>();
             case logical_type::UBIGINT:
                 return scalar.template operator()<uint64_t>();
+            case logical_type::UUID:
+                return scalar.template operator()<components::types::uint128_t>();
             case logical_type::FLOAT:
                 return scalar.template operator()<float>();
             case logical_type::DOUBLE:

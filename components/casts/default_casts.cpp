@@ -4,6 +4,7 @@
 #include <components/casts/kernels/enum_cast.hpp>
 #include <components/casts/kernels/numeric_cast.hpp>
 #include <components/casts/kernels/string_cast.hpp>
+#include <components/casts/kernels/uuid_cast.hpp>
 
 #include <cassert>
 #include <cstdint>
@@ -513,6 +514,19 @@ namespace components::casts {
                           cast_function_t{&kernels::string_to_bool_cast, &kernels::string_to_bool_try_cast});
         }
 
+        void add_uuid_string(cast_registry_t& registry) {
+            const complex_logical_type uuid{types::logical_type::UUID};
+            cast_entry to_string{cast_function_t{&kernels::uuid_to_string_cast, nullptr},
+                                 cast_type::assignment,
+                                 /*convertable_inplace*/ false};
+            [[maybe_unused]] auto to_error = registry.add(uuid, string_type(), std::move(to_string));
+            assert(!to_error.contains_error() && "duplicate default cast registration");
+
+            add_from_text(registry,
+                          uuid,
+                          cast_function_t{&kernels::string_to_uuid_cast, &kernels::string_to_uuid_try_cast});
+        }
+
         template<typename From>
         void add_datetime_to_string(cast_registry_t& registry) {
             complex_logical_type source{types::to_logical_type<From>()};
@@ -670,6 +684,7 @@ namespace components::casts {
                                      double>(registry);
         add_bool_decimal(registry);
         add_bool_string(registry);
+        add_uuid_string(registry);
         add_string_enum(registry);
         add_literal_string(registry);
     }

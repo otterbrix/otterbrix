@@ -1004,8 +1004,8 @@ TEST_CASE("execution_dag::membership over UUIDs") {
     check_family(
         uuid,
         [&](int id) {
-            const components::types::int128_t high = static_cast<components::types::int128_t>(id) << 64;
-            return make_scalar<components::types::int128_t>(resource(), uuid, high | 77);
+            const components::types::uint128_t high = static_cast<components::types::uint128_t>(id) << 64;
+            return make_scalar<components::types::uint128_t>(resource(), uuid, high | 77);
         },
         [&] { return make_null(resource(), uuid); });
 }

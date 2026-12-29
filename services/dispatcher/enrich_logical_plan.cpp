@@ -9,6 +9,7 @@
 
 #include <components/catalog/catalog_codes.hpp>
 #include <components/catalog/system_table_schemas.hpp>
+#include <components/catalog/type_display.hpp>
 #include <components/cursor/cursor.hpp>
 #include <components/expressions/aggregate_expression.hpp>
 #include <components/expressions/cast_expression.hpp>
@@ -329,6 +330,15 @@ namespace services::dispatcher { namespace {
             auto& binding = node->column_bindings()[column];
             if (auto error = data->settle_column(column, binding.target_type, binding.cast, settings);
                 error.contains_error()) {
+                // Worded as PostgreSQL words an INSERT overflow.
+                if (error.type == core::error_code_t::numeric_value_out_of_range &&
+                    components::types::is_arithmetic_numeric(binding.target_type.type())) {
+                    return core::error_t(
+                        error.type,
+                        std::pmr::string{components::catalog::format_type_be(binding.target_type, false) +
+                                             " out of range",
+                                         resource});
+                }
                 return error;
             }
             auto target_type = binding.target_type;
@@ -783,6 +793,34 @@ namespace services::catalog_resolve {
             msg += target.to_string();
             msg += '"';
             return core::error_t{core::error_code_t::unimplemented_yet, std::move(msg)};
+        }
+        return core::error_t::no_error();
+    }
+
+    core::error_t refuse_misqualified_columns(std::pmr::memory_resource* resource, const catalog_resolves_t& resolves) {
+        OTB_ZONE_N("catalog_resolve::refuse_misqualified_columns");
+        for (const auto& [reference, element] : resolves.qualified_references) {
+            const auto* table = resolves.table_md(element);
+            if (table == nullptr) {
+                continue;
+            }
+            // Three parts start with the table's connection, or with its database when that is local.
+            const bool same_database =
+                reference.database.t.empty() ||
+                (reference.connection.t.empty()
+                     ? reference.database.t == (table->connection.t.empty() ? table->database.t : table->connection.t)
+                     : reference.connection == table->connection && reference.database == table->database);
+            if (same_database && reference.schema == table->schema) {
+                continue;
+            }
+            std::pmr::string msg{"invalid reference to FROM-clause entry for \"", resource};
+            msg += reference.to_string();
+            msg += "\": \"";
+            msg += element.to_string();
+            msg += "\" of FROM is \"";
+            msg += qualified_name_t{table->connection, table->database, table->schema, table->name}.to_string();
+            msg += '"';
+            return core::error_t{core::error_code_t::table_not_exists, std::move(msg)};
         }
         return core::error_t::no_error();
     }

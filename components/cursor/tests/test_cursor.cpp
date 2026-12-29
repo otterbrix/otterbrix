@@ -265,14 +265,14 @@ TEST_CASE("components::cursor::get on DECIMAL reads the unscaled integer") {
 
 TEST_CASE("components::cursor::get on UUID keeps all 128 bits") {
     auto resource = core::pmr::otterbrix_resource();
-    const auto id = absl::MakeInt128(0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    const auto id = absl::MakeUint128(0xf123456789abcdefULL, 0xfedcba9876543210ULL);
     std::vector<vector_t> columns;
     columns.push_back(
-        components::vector::make_scalar<int128_t>(&resource, complex_logical_type{logical_type::UUID}, id));
+        components::vector::make_scalar<uint128_t>(&resource, complex_logical_type{logical_type::UUID}, id));
     auto cursor = one_row(&resource, std::move(columns));
 
     const auto got = ok(cursor->get<uint128_t>(0, 0));
-    CHECK(absl::Uint128High64(got) == 0x0123456789abcdefULL);
+    CHECK(absl::Uint128High64(got) == 0xf123456789abcdefULL);
     CHECK(absl::Uint128Low64(got) == 0xfedcba9876543210ULL);
 }
 

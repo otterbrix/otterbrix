@@ -64,13 +64,25 @@ TEST_CASE("components::sql::set_setting::reset_and_set_to_default") {
     REQUIRE(set_text("RESET ALL;") == "$set_setting: timezone = DEFAULT, autocommit = DEFAULT, search_path = DEFAULT, "
                                       "default_transaction_read_only = DEFAULT, "
                                       "default_transaction_isolation = DEFAULT, "
-                                      "default_transaction_deferrable = DEFAULT");
+                                      "default_transaction_deferrable = DEFAULT, sql_mode = DEFAULT, "
+                                      "sql_select_limit = DEFAULT, sql_auto_is_null = DEFAULT, "
+                                      "wait_timeout = DEFAULT, net_read_timeout = DEFAULT, "
+                                      "net_write_timeout = DEFAULT");
     REQUIRE(set_text("ALTER SYSTEM RESET timezone;") == "$set_setting system: timezone = DEFAULT");
     REQUIRE(set_text("ALTER SYSTEM SET timezone TO DEFAULT;") == "$set_setting system: timezone = DEFAULT");
     REQUIRE(set_text("ALTER SYSTEM RESET ALL;") ==
             "$set_setting system: timezone = DEFAULT, autocommit = DEFAULT, search_path = DEFAULT, "
             "default_transaction_read_only = DEFAULT, default_transaction_isolation = DEFAULT, "
-            "default_transaction_deferrable = DEFAULT");
+            "default_transaction_deferrable = DEFAULT, sql_mode = DEFAULT, sql_select_limit = DEFAULT, "
+            "sql_auto_is_null = DEFAULT, wait_timeout = DEFAULT, net_read_timeout = DEFAULT, "
+            "net_write_timeout = DEFAULT");
+}
+
+TEST_CASE("components::sql::set_setting::numbers") {
+    REQUIRE(set_text("SET wait_timeout = 28800;") == "$set_setting: wait_timeout = 28800");
+    REQUIRE(set_text("SET sql_select_limit = 18446744073709551615;") ==
+            "$set_setting: sql_select_limit = 18446744073709551615");
+    refusal("SET wait_timeout = 5, 6;");
 }
 
 TEST_CASE("components::sql::set_setting::refusals") {

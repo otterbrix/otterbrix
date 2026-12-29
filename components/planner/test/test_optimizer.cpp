@@ -2716,6 +2716,7 @@ TEST_CASE("optimizer::pushdown_filter::bare_key_propagates_through_widening_cast
         REQUIRE(as_expr(right->right())->group() == expression_group::cast);
         const auto* widened = static_cast<const cast_expression_t*>(as_expr(right->right()).get());
         CHECK(widened->result_type().type() == components::types::logical_type::BIGINT);
+        CHECK(widened->is_inserted());
         REQUIRE(is_parameter(widened->child()));
         CHECK(as_parameter(widened->child()) == p5);
     }

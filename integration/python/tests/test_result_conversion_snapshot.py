@@ -27,6 +27,8 @@ pinned, a single row works but is not pinned), and ingesting any Arrow binary co
 large_binary, fixed_size_binary(4/16), with or without NULL (SIGSEGV).
 """
 
+import uuid
+
 import pytest
 
 import otterbrix
@@ -308,17 +310,48 @@ def test_cursor_entry_points_on_unnamed_columns(client):
     assert observed == ENTRY_POINTS["unnamed"]
 
 
-def test_a_uuid_column_cannot_be_filled_from_sql(tmp_path):
-    # No SQL literal yields a UUID, so UUID values are unreachable from Python today.
+UUID_TEXT = "f23e4567-e89b-12d3-a456-426614174000"
+UUID_SETUP = [
+    "CREATE SCHEMA d;",
+    "CREATE TABLE d.t (id INTEGER, v UUID);",
+    f"INSERT INTO d.t (id, v) VALUES (1, '{UUID_TEXT.upper()}'), (2, NULL);",
+]
+
+
+def test_a_uuid_column_of_a_client(tmp_path):
     c = Client(str(tmp_path / "uuid"))
-    c.execute("CREATE SCHEMA d;")
-    assert c.execute("CREATE TABLE d.t (id INTEGER, v UUID);").is_success()
-    inserted = c.execute("INSERT INTO d.t (id, v) VALUES (1, '123e4567-e89b-12d3-a456-426614174000');")
-    assert inserted.is_error()
-    assert inserted.get_error() == UUID_INSERT_ERROR
-    only_null = c.execute("INSERT INTO d.t (id, v) VALUES (1, NULL);")
-    assert only_null.is_success()
-    assert _attempt(lambda: c.execute("SELECT v FROM d.t;").fetchall()) == UUID_NULL_FETCH
+    for statement in UUID_SETUP:
+        assert c.execute(statement).is_success()
+    assert c.execute("SELECT v FROM d.t ORDER BY id;").fetchall() == [(uuid.UUID(UUID_TEXT),), (None,)]
+    assert c.execute(f"SELECT ARRAY['{UUID_TEXT}'::uuid]::uuid[];").fetchall() == [([uuid.UUID(UUID_TEXT)],)]
+    assert c.execute("SELECT uuidv7();").fetchone()[0].version == 7
+
+
+def test_array_literals_of_a_client(tmp_path):
+    c = Client(str(tmp_path / "arrays"))
+    select = "SELECT ARRAY[1, NULL, 3], ARRAY[ARRAY[1, 2], ARRAY[3, 4]], ARRAY['a', 'b'] FROM generate_series(1, 3);"
+    assert c.execute(select).fetchall() == [((1, None, 3), ((1, 2), (3, 4)), ("a", "b"))] * 3
+    for statement in [
+        "CREATE SCHEMA d;",
+        "CREATE TABLE d.t (id INTEGER, v INTEGER[2]);",
+        "INSERT INTO d.t (id, v) VALUES (1, ARRAY[10, 11]), (2, ARRAY[20, 21]), (3, ARRAY[30, 31]);",
+    ]:
+        assert c.execute(statement).is_success()
+    assert c.execute("SELECT v FROM d.t ORDER BY id;").fetchall() == [((10, 11),), ((20, 21),), ((30, 31),)]
+
+
+def test_a_uuid_column_of_a_connection(tmp_path):
+    connection = otterbrix.connect(str(tmp_path / "uuid"))
+    try:
+        for statement in UUID_SETUP:
+            connection.execute(statement)
+        select = "SELECT v FROM d.t ORDER BY id;"
+        assert connection.execute(select).fetchall() == [(uuid.UUID(UUID_TEXT),), (None,)]
+        frame = connection.execute(select).df()
+        assert frame["v"][0] == uuid.UUID(UUID_TEXT)
+        assert frame["v"].isna().tolist() == [False, True]
+    finally:
+        connection.close()
 
 
 # ---- pinned expectations (generated from the current build, then reviewed by hand) ----
@@ -573,10 +606,9 @@ QUERY = {"SELECT ROW(1,'a');": {'cursor': {'fetchall': ('ok', "[({'': 'a'},)]"),
                                    'fetchone': ('ok', "[((1, 'a'),), None, None, None]"),
                                    'fetchmany': ('ok', "[[((1, 'a'),)], [], []]"),
                                    'df': ('ok', [''], ['object'], "[[(1, 'a')]]")}},
- # today's behaviour, see #726: cursor: None; result: a tuple
- 'SELECT ARRAY[1,2];': {'cursor': {'fetchall': ('ok', '[(None,)]'),
-                                   'fetchone': ('ok', '[(None,), None, None, None]'),
-                                   'fetchmany': ('ok', '[[(None,)], [], []]'),
+ 'SELECT ARRAY[1,2];': {'cursor': {'fetchall': ('ok', '[((1, 2),)]'),
+                                   'fetchone': ('ok', '[((1, 2),), None, None, None]'),
+                                   'fetchmany': ('ok', '[[((1, 2),)], [], []]'),
                                    'description': ('ok', "[('', '', None, None, None, None, None)]")},
                         'result': {'fetchall': ('ok', '[((1, 2),)]'),
                                    'fetchone': ('ok', '[((1, 2),), None, None, None]'),
@@ -837,9 +869,3 @@ ENTRY_POINTS = {'named': {"getitem 's'": ('ok', "'a'"),
              'repr': ('ok', '"{0: 1, 1: \'x\'}"'),
              'iteration': ('ok', "[{0: 1, 1: 'x'}]"),
              'len': ('ok', '1')}}
-
-UUID_INSERT_ERROR = ('datatype_mismatch',
- "insert_node: column 'v' is of type uuid but the inserted value is of type unknown; no cast between them may "
- 'be applied on assignment')
-
-UUID_NULL_FETCH = ('ok', '[(None,)]')

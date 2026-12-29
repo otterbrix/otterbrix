@@ -1,6 +1,7 @@
 #include "utils.hpp"
 
 #include <components/base/identifier_types.hpp>
+#include <components/casts/default_casts.hpp>
 #include <components/catalog/system_table_schemas.hpp>
 #include <components/catalog/type_display.hpp>
 #include <components/execution_context/graph_execution_context.hpp>
@@ -55,18 +56,44 @@ namespace components::sql::transform {
             return elements;
         }
 
-        bool answers(const element_view_t& element, const column_ref_t& ref) {
+        bool answers(const element_view_t& element, const qualified_name_t& table) {
             auto slot_answers = [](const std::string& reference, const std::string& element) {
                 return reference.empty() || reference == element;
             };
 
             if (!element.alias->empty()) {
-                return ref.table == qualified_name_t{core::relname_t{*element.alias}};
+                return table == qualified_name_t{core::relname_t{*element.alias}};
             }
-            return slot_answers(ref.table.connection.t, element.name->connection.t) &&
-                   slot_answers(ref.table.database.t, element.name->database.t) &&
-                   slot_answers(ref.table.schema.t, element.name->schema.t) &&
-                   slot_answers(ref.table.collection.t, element.name->collection.t);
+            return slot_answers(table.connection.t, element.name->connection.t) &&
+                   slot_answers(table.database.t, element.name->database.t) &&
+                   slot_answers(table.schema.t, element.name->schema.t) &&
+                   slot_answers(table.collection.t, element.name->collection.t);
+        }
+
+        // Whether `table`, of more parts than `element` is written with, can still name it. The first of three parts is
+        // a local database or a connection, so it may stand for either of the other name's.
+        bool may_answer(const element_view_t& element, const qualified_name_t& table) {
+            const auto& name = *element.name;
+            if (!element.alias->empty() || name.collection != table.collection) {
+                return false;
+            }
+            if (!name.schema.t.empty() && name.schema != table.schema) {
+                return false;
+            }
+            if (name.database.t.empty() || table.database.t.empty()) {
+                return true;
+            }
+            if (name.connection.t.empty() == table.connection.t.empty()) {
+                return name.connection == table.connection && name.database == table.database;
+            }
+            return name.connection.t.empty() ? name.database.t == table.connection.t
+                                             : name.connection.t == table.database.t;
+        }
+
+        bool is_cte(const name_collection_t& names, const element_view_t& element) {
+            return element.name->schema.t.empty() &&
+                   std::find(names.cte_names.begin(), names.cte_names.end(), element.name->collection.t) !=
+                       names.cte_names.end();
         }
 
         std::string spell(const element_view_t& element) {
@@ -209,15 +236,30 @@ namespace components::sql::transform {
         return expressions::NO_SOURCE_ELEMENT;
     }
 
+    bool name_collection_t::may_hold(const qualified_name_t& table) const {
+        const auto elements = elements_of(*this);
+        return std::any_of(elements.begin(), elements.end(), [&](const element_view_t& element) {
+            return element.exists() &&
+                   (answers(element, table) || (!is_cte(*this, element) && may_answer(element, table)));
+        });
+    }
+
+    bool from_element_t::may_be(const qualified_name_t& table) const {
+        const element_view_t element{&name, &alias, source_element};
+        return answers(element, table) || may_answer(element, table);
+    }
+
     core::result_wrapper_t<expressions::source_element_id_t>
-    name_collection_t::resolve(std::pmr::memory_resource* resource, const column_ref_t& ref) const {
+    name_collection_t::resolve(std::pmr::memory_resource* resource,
+                               const column_ref_t& ref,
+                               logical_plan::catalog_resolves_t* resolves) const {
         const auto elements = elements_of(*this);
 
         const element_view_t* answered = nullptr;
         std::string answering;
         size_t count = 0;
         for (const auto& element : elements) {
-            if (!element.exists() || !answers(element, ref)) {
+            if (!element.exists() || !answers(element, ref.table)) {
                 continue;
             }
             ++count;
@@ -232,6 +274,24 @@ namespace components::sql::transform {
         }
         if (count > 1) {
             return refusal(resource, ref, refusal_reason::ambiguous, answering);
+        }
+
+        // Of `t` and `s.t`, `d.s.t` is `s.t`: the place completes both, so `t` is it only when they are one table.
+        const element_view_t* nearest = nullptr;
+        for (const auto& element : elements) {
+            if (!is_cte(*this, element) && may_answer(element, ref.table) &&
+                (nearest == nullptr || (nearest->name->schema.t.empty() && !element.name->schema.t.empty()))) {
+                nearest = &element;
+            }
+        }
+        if (nearest != nullptr) {
+            logical_plan::qualified_reference_t reference{ref.table, *nearest->name};
+            auto& references = resolves->qualified_references;
+            if (std::find(references.begin(), references.end(), reference) == references.end()) {
+                register_catalog_resolve_table(resource, resolves, reference.element);
+                references.push_back(std::move(reference));
+            }
+            return nearest->source_element;
         }
 
         for (const auto& element : elements) {
@@ -282,8 +342,40 @@ namespace components::sql::transform {
         return found == using_columns.end() ? nullptr : &*found;
     }
 
-    core::result_wrapper_t<column_ref_t>
-    columnref_to_field(std::pmr::memory_resource* resource, ColumnRef* ref, const name_collection_t& names) {
+    qualified_name_t qualification_of(const ColumnRef* ref) {
+        qualified_name_t table;
+        const auto& segments = ref->fields->lst;
+        if (segments.size() > MAX_COLUMN_REF_SEGMENTS) {
+            return table;
+        }
+        auto it = segments.begin();
+        auto take = [&](auto& slot) {
+            slot = std::string{strVal(it->data)};
+            ++it;
+        };
+        switch (segments.size()) {
+            case 5:
+                take(table.connection);
+                [[fallthrough]];
+            case 4:
+                take(table.database);
+                [[fallthrough]];
+            case 3:
+                take(table.schema);
+                [[fallthrough]];
+            case 2:
+                take(table.collection);
+                break;
+            default:
+                break;
+        }
+        return table;
+    }
+
+    core::result_wrapper_t<column_ref_t> columnref_to_field(std::pmr::memory_resource* resource,
+                                                            ColumnRef* ref,
+                                                            const name_collection_t& names,
+                                                            logical_plan::catalog_resolves_t* resolves) {
         const auto& segments = ref->fields->lst;
         if (segments.empty()) {
             return column_ref_t(resource);
@@ -294,37 +386,12 @@ namespace components::sql::transform {
         }
 
         column_ref_t out(resource);
-        auto it = segments.begin();
-        auto take = [&](auto& slot) {
-            slot = std::string{strVal(it->data)};
-            ++it;
-        };
-        switch (segments.size()) {
-            case 5:
-                take(out.table.connection);
-                take(out.table.database);
-                take(out.table.schema);
-                take(out.table.collection);
-                break;
-            case 4:
-                take(out.table.database);
-                take(out.table.schema);
-                take(out.table.collection);
-                break;
-            case 3:
-                take(out.table.schema);
-                take(out.table.collection);
-                break;
-            case 2:
-                take(out.table.collection);
-                break;
-            default:
-                break;
-        }
+        out.table = qualification_of(ref);
 
         std::pmr::vector<std::pmr::string> field_path(resource);
-        field_path.emplace_back(nodeTag(it->data) == T_A_Star ? std::pmr::string{"*", resource}
-                                                              : pmrStrVal(it->data, resource));
+        auto* column = segments.back().data;
+        field_path.emplace_back(nodeTag(column) == T_A_Star ? std::pmr::string{"*", resource}
+                                                            : pmrStrVal(column, resource));
         out.field = expressions::key_t{std::move(field_path)};
 
         if (!out.is_qualified()) {
@@ -344,19 +411,23 @@ namespace components::sql::transform {
             return out;
         }
         out.field.set_qualifier(out.table.collection.t);
-        VALUE_OR_RETURN(auto element, names.resolve(resource, out));
+        VALUE_OR_RETURN(auto element, names.resolve(resource, out, resolves));
         out.field.set_source_element(element);
         return out;
     }
 
     core::result_wrapper_t<column_ref_t> indirection_to_field(std::pmr::memory_resource* resource,
                                                               A_Indirection* indirection,
-                                                              const name_collection_t& names) {
+                                                              const name_collection_t& names,
+                                                              logical_plan::catalog_resolves_t* resolves) {
         column_ref_t ref(resource);
         if (nodeTag(indirection->arg) == T_ColumnRef) {
-            VALUE_OR_RETURN(ref, columnref_to_field(resource, pg_ptr_cast<ColumnRef>(indirection->arg), names));
+            VALUE_OR_RETURN(ref,
+                            columnref_to_field(resource, pg_ptr_cast<ColumnRef>(indirection->arg), names, resolves));
         } else if (nodeTag(indirection->arg) == T_A_Indirection) {
-            VALUE_OR_RETURN(ref, indirection_to_field(resource, pg_ptr_cast<A_Indirection>(indirection->arg), names));
+            VALUE_OR_RETURN(
+                ref,
+                indirection_to_field(resource, pg_ptr_cast<A_Indirection>(indirection->arg), names, resolves));
         } else {
             return core::error_t{core::error_code_t::sql_parse_error,
                                  std::pmr::string{"field selection is supported only on a column reference", resource}};
@@ -374,13 +445,15 @@ namespace components::sql::transform {
         return ref;
     }
 
-    core::result_wrapper_t<column_ref_t>
-    node_to_field(std::pmr::memory_resource* resource, Node* node, const name_collection_t& names) {
+    core::result_wrapper_t<column_ref_t> node_to_field(std::pmr::memory_resource* resource,
+                                                       Node* node,
+                                                       const name_collection_t& names,
+                                                       logical_plan::catalog_resolves_t* resolves) {
         if (nodeTag(node) == T_ColumnRef) {
-            return columnref_to_field(resource, pg_ptr_cast<ColumnRef>(node), names);
+            return columnref_to_field(resource, pg_ptr_cast<ColumnRef>(node), names, resolves);
         }
         if (nodeTag(node) == T_A_Indirection) {
-            return indirection_to_field(resource, pg_ptr_cast<A_Indirection>(node), names);
+            return indirection_to_field(resource, pg_ptr_cast<A_Indirection>(node), names, resolves);
         }
         return core::error_t{core::error_code_t::sql_parse_error,
                              std::pmr::string{"expected a column reference", resource}};
@@ -1227,6 +1300,35 @@ namespace components::sql::transform {
                 return make_integer_value(resource, t, exact);
             }
             switch (t) {
+                case LT::UHUGEINT: {
+                    types::int128_t exact{0};
+                    switch (parse_exact_integer(text, exact)) {
+                        case integer_text_t::exact:
+                            break;
+                        case integer_text_t::out_of_range: {
+                            types::uint128_t upper_half{0};
+                            if (parse_exact_unsigned_integer(text, upper_half) != integer_text_t::exact) {
+                                return cast_out_of_range(resource, t, text);
+                            }
+                            return vector::make_scalar(resource, upper_half);
+                        }
+                        case integer_text_t::not_an_integer: {
+                            if (is_string_literal) {
+                                return invalid_cast_input(resource, t, "'" + text + "'");
+                            }
+                            auto rounded = parse_exact_decimal(resource, text, types::DECIMAL_MAX_WIDTH, 0);
+                            if (rounded.has_error()) {
+                                return invalid_cast_input(resource, t, text);
+                            }
+                            exact = rounded.value();
+                            break;
+                        }
+                    }
+                    if (exact < types::int128_t{0}) {
+                        return cast_out_of_range(resource, t, text);
+                    }
+                    return vector::make_scalar(resource, static_cast<types::uint128_t>(exact));
+                }
                 case LT::DOUBLE:
                 case LT::FLOAT: {
                     double parsed = 0.0;
@@ -1285,11 +1387,12 @@ namespace components::sql::transform {
 
     namespace {
         // A target the literal stays unconverted for, the cast over it doing the work: a type the catalog resolves
-        // later, oid, whose casts (PostgreSQL's oidin range included) are the registry's, and a reg* type, whose input
-        // reads the catalog.
+        // later, oid and uuid, whose casts (PostgreSQL's oidin range included) are the registry's, and a reg* type,
+        // whose input reads the catalog.
         bool leaves_literal_to_cast(const types::complex_logical_type& target_type) noexcept {
             return target_type.type() == types::logical_type::UNKNOWN ||
-                   target_type.type() == types::logical_type::OID || types::is_reg_type(target_type.type());
+                   target_type.type() == types::logical_type::OID || target_type.type() == types::logical_type::UUID ||
+                   types::is_reg_type(target_type.type());
         }
 
         using core::date::interval_out_of_range;
@@ -1328,7 +1431,25 @@ namespace components::sql::transform {
             }
         }
 
-        // Standard SQL `INTERVAL '<str>' unit`: bare signed integer, or full interval truncated to mask.
+        // The unit a mask of one field names, as parse_interval spells it.
+        std::string_view mask_unit(int32_t mask) {
+            switch (mask) {
+                case INTERVAL_MASK(YEAR):
+                    return "year";
+                case INTERVAL_MASK(MONTH):
+                    return "month";
+                case INTERVAL_MASK(DAY):
+                    return "day";
+                case INTERVAL_MASK(HOUR):
+                    return "hour";
+                case INTERVAL_MASK(MINUTE):
+                    return "minute";
+                default:
+                    return "second";
+            }
+        }
+
+        // Standard SQL `INTERVAL '<str>' unit`: bare signed number, or full interval truncated to mask.
         core::result_wrapper_t<core::date::interval_t>
         parse_masked_interval(std::pmr::memory_resource* resource, std::string_view str, int32_t mask) {
             std::string_view digits = str;
@@ -1344,7 +1465,12 @@ namespace components::sql::transform {
                 return interval_out_of_range(resource, str);
             }
             if (!whole || ec != std::errc{}) {
-                VALUE_OR_RETURN(auto parsed, core::date::parse_interval(resource, str));
+                std::pmr::string text{str, resource};
+                if (str.find('.') != std::string_view::npos &&
+                    str.find_first_not_of("+-.0123456789") == std::string_view::npos) {
+                    text += mask_unit(mask);
+                }
+                VALUE_OR_RETURN(auto parsed, core::date::parse_interval(resource, text));
                 return interval_truncate_to_mask(resource, str, parsed, mask);
             }
             using core::date::days;
@@ -1433,12 +1559,6 @@ namespace components::sql::transform {
                             std::pmr::string{"invalid TIMESTAMPTZ literal: " + std::string(str), resource});
                     case types::logical_type::INTERVAL: {
                         if (interval_mask && *interval_mask != INTERVAL_FULL_RANGE) {
-                            if (std::popcount(static_cast<uint32_t>(*interval_mask)) != 1) {
-                                return core::error_t(
-                                    core::error_code_t::sql_parse_error,
-                                    std::pmr::string{"interval field range is not supported yet: " + std::string(str),
-                                                     resource});
-                            }
                             VALUE_OR_RETURN(auto parsed, parse_masked_interval(resource, str, *interval_mask));
                             return vector::make_scalar(resource,
                                                        types::complex_logical_type{types::logical_type::INTERVAL},
@@ -1468,6 +1588,62 @@ namespace components::sql::transform {
             }
             return vector::make_scalar(resource, value.get_value<std::string_view>(0));
         }
+
+        // Built on the first use, only read after it.
+        const casts::cast_registry_t& builtin_casts() {
+            static const auto registry = [] {
+                casts::cast_registry_t built(std::pmr::new_delete_resource());
+                casts::register_default_casts(built);
+                return built;
+            }();
+            return registry;
+        }
+
+        // TRY_CAST by the built-in cast a column goes through.
+        core::result_wrapper_t<vector::vector_t> try_cast_constant(std::pmr::memory_resource* resource,
+                                                                   A_Const* constant,
+                                                                   const types::complex_logical_type& target_type) {
+            VALUE_OR_RETURN(auto literal, get_value(resource, pg_ptr_cast<Node>(constant)));
+            const auto target = target_type.type();
+            // Only the catalog converts to these.
+            if (target == types::logical_type::UNKNOWN || types::is_reg_type(target)) {
+                return literal;
+            }
+            auto cast = builtin_casts().resolve(literal.type(), target_type, casts::cast_type::explicit_only);
+            if (!cast.has_value()) {
+                return core::error_t(core::error_code_t::cannot_coerce,
+                                     std::pmr::string{"no cast from " + catalog::format_type_be(literal.type(), false) +
+                                                          " to " + catalog::format_type_be(target_type, false),
+                                                      resource});
+            }
+            vector::vector_t converted(resource, target_type, 1);
+            RETURN_IF_ERROR((*cast)(casts::cast_kind::try_cast,
+                                    vector::make_flat_copy(resource, literal, 1),
+                                    &converted,
+                                    graph_execution_context{},
+                                    1));
+            // As in cast_string_literal: text without an offset reads in the session's zone, so it stays text.
+            if (constant->val.type == T_String && !converted.is_null(0) &&
+                ((target == types::logical_type::TIME_TZ && !core::date::timetz_names_offset(strVal(&constant->val))) ||
+                 (target == types::logical_type::TIMESTAMP_TZ &&
+                  !core::date::timestamptz_names_offset(strVal(&constant->val))))) {
+                return literal;
+            }
+            return vector::make_constant_copy(resource, converted);
+        }
+
+        // False for a numeric literal to a numeric type or text, whose digits are read exactly, and for an INTERVAL
+        // with fields, which the registry does not know.
+        bool registry_converts(const TypeCast& cast,
+                               const A_Const& constant,
+                               const types::complex_logical_type& target_type) {
+            const auto target = target_type.type();
+            if (constant.val.type == T_Integer || constant.val.type == T_Float) {
+                return !types::is_arithmetic_numeric(target) && target != types::logical_type::DECIMAL &&
+                       target != types::logical_type::TEXT;
+            }
+            return target != types::logical_type::INTERVAL || cast.typeName->typmods == NIL;
+        }
     } // namespace
 
     core::result_wrapper_t<vector::vector_t> get_value(std::pmr::memory_resource* resource, Node* node) {
@@ -1485,6 +1661,9 @@ namespace components::sql::transform {
                     return vector::make_null(resource, types::complex_logical_type{types::logical_type::NA});
                 }
                 VALUE_OR_RETURN(auto target_type, get_type(resource, cast->typeName));
+                if (cast->try_cast && registry_converts(*cast, *constant, target_type)) {
+                    return try_cast_constant(resource, constant, target_type);
+                }
                 if (constant->val.type != T_String) {
                     if (constant->val.type != T_Integer && constant->val.type != T_Float) {
                         return core::error_t(core::error_code_t::sql_parse_error,
@@ -1502,10 +1681,14 @@ namespace components::sql::transform {
                                                                   cast_target_name(target_type.type()),
                                                               resource});
                     }
-                    return cast_literal_text(resource,
-                                             target_type,
-                                             numeric_literal_text(&constant->val),
-                                             /*is_string_literal=*/false);
+                    auto converted = cast_literal_text(resource,
+                                                       target_type,
+                                                       numeric_literal_text(&constant->val),
+                                                       /*is_string_literal=*/false);
+                    if (cast->try_cast && converted.has_error()) {
+                        return vector::make_null(resource, target_type);
+                    }
+                    return converted;
                 }
                 std::optional<int32_t> interval_mask;
                 if (target_type.type() == types::logical_type::INTERVAL && cast->typeName->typmods != NIL) {
@@ -1521,8 +1704,19 @@ namespace components::sql::transform {
                                                                   std::string(strVal(&constant->val)),
                                                               resource});
                     }
+                    if (*interval_mask != INTERVAL_FULL_RANGE &&
+                        std::popcount(static_cast<uint32_t>(*interval_mask)) != 1) {
+                        return core::error_t(core::error_code_t::sql_parse_error,
+                                             std::pmr::string{"interval field range is not supported yet: " +
+                                                                  std::string(strVal(&constant->val)),
+                                                              resource});
+                    }
                 }
-                return cast_string_literal(resource, target_type, strVal(&constant->val), interval_mask);
+                auto converted = cast_string_literal(resource, target_type, strVal(&constant->val), interval_mask);
+                if (cast->try_cast && converted.has_error()) {
+                    return vector::make_null(resource, target_type);
+                }
+                return converted;
             }
             case T_A_Const: {
                 auto* value = &(pg_ptr_cast<A_Const>(node)->val);

@@ -114,6 +114,11 @@ namespace services::index {
                 return fixed.template operator()<uint64_t>();
             case physical_type::INT128:
                 return fixed.template operator()<components::types::int128_t>();
+            case physical_type::UINT128:
+                if (type.type() != logical_type::UUID) {
+                    break;
+                }
+                return fixed.template operator()<components::types::uint128_t>();
             case physical_type::FLOAT:
                 return fixed.template operator()<float>();
             case physical_type::DOUBLE:
@@ -134,9 +139,10 @@ namespace services::index {
                 return core::error_t::no_error();
             }
             default:
-                return core::error_t{core::error_code_t::internal_error,
-                                     std::pmr::string{"index: the key type has no encoding", keys.resource()}};
+                break;
         }
+        return core::error_t{core::error_code_t::internal_error,
+                             std::pmr::string{"index: the key type has no encoding", keys.resource()}};
     }
 
     // ${path_db}/${table_oid}/${index_oid}, oid-keyed (never name-keyed): the files of one index.

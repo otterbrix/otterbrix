@@ -387,59 +387,6 @@ namespace {
         state.loaded = true;
     }
 
-    // PostgreSQL's SplitIdentifierString on '.': an unquoted part is trimmed and folded to lower case, a quoted one
-    // keeps its case, "" standing for a quote. False on a malformed name.
-    bool split_qualified_name(std::string_view text, std::pmr::vector<std::pmr::string>* parts) {
-        auto* resource = parts->get_allocator().resource();
-        const auto is_space = [](char symbol) { return std::isspace(static_cast<unsigned char>(symbol)) != 0; };
-        uint64_t at = 0;
-        const auto skip_spaces = [&]() {
-            while (at < text.size() && is_space(text[at])) {
-                ++at;
-            }
-        };
-        skip_spaces();
-        while (true) {
-            std::pmr::string part{resource};
-            if (at < text.size() && text[at] == '"') {
-                ++at;
-                while (true) {
-                    if (at >= text.size()) {
-                        return false;
-                    }
-                    if (text[at] == '"') {
-                        if (at + 1 < text.size() && text[at + 1] == '"') {
-                            part.push_back('"');
-                            at += 2;
-                            continue;
-                        }
-                        ++at;
-                        break;
-                    }
-                    part.push_back(text[at++]);
-                }
-            } else {
-                while (at < text.size() && text[at] != '.' && text[at] != '"' && !is_space(text[at])) {
-                    const char symbol = text[at++];
-                    part.push_back(symbol >= 'A' && symbol <= 'Z' ? static_cast<char>(symbol - 'A' + 'a') : symbol);
-                }
-            }
-            if (part.empty()) {
-                return false;
-            }
-            parts->push_back(std::move(part));
-            skip_spaces();
-            if (at == text.size()) {
-                return true;
-            }
-            if (text[at] != '.') {
-                return false;
-            }
-            ++at;
-            skip_spaces();
-        }
-    }
-
     enum class lookup_t : uint8_t
     {
         found,
@@ -1570,7 +1517,7 @@ namespace components::compute {
     } // namespace
 
     // WARNING: uids must mirror the DEFAULT_FUNCTIONS entries pg_current_xact_id (238) .. pg_stat_get_dead_tuples
-    // (246); this stage runs last, after register_definition_functions.
+    // (246); this stage runs after register_definition_functions.
     void register_engine_state_functions(function_registry_t& r) {
         auto* resource = r.resource();
         r.add_builtin(make_transaction_id_func(resource, pg_current_xact_id_name));

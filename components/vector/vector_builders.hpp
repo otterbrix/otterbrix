@@ -23,7 +23,7 @@ namespace components::vector {
             std::is_same_v<T, std::string_view> || std::is_same_v<T, const char*> || std::is_same_v<T, char*>;
     } // namespace detail
 
-    // `type` must have the physical storage of T (DATE <- date_t or int32_t, UUID <- int128_t, ...;
+    // `type` must have the physical storage of T (DATE <- date_t or int32_t, UUID <- uint128_t, ...;
     // string-like T needs TEXT storage). A mismatch aborts in every build.
     template<typename T>
     vector_t make_scalar(std::pmr::memory_resource* resource, const types::complex_logical_type& type, T value) {

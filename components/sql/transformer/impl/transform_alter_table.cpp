@@ -383,6 +383,7 @@ namespace components::sql::transform {
                     sub.kind = logical_plan::alter_table_kind::add_column;
                     sub.column_name = cols.front().name();
                     sub.column = std::move(cols.front());
+                    sub.if_not_exists = cmd->missing_ok;
                     subs.push_back(std::move(sub));
                     break;
                 }

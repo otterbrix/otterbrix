@@ -27,6 +27,24 @@ namespace services::dispatcher::validation {
                 std::pmr::string{"path: \'" + key.as_string() + "\' is ambiguous. Use aliases or full path", resource},
                 location);
         }
+
+        // PostgreSQL's wording for SQLSTATE 42703: `column "c" does not exist` for a bare name,
+        // `column t.c does not exist` when the key names its relation.
+        [[nodiscard]] core::error_t undefined_column(std::pmr::memory_resource* resource,
+                                                     const components::expressions::key_t& key) {
+            std::pmr::string message{"column ", resource};
+            if (key.has_qualifier()) {
+                message += key.qualifier();
+                message += ".";
+                message += key.as_string();
+            } else {
+                message += "\"";
+                message += key.as_string();
+                message += "\"";
+            }
+            message += " does not exist";
+            return core::error_t(core::error_code_t::undefined_column, std::move(message));
+        }
     } // namespace
 
     named_schema merge_schemas(std::pmr::memory_resource* resource, named_schema lhs, named_schema rhs) {
@@ -269,8 +287,7 @@ namespace services::dispatcher::validation {
         }
 
         if (result.empty()) {
-            return core::error_t(core::error_code_t::undefined_column,
-                                 std::pmr::string{"path: \'" + key.as_string() + "\' was not found", resource});
+            return undefined_column(resource, key);
         }
         key.set_path(result.front().path);
         return result;
@@ -316,8 +333,7 @@ namespace services::dispatcher::validation {
                 column_path_right.error().type == core::error_code_t::ambiguous_column) {
                 return ambiguous_key(resource, key);
             }
-            return core::error_t(core::error_code_t::undefined_column,
-                                 std::pmr::string{"path: \'" + key.as_string() + "\' was not found", resource});
+            return undefined_column(resource, key);
         }
         if (!column_path_left.has_error() && !column_path_right.has_error()) {
             return ambiguous_key(resource, key);

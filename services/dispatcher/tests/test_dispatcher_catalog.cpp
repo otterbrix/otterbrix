@@ -536,7 +536,50 @@ TEST_CASE("services::dispatcher::null_source_column::insert_select_names_the_typ
         REQUIRE_FALSE(unknown->is_success());
         const std::string what{unknown->get_error().what.c_str()};
         INFO("refusal text: " << what);
-        CHECK(what.find("'nosuchkey' was not found") != std::string::npos);
+        CHECK(what.find("column \"nosuchkey\" does not exist") != std::string::npos);
         CHECK(what.find("no type to create the column from") == std::string::npos);
     }
+}
+
+
+// An unknown column answers with PostgreSQL's wording and SQLSTATE 42703 (undefined_column)
+// for bare names and qualified names alike, at every site that resolves a key (issue #778).
+TEST_CASE("services::dispatcher::undefined_column_error_text") {
+    auto mr = std::make_unique<core::pmr::otterbrix_resource>();
+    test_dispatcher test(mr.get(), catalog_dir("undefined_column_text"));
+
+    auto run = [&test](const char* sql) {
+        test.execute_sql(sql);
+        return test.take_result();
+    };
+
+    REQUIRE(run("CREATE SCHEMA uc;")->is_success());
+    REQUIRE(run("CREATE TABLE uc.t (a bigint, b bigint);")->is_success());
+    REQUIRE(run("INSERT INTO uc.t (a, b) VALUES (1, 2);")->is_success());
+
+    auto expect_undefined = [&run](const char* sql, const std::string& expected) {
+        auto cur = run(sql);
+        INFO("statement: " << sql);
+        REQUIRE(cur->is_error());
+        const std::string what{cur->get_error().what.c_str()};
+        INFO("error: " << what);
+        CHECK(cur->get_error().type == core::error_code_t::undefined_column);
+        CHECK(what == expected);
+    };
+
+    // SELECT list, bare name.
+    expect_undefined("SELECT c FROM uc.t;", "column \"c\" does not exist");
+    // WHERE.
+    expect_undefined("SELECT a FROM uc.t WHERE c = 1;", "column \"c\" does not exist");
+    // ORDER BY expression.
+    expect_undefined("SELECT a, count(*) AS c FROM uc.t GROUP BY a ORDER BY c + 1;",
+                     "column \"c\" does not exist");
+    // An output alias inside an expression is not an input column.
+    expect_undefined("SELECT a AS x, count(*) FROM uc.t GROUP BY a ORDER BY x + 1 DESC;",
+                     "column \"x\" does not exist");
+    // JOIN ON names its relation.
+    expect_undefined("SELECT l.a FROM uc.t l JOIN uc.t r ON l.a = r.c;", "column r.c does not exist");
+    // Qualified name: a table alias and a table name.
+    expect_undefined("SELECT x.c FROM uc.t AS x;", "column x.c does not exist");
+    expect_undefined("SELECT uc.t.c FROM uc.t;", "column t.c does not exist");
 }

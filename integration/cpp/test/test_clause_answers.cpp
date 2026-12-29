@@ -818,11 +818,11 @@ TEST_CASE("integration::cpp::clause_answers::order_by_an_expression_over_groups"
         const auto aggregate =
             refusal_of(exec(dispatcher, "SELECT a, count(*) AS c FROM ob.t GROUP BY a ORDER BY c + 1;"));
         INFO(aggregate);
-        CHECK(mentions(aggregate, "'c'"));
+        CHECK(mentions(aggregate, "column \"c\" does not exist"));
         const auto key =
             refusal_of(exec(dispatcher, "SELECT a AS x, count(*) FROM ob.t GROUP BY a ORDER BY x + 1 DESC;"));
         INFO(key);
-        CHECK(mentions(key, "'x'"));
+        CHECK(mentions(key, "column \"x\" does not exist"));
     }
     SECTION("G10 a column the binder hides cannot be named") {
         for (const auto* order : {"count(*), count", "sum(v), sum"}) {

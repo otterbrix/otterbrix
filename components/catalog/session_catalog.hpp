@@ -10,7 +10,7 @@ namespace components::catalog {
 
     // The values of the settings; default-constructed, the built-in ones.
     struct session_catalog_t {
-        std::string timezone_name{"UTC"};
+        std::string timezone_name{"utc"};
         core::date::time_zone_t timezone_offset{};
         bool autocommit{true};
         // The current place as the session keeps it (see place.hpp): 'database.schema' or

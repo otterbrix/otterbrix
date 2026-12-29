@@ -8,10 +8,10 @@ using namespace components::catalog;
 namespace {
     auto* resource = std::pmr::new_delete_resource();
 
-    std::string canonical(setting_id id, std::string_view raw) {
+    std::pmr::string canonical(setting_id id, std::string_view raw) {
         auto value = canonical_setting_value(id, raw, resource);
         REQUIRE_FALSE(value.has_error());
-        return std::string(value.value().data(), value.value().size());
+        return value.value();
     }
 } // namespace
 

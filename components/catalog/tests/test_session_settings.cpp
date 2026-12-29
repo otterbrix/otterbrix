@@ -86,7 +86,7 @@ TEST_CASE("catalog::session_settings::savepoints") {
         own.release_savepoint("p");
         REQUIRE(zone(own) == "+03:00");
         own.end_transaction(false);
-        REQUIRE(zone(own) == "UTC");
+        REQUIRE(zone(own) == "utc");
         REQUIRE(own.empty());
     }
     SECTION("the latest savepoint of a repeated name") {

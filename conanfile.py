@@ -16,11 +16,13 @@ class OtterbrixConan(ConanFile):
         "shared": [True, False],
         "build_python": [True, False],
         "with_tracy": [True, False],
+        "sanitizer": ["none", "address", "thread"],
     }
     default_options = {
         "shared": False,
         "build_python": False,
         "with_tracy": False,
+        "sanitizer": "none",
         "boost/*:header_only": True,
         "actor-zeta/*:cxx_standard": 20,
         "actor-zeta/*:fPIC": True,
@@ -77,6 +79,8 @@ class OtterbrixConan(ConanFile):
         tc.blocks.remove("shared")
         tc.variables["BUILD_PYTHON"] = bool(self.options.build_python)
         tc.variables["ENABLE_TRACY"] = bool(self.options.with_tracy)
+        tc.variables["ENABLE_ASAN"] = self.options.sanitizer == "address"
+        tc.variables["ENABLE_TSAN"] = self.options.sanitizer == "thread"
 
         # A prebuilt bison carries the m4 path of the machine that built it, and flex looks "m4" up on PATH,
         # so both run through wrappers that export the m4 of the build environment.
@@ -124,5 +128,11 @@ class OtterbrixConan(ConanFile):
         if self.options.with_tracy:
             # the installed headers carry the profiling zones, so a consumer must compile them with the same switch
             self.cpp_info.defines = ["TRACY_ENABLE"]
+        if self.options.sanitizer != "none":
+            # the library needs the sanitizer runtime, and code inlined from its headers must be instrumented too
+            flag = f"-fsanitize={self.options.sanitizer}"
+            self.cpp_info.cxxflags = [flag]
+            self.cpp_info.exelinkflags = [flag]
+            self.cpp_info.sharedlinkflags = [flag]
         if self.settings.os in ("Linux", "FreeBSD"):
             self.cpp_info.system_libs = ["dl", "pthread"]
